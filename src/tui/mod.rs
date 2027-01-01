@@ -210,6 +210,8 @@ pub struct ComposerState {
     pub body: String,
     pub suggestion: String,
     pub active_field: ComposerField,
+    /// `None` auto-follows the cursor at the bottom; `Some(y)` pins manual scroll offset.
+    pub scroll: Option<usize>,
 }
 
 impl ComposerState {
@@ -227,6 +229,7 @@ impl ComposerState {
             body: String::new(),
             suggestion: String::new(),
             active_field: ComposerField::Body,
+            scroll: None,
         }
     }
 
@@ -236,6 +239,7 @@ impl ComposerState {
             body: String::new(),
             suggestion: String::new(),
             active_field: ComposerField::Body,
+            scroll: None,
         }
     }
 
@@ -525,6 +529,9 @@ pub enum ClickTarget {
 pub struct UiHitMap {
     pub rail_area: Option<Rect>,
     pub main_area: Option<Rect>,
+    pub brief_area: Option<Rect>,
+    pub brief_max_scroll: usize,
+    pub composer_max_scroll: usize,
     pub overlay_modal_area: Option<Rect>,
     pub regions: Vec<(Rect, ClickTarget)>,
 }
@@ -533,6 +540,9 @@ impl UiHitMap {
     pub fn clear(&mut self) {
         self.rail_area = None;
         self.main_area = None;
+        self.brief_area = None;
+        self.brief_max_scroll = 0;
+        self.composer_max_scroll = 0;
         self.overlay_modal_area = None;
         self.regions.clear();
     }
@@ -613,6 +623,7 @@ pub struct App {
     pub show_unchanged_symbols: bool,
     pub focus_only: bool,
     pub brief_expanded: bool,
+    pub brief_scroll: usize,
     pub rail_override: Option<bool>,
     pub last_width: u16,
 
@@ -687,6 +698,7 @@ impl App {
             show_unchanged_symbols: false,
             focus_only: false,
             brief_expanded: false,
+            brief_scroll: 0,
             rail_override: None,
             last_width: initial_width,
             hit_map: RefCell::new(UiHitMap::default()),
@@ -2208,6 +2220,24 @@ impl App {
             return;
         }
 
+        // Scroll expanded Agent Review Brief with Alt+Up / Alt+Down without losing code focus.
+        if self.brief_expanded
+            && self.state.brief.is_some()
+            && key.modifiers.contains(KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Up => {
+                    self.scroll_brief(-2);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.scroll_brief(2);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Brief step jumps: 1..9 when the Agent Review Brief is expanded.
         if self.brief_expanded
             && self.state.brief.is_some()
@@ -2288,6 +2318,7 @@ impl App {
             KeyCode::Char('b') => {
                 if self.state.brief.is_some() {
                     self.brief_expanded = !self.brief_expanded;
+                    self.brief_scroll = 0;
                 } else {
                     self.status_message = Some(
                         "No agent brief attached yet (`rex-scope brief --summary ...`).".into(),
@@ -2443,19 +2474,22 @@ impl App {
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         let col = mouse.column;
         let row = mouse.row;
-        let (rail_area, main_area, modal_area, hit) = {
+        let (rail_area, main_area, brief_area, modal_area, hit) = {
             let map = self.hit_map.borrow();
             (
                 map.rail_area,
                 map.main_area,
+                map.brief_area,
                 map.overlay_modal_area,
                 map.hit_test(col, row).cloned(),
             )
         };
 
         if self.composer.is_some() {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                match hit {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_composer(-2),
+                MouseEventKind::ScrollDown => self.scroll_composer(2),
+                MouseEventKind::Down(MouseButton::Left) => match hit {
                     Some(ClickTarget::ComposerAddDraft) => {
                         self.submit_composer(false);
                     }
@@ -2467,7 +2501,8 @@ impl App {
                         self.status_message = Some("Cancelled comment.".into());
                     }
                     _ => {}
-                }
+                },
+                _ => {}
             }
             return;
         }
@@ -2523,14 +2558,18 @@ impl App {
 
         match mouse.kind {
             MouseEventKind::ScrollUp => {
-                if rail_area.is_some_and(|r| rect_contains(r, col, row)) {
+                if self.brief_expanded && brief_area.is_some_and(|r| rect_contains(r, col, row)) {
+                    self.scroll_brief(-2);
+                } else if rail_area.is_some_and(|r| rect_contains(r, col, row)) {
                     self.scroll_rail(-1);
                 } else if main_area.is_some_and(|r| rect_contains(r, col, row)) {
                     self.scroll_main(-3);
                 }
             }
             MouseEventKind::ScrollDown => {
-                if rail_area.is_some_and(|r| rect_contains(r, col, row)) {
+                if self.brief_expanded && brief_area.is_some_and(|r| rect_contains(r, col, row)) {
+                    self.scroll_brief(2);
+                } else if rail_area.is_some_and(|r| rect_contains(r, col, row)) {
                     self.scroll_rail(1);
                 } else if main_area.is_some_and(|r| rect_contains(r, col, row)) {
                     self.scroll_main(3);
@@ -2681,6 +2720,7 @@ impl App {
             ClickTarget::ToggleBrief => {
                 if self.state.brief.is_some() {
                     self.brief_expanded = !self.brief_expanded;
+                    self.brief_scroll = 0;
                 }
             }
             ClickTarget::JumpBriefStep(idx) => {
@@ -4721,6 +4761,42 @@ impl App {
         self.diff_cursor = 0;
     }
 
+    fn scroll_brief(&mut self, delta: isize) {
+        let max_scroll = self.hit_map.borrow().brief_max_scroll;
+        if max_scroll == 0 {
+            self.brief_scroll = 0;
+            return;
+        }
+        let next = if delta >= 0 {
+            self.brief_scroll.saturating_add(delta as usize).min(max_scroll)
+        } else {
+            self.brief_scroll.saturating_sub(delta.unsigned_abs())
+        };
+        self.brief_scroll = next;
+    }
+
+    fn scroll_composer(&mut self, delta: isize) {
+        let max_scroll = self.hit_map.borrow().composer_max_scroll;
+        let Some(comp) = self.composer.as_mut() else {
+            return;
+        };
+        if max_scroll == 0 {
+            comp.scroll = None;
+            return;
+        }
+        let cur = comp.scroll.unwrap_or(max_scroll).min(max_scroll);
+        let next = if delta >= 0 {
+            cur.saturating_add(delta as usize).min(max_scroll)
+        } else {
+            cur.saturating_sub(delta.unsigned_abs())
+        };
+        if next >= max_scroll {
+            comp.scroll = None;
+        } else {
+            comp.scroll = Some(next);
+        }
+    }
+
     fn handle_composer_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
@@ -4735,25 +4811,56 @@ impl App {
                     if *intent != ThreadIntent::Suggestion {
                         comp.active_field = ComposerField::Body;
                     }
+                    comp.scroll = None;
                 }
             }
             KeyCode::Down => {
-                if let Some(comp) = self.composer.as_mut()
-                    && comp.is_suggestion()
-                {
-                    comp.active_field = ComposerField::Suggestion;
+                let is_sugg = self.composer.as_ref().is_some_and(ComposerState::is_suggestion);
+                let has_scroll = self.hit_map.borrow().composer_max_scroll > 0;
+                let switch_to_sugg = is_sugg
+                    && (!has_scroll
+                        || self.composer.as_ref().is_some_and(|c| {
+                            c.scroll.is_none() && c.active_field == ComposerField::Body
+                        }));
+                if switch_to_sugg {
+                    if let Some(comp) = self.composer.as_mut() {
+                        comp.active_field = ComposerField::Suggestion;
+                    }
+                } else {
+                    self.scroll_composer(1);
                 }
             }
             KeyCode::Up => {
-                if let Some(comp) = self.composer.as_mut()
-                    && comp.is_suggestion()
-                {
-                    comp.active_field = ComposerField::Body;
+                let is_sugg = self.composer.as_ref().is_some_and(ComposerState::is_suggestion);
+                let has_scroll = self.hit_map.borrow().composer_max_scroll > 0;
+                if is_sugg && (!has_scroll || self.composer.as_ref().is_some_and(|c| c.active_field == ComposerField::Suggestion && c.scroll == Some(0))) {
+                    if let Some(comp) = self.composer.as_mut() {
+                        comp.active_field = ComposerField::Body;
+                    }
+                } else {
+                    self.scroll_composer(-1);
+                }
+            }
+            KeyCode::PageDown => {
+                self.scroll_composer(4);
+            }
+            KeyCode::PageUp => {
+                self.scroll_composer(-4);
+            }
+            KeyCode::Home => {
+                if let Some(comp) = self.composer.as_mut() {
+                    comp.scroll = Some(0);
+                }
+            }
+            KeyCode::End => {
+                if let Some(comp) = self.composer.as_mut() {
+                    comp.scroll = None;
                 }
             }
             KeyCode::Backspace => {
                 if let Some(comp) = self.composer.as_mut() {
                     comp.current_buffer_mut().pop();
+                    comp.scroll = None;
                 }
             }
             KeyCode::Enter => {
@@ -4767,6 +4874,7 @@ impl App {
                     && let Some(comp) = self.composer.as_mut()
                 {
                     comp.current_buffer_mut().push(ch);
+                    comp.scroll = None;
                 }
             }
             _ => {}

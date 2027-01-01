@@ -890,7 +890,10 @@ fn push_stat_spans(spans: &mut Vec<Span<'static>>, parts: Vec<(String, Style)>) 
 fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
     let brief_height = app.state.brief.as_ref().map_or(0, |brief| {
         if app.brief_expanded {
-            brief_expanded_height(brief).min(area.height.saturating_sub(5))
+            let max_h = (area.height * 55 / 100).max(6).min(area.height.saturating_sub(5));
+            let inner_w = area.width.saturating_sub(2).max(16) as usize;
+            let content_rows = build_expanded_brief_lines(&app.theme, brief, inner_w).0.len();
+            ((content_rows + 2) as u16).clamp(5, max_h.max(5))
         } else {
             3
         }
@@ -910,95 +913,432 @@ fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16
     }
 }
 
-fn brief_expanded_height(brief: &ReviewBrief) -> u16 {
-    let lines = 3
-        + brief.steps.len()
-        + usize::from(!brief.risks.is_empty())
-        + brief.risks.len()
-        + usize::from(!brief.checks_run.is_empty())
-        + brief.checks_run.len();
-    (lines as u16).clamp(4, 14)
-}
+/// Parses inline Markdown constructs (`**bold**`, `__bold__`, `*italic*`, `` `code` ``,
+/// `[label](url)`) into styled Ratatui spans without leaving raw syntax delimiters.
+pub(crate) fn parse_inline_markdown(
+    text: &str,
+    base: Style,
+    t: &Theme,
+) -> Vec<Span<'static>> {
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut plain = String::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
 
-fn draw_brief_banner(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    app: &App,
-    brief: &ReviewBrief,
-    expanded: bool,
-) {
-    let t = &app.theme;
-    app.hit_map
-        .borrow_mut()
-        .push(Rect::new(area.x, area.y, area.width, 1), ClickTarget::ToggleBrief);
-
-    let title = if expanded {
-        if brief.steps.is_empty() {
-            " Agent Review Brief [b: collapse] "
-        } else {
-            " Agent Review Brief [b: collapse · 1-9/click step: jump] "
+    let flush_plain = |buf: &mut String, dst: &mut Vec<Span<'static>>, style: Style| {
+        if !buf.is_empty() {
+            dst.push(Span::styled(std::mem::take(buf), style));
         }
-    } else {
-        " Agent Review Brief [b: expand] "
     };
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.changed_fg))
-        .style(modal_block_style(t));
-    let inner = block.inner(area);
-    let inner_w = inner.width as usize;
 
-    let mut lines = Vec::new();
-    if !expanded {
-        let meta = format!(
-            " ({} steps, {} risks, {} checks)",
-            brief.steps.len(),
-            brief.risks.len(),
-            brief.checks_run.len()
-        );
-        lines.push(Line::from(vec![
-            Span::styled(
-                brief.summary.as_str(),
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(meta, Style::default().fg(t.text_muted)),
-        ]));
-        frame.render_widget(Paragraph::new(lines).block(block), area);
-        return;
+    while i < len {
+        // Escaped punctuation (`\*`, `` \` ``, `\[`)
+        if bytes[i] == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'*' | b'_' | b'`' | b'[' | b']' | b'\\') {
+            plain.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+
+        // Inline code: `code`
+        if bytes[i] == b'`'
+            && let Some(end_rel) = text[i + 1..].find('`')
+            && end_rel > 0
+        {
+            flush_plain(&mut plain, &mut out, base);
+            let code = &text[i + 1..i + 1 + end_rel];
+            let code_style = with_opt_bg(
+                Style::default()
+                    .fg(t.accent)
+                    .add_modifier(Modifier::BOLD),
+                opt_bg(t.accent_soft_bg),
+            );
+            out.push(Span::styled(code.to_string(), code_style));
+            i += end_rel + 2;
+            continue;
+        }
+
+        // Markdown link: [label](url)
+        if bytes[i] == b'['
+            && let Some(close_bracket) = text[i + 1..].find("](")
+        {
+            let url_start = i + 1 + close_bracket + 2;
+            if let Some(close_paren) = text[url_start..].find(')') {
+                let label = &text[i + 1..i + 1 + close_bracket];
+                let url = &text[url_start..url_start + close_paren];
+                if !label.is_empty() && !url.is_empty() {
+                    flush_plain(&mut plain, &mut out, base);
+                    out.push(Span::styled(
+                        label.to_string(),
+                        Style::default()
+                            .fg(t.accent)
+                            .add_modifier(Modifier::UNDERLINED),
+                    ));
+                    out.push(Span::styled(
+                        format!(" ({url})"),
+                        Style::default().fg(t.text_dim),
+                    ));
+                    i = url_start + close_paren + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Bold: **text** or __text__
+        if i + 1 < len
+            && ((bytes[i] == b'*' && bytes[i + 1] == b'*')
+                || (bytes[i] == b'_' && bytes[i + 1] == b'_'))
+        {
+            let delim = &text[i..i + 2];
+            if let Some(end_rel) = text[i + 2..].find(delim)
+                && end_rel > 0
+            {
+                flush_plain(&mut plain, &mut out, base);
+                let inner = &text[i + 2..i + 2 + end_rel];
+                let bold_style = base.add_modifier(Modifier::BOLD);
+                out.extend(parse_inline_markdown(inner, bold_style, t));
+                i += end_rel + 4;
+                continue;
+            }
+        }
+
+        // Italic: *text* (or word-boundary _text_ so snake_case identifiers stay intact)
+        if bytes[i] == b'*'
+            && (i + 1 < len && bytes[i + 1] != b' ')
+            && let Some(end_rel) = text[i + 1..].find('*')
+            && end_rel > 0
+        {
+            let inner = &text[i + 1..i + 1 + end_rel];
+            if !inner.ends_with(' ') {
+                flush_plain(&mut plain, &mut out, base);
+                let italic_style = base.add_modifier(Modifier::ITALIC);
+                out.extend(parse_inline_markdown(inner, italic_style, t));
+                i += end_rel + 2;
+                continue;
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        plain.push(ch);
+        i += ch.len_utf8();
     }
 
-    // Expanded: deterministic 1 line per item so step click hitboxes align exactly.
-    lines.push(Line::from(Span::styled(
-        truncate_ellipsis(&brief.summary, inner_w.max(8)),
-        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-    )));
+    flush_plain(&mut plain, &mut out, base);
+    out
+}
 
-    let mut cur_row: u16 = 1;
-    for (i, step) in brief.steps.iter().enumerate() {
-        if cur_row < inner.height {
-            app.hit_map.borrow_mut().push(
-                Rect::new(inner.x, inner.y.saturating_add(cur_row), inner.width, 1),
-                ClickTarget::JumpBriefStep(i),
-            );
+/// Wraps styled spans across multiple visual `Line`s using Unicode display widths (`unicode-width`),
+/// preserving all inline styles across line breaks and prepending `first_prefix` / `cont_prefix`.
+fn wrap_styled_spans(
+    spans: Vec<Span<'static>>,
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: Vec<Span<'static>>,
+    total_w: usize,
+) -> Vec<Line<'static>> {
+    let first_pref_w: usize = first_prefix
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    let cont_pref_w: usize = cont_prefix
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    let first_limit = total_w.saturating_sub(first_pref_w).max(8);
+    let cont_limit = total_w.saturating_sub(cont_pref_w).max(8);
+
+    // Flatten into styled characters while keeping atomic word chunks for clean English wrapping.
+    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut cur_spans: Vec<Span<'static>> = first_prefix;
+    let mut cur_w: usize = 0;
+    let mut limit = first_limit;
+
+    let push_styled_char = |dst: &mut Vec<Span<'static>>, ch: char, style: Style| {
+        if let Some(last) = dst.last_mut()
+            && last.style == style
+        {
+            last.content.to_mut().push(ch);
+        } else {
+            dst.push(Span::styled(ch.to_string(), style));
         }
+    };
+
+    // Split spans into whitespace-delimited styled tokens so words wrap cleanly at spaces.
+    type StyledToken = (Vec<(char, Style)>, usize, bool);
+    let mut tokens: Vec<StyledToken> = Vec::new();
+    let mut cur_tok: Vec<(char, Style)> = Vec::new();
+    let mut cur_tok_w = 0usize;
+    let mut cur_tok_ws = false;
+
+    for sp in spans {
+        let style = sp.style;
+        for ch in sp.content.chars() {
+            let is_ws = ch.is_whitespace();
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if !cur_tok.is_empty() && is_ws != cur_tok_ws {
+                tokens.push((std::mem::take(&mut cur_tok), cur_tok_w, cur_tok_ws));
+                cur_tok_w = 0;
+            }
+            cur_tok_ws = is_ws;
+            cur_tok.push((ch, style));
+            cur_tok_w += cw;
+        }
+    }
+    if !cur_tok.is_empty() {
+        tokens.push((cur_tok, cur_tok_w, cur_tok_ws));
+    }
+
+    for (tok_chars, tok_w, is_ws) in tokens {
+        if cur_w > 0 && cur_w + tok_w > limit {
+            if is_ws {
+                // Drop trailing whitespace at wrap boundary.
+                lines.push(std::mem::replace(&mut cur_spans, cont_prefix.clone()));
+                cur_w = 0;
+                limit = cont_limit;
+                continue;
+            }
+            if tok_w <= cont_limit {
+                lines.push(std::mem::replace(&mut cur_spans, cont_prefix.clone()));
+                cur_w = 0;
+                limit = cont_limit;
+            }
+        }
+
+        for (ch, style) in tok_chars {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cur_w + cw > limit && cur_w > 0 {
+                lines.push(std::mem::replace(&mut cur_spans, cont_prefix.clone()));
+                cur_w = 0;
+                limit = cont_limit;
+                if ch.is_whitespace() {
+                    continue;
+                }
+            }
+            push_styled_char(&mut cur_spans, ch, style);
+            cur_w += cw;
+        }
+    }
+
+    lines.push(cur_spans);
+    lines.into_iter().map(Line::from).collect()
+}
+
+fn synthetic_path_for_fence_lang(lang: &str) -> &'static str {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "rs" | "rust" => "snippet.rs",
+        "ts" | "typescript" => "snippet.ts",
+        "tsx" => "snippet.tsx",
+        "js" | "javascript" => "snippet.js",
+        "py" | "python" => "snippet.py",
+        "go" | "golang" => "snippet.go",
+        "lua" => "snippet.lua",
+        "sh" | "bash" | "zsh" | "shell" => "snippet.sh",
+        "toml" => "snippet.toml",
+        "json" => "snippet.json",
+        "yaml" | "yml" => "snippet.yaml",
+        _ => "snippet.txt",
+    }
+}
+
+/// Renders multi-line Markdown (headings, bold/italic, inline code, links, lists, blockquotes,
+/// and syntax-highlighted fenced code blocks) wrapped cleanly to `total_w`.
+pub(crate) fn render_markdown_block(
+    md: &str,
+    total_w: usize,
+    t: &Theme,
+    base_style: Style,
+) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut in_fence = false;
+    let mut fence_lang = String::new();
+
+    for raw_line in md.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+
+        if let Some(after_fence) = trimmed.strip_prefix("```") {
+            if !in_fence {
+                in_fence = true;
+                fence_lang = after_fence.trim().to_string();
+                let header = if fence_lang.is_empty() {
+                    "  ┌ code".to_string()
+                } else {
+                    format!("  ┌ {fence_lang}")
+                };
+                out.push(Line::from(Span::styled(
+                    header,
+                    Style::default().fg(t.text_muted),
+                )));
+            } else {
+                in_fence = false;
+                fence_lang.clear();
+                out.push(Line::from(Span::styled(
+                    "  └",
+                    Style::default().fg(t.text_muted),
+                )));
+            }
+            continue;
+        }
+
+        if in_fence {
+            let code_bg = opt_bg(t.surface_bg);
+            let fake_path = synthetic_path_for_fence_lang(&fence_lang);
+            let code_budget = total_w.saturating_sub(5).max(10);
+            for wrapped_code in wrap_display_text(line, code_budget, code_budget) {
+                let mut spans = vec![Span::styled(
+                    "  │ ",
+                    with_opt_bg(Style::default().fg(t.text_muted), code_bg),
+                )];
+                let styled = highlight::highlight_standalone_line(fake_path, &wrapped_code, None);
+                spans.extend(styled_spans_to_ratatui(t, &styled, code_bg, None));
+                out.push(Line::from(spans));
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            out.push(Line::raw(""));
+            continue;
+        }
+
+        // Headings: `# `, `## `, `### `
+        if let Some(h1) = trimmed.strip_prefix("# ") {
+            let h_style = Style::default()
+                .fg(t.accent)
+                .add_modifier(Modifier::BOLD);
+            let spans = parse_inline_markdown(h1.trim(), h_style, t);
+            out.extend(wrap_styled_spans(
+                spans,
+                vec![Span::raw(" ")],
+                vec![Span::raw(" ")],
+                total_w,
+            ));
+            continue;
+        }
+        if let Some(h2) = trimmed
+            .strip_prefix("## ")
+            .or_else(|| trimmed.strip_prefix("### "))
+        {
+            let h_style = Style::default()
+                .fg(t.changed_fg)
+                .add_modifier(Modifier::BOLD);
+            let spans = parse_inline_markdown(h2.trim(), h_style, t);
+            out.extend(wrap_styled_spans(
+                spans,
+                vec![Span::raw(" ")],
+                vec![Span::raw(" ")],
+                total_w,
+            ));
+            continue;
+        }
+
+        // Unordered list items: `- item` or `* item`
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            let spans = parse_inline_markdown(item, base_style, t);
+            out.extend(wrap_styled_spans(
+                spans,
+                vec![Span::styled("  • ", Style::default().fg(t.accent))],
+                vec![Span::raw("    ")],
+                total_w,
+            ));
+            continue;
+        }
+
+        // Ordered list items: `1. item`
+        let digit_count = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_count > 0 && trimmed[digit_count..].starts_with(". ") {
+            let num_prefix = format!("  {} ", &trimmed[..=digit_count]);
+            let cont_pad = " ".repeat(UnicodeWidthStr::width(num_prefix.as_str()));
+            let rest = &trimmed[digit_count + 2..];
+            let spans = parse_inline_markdown(rest, base_style, t);
+            out.extend(wrap_styled_spans(
+                spans,
+                vec![Span::styled(
+                    num_prefix,
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                )],
+                vec![Span::raw(cont_pad)],
+                total_w,
+            ));
+            continue;
+        }
+
+        // Blockquotes: `> text`
+        if let Some(quote) = trimmed.strip_prefix("> ") {
+            let q_style = Style::default()
+                .fg(t.text_dim)
+                .add_modifier(Modifier::ITALIC);
+            let spans = parse_inline_markdown(quote, q_style, t);
+            out.extend(wrap_styled_spans(
+                spans,
+                vec![Span::styled("  ▎ ", Style::default().fg(t.text_muted))],
+                vec![Span::styled("  ▎ ", Style::default().fg(t.text_muted))],
+                total_w,
+            ));
+            continue;
+        }
+
+        // Normal paragraph line with inline Markdown
+        let spans = parse_inline_markdown(trimmed, base_style, t);
+        out.extend(wrap_styled_spans(
+            spans,
+            vec![Span::raw(" ")],
+            vec![Span::raw(" ")],
+            total_w,
+        ));
+    }
+
+    if in_fence {
+        out.push(Line::from(Span::styled(
+            "  └",
+            Style::default().fg(t.text_muted),
+        )));
+    }
+    if out.is_empty() {
+        out.push(Line::raw(""));
+    }
+    out
+}
+
+/// Builds all wrapped lines for an expanded Brief along with `(start_row, end_row_exclusive, step_idx)`
+/// spans so clickable step hitboxes align cleanly even when steps wrap or scroll.
+fn build_expanded_brief_lines(
+    t: &Theme,
+    brief: &ReviewBrief,
+    inner_w: usize,
+) -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
+    let mut lines = render_markdown_block(&brief.summary, inner_w, t, Style::default().fg(t.text));
+    let mut step_ranges: Vec<(usize, usize, usize)> = Vec::new();
+
+    for (i, step) in brief.steps.iter().enumerate() {
+        let start_row = lines.len();
         let loc = match &step.symbol {
             Some(sym) => format!("{}:{sym}", step.file),
             None => step.file.clone(),
         };
         let prefix = format!(" {}. ", i + 1);
-        let note_budget = inner_w
-            .saturating_sub(prefix.chars().count() + loc.chars().count() + 3)
-            .max(8);
-        lines.push(Line::from(vec![
-            Span::styled(prefix, Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+        let cont_pad = " ".repeat(UnicodeWidthStr::width(prefix.as_str()));
+        let mut step_spans = vec![
             Span::styled(loc, Style::default().fg(t.focus_fg)),
-            Span::styled(
-                format!(" — {}", truncate_ellipsis(&step.note, note_budget)),
-                Style::default().fg(t.text),
-            ),
-        ]));
-        cur_row = cur_row.saturating_add(1);
+            Span::styled(" — ", Style::default().fg(t.text_muted)),
+        ];
+        step_spans.extend(parse_inline_markdown(
+            &step.note,
+            Style::default().fg(t.text),
+            t,
+        ));
+        lines.extend(wrap_styled_spans(
+            step_spans,
+            vec![Span::styled(
+                prefix,
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            )],
+            vec![Span::raw(cont_pad)],
+            inner_w,
+        ));
+        step_ranges.push((start_row, lines.len(), i));
     }
 
     if !brief.risks.is_empty() {
@@ -1009,10 +1349,13 @@ fn draw_brief_banner(
                 .add_modifier(Modifier::BOLD),
         )));
         for risk in &brief.risks {
-            lines.push(Line::from(Span::styled(
-                format!("  ! {}", truncate_ellipsis(risk, inner_w.saturating_sub(4).max(8))),
-                Style::default().fg(t.text),
-            )));
+            let spans = parse_inline_markdown(risk, Style::default().fg(t.text), t);
+            lines.extend(wrap_styled_spans(
+                spans,
+                vec![Span::styled("  ! ", Style::default().fg(t.deleted_fg))],
+                vec![Span::raw("    ")],
+                inner_w,
+            ));
         }
     }
     if !brief.checks_run.is_empty() {
@@ -1023,14 +1366,161 @@ fn draw_brief_banner(
                 .add_modifier(Modifier::BOLD),
         )));
         for chk in &brief.checks_run {
-            lines.push(Line::from(Span::styled(
-                format!("  ✓ {}", truncate_ellipsis(chk, inner_w.saturating_sub(4).max(8))),
-                Style::default().fg(t.text),
-            )));
+            let spans = parse_inline_markdown(chk, Style::default().fg(t.text), t);
+            lines.extend(wrap_styled_spans(
+                spans,
+                vec![Span::styled("  ✓ ", Style::default().fg(t.added_fg))],
+                vec![Span::raw("    ")],
+                inner_w,
+            ));
         }
     }
 
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    (lines, step_ranges)
+}
+
+fn draw_brief_banner(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    brief: &ReviewBrief,
+    expanded: bool,
+) {
+    let t = &app.theme;
+    {
+        let mut map = app.hit_map.borrow_mut();
+        map.brief_area = Some(area);
+        map.push(
+            Rect::new(area.x, area.y, area.width, 1),
+            ClickTarget::ToggleBrief,
+        );
+    }
+
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(2) as usize;
+
+    if !expanded {
+        let block = Block::default()
+            .title(" Agent Review Brief [b: expand] ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(t.changed_fg))
+            .style(modal_block_style(t));
+
+        // First non-empty summary line (stripping leading `#` heading markers) with inline Markdown.
+        let first_line = brief
+            .summary
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("```"))
+            .unwrap_or(brief.summary.as_str())
+            .trim_start_matches('#')
+            .trim();
+        let meta = format!(
+            " ({} steps, {} risks, {} checks)",
+            brief.steps.len(),
+            brief.risks.len(),
+            brief.checks_run.len()
+        );
+        let meta_w = UnicodeWidthStr::width(meta.as_str());
+        let summary_budget = inner_w.saturating_sub(meta_w + 2).max(10);
+        let mut spans = vec![Span::raw(" ")];
+        let parsed = parse_inline_markdown(
+            first_line,
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            t,
+        );
+        // Clip parsed spans cleanly to summary_budget so meta counts stay visible.
+        let mut used = 0usize;
+        let mut clipped = false;
+        for sp in parsed {
+            let sw = UnicodeWidthStr::width(sp.content.as_ref());
+            if used + sw <= summary_budget {
+                used += sw;
+                spans.push(sp);
+            } else {
+                let rem = summary_budget.saturating_sub(used + 1);
+                if rem > 0 {
+                    let mut piece = String::new();
+                    let mut pw = 0usize;
+                    for ch in sp.content.chars() {
+                        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                        if pw + cw > rem {
+                            break;
+                        }
+                        piece.push(ch);
+                        pw += cw;
+                    }
+                    if !piece.is_empty() {
+                        spans.push(Span::styled(piece, sp.style));
+                    }
+                }
+                clipped = true;
+                break;
+            }
+        }
+        if clipped {
+            spans.push(Span::styled("…", Style::default().fg(t.text_muted)));
+        }
+        spans.push(Span::styled(meta, Style::default().fg(t.text_muted)));
+        frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+        return;
+    }
+
+    let (all_lines, step_ranges) = build_expanded_brief_lines(t, brief, inner_w.max(12));
+    let max_scroll = all_lines.len().saturating_sub(inner_h);
+    let scroll = app.brief_scroll.min(max_scroll);
+    app.hit_map.borrow_mut().brief_max_scroll = max_scroll;
+
+    let title = if max_scroll > 0 {
+        if brief.steps.is_empty() {
+            format!(
+                " Agent Review Brief [b: collapse · wheel/Alt+↑↓: scroll {}/{}] ",
+                scroll + 1,
+                max_scroll + 1
+            )
+        } else {
+            format!(
+                " Agent Review Brief [b: collapse · 1-9/click: jump · scroll {}/{}] ",
+                scroll + 1,
+                max_scroll + 1
+            )
+        }
+    } else if brief.steps.is_empty() {
+        " Agent Review Brief [b: collapse] ".to_string()
+    } else {
+        " Agent Review Brief [b: collapse · 1-9/click step: jump] ".to_string()
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.changed_fg))
+        .style(modal_block_style(t));
+    let inner = block.inner(area);
+
+    // Register exact scrolled hit-rects for clickable Brief steps.
+    {
+        let mut map = app.hit_map.borrow_mut();
+        for (start_row, end_row, step_idx) in step_ranges {
+            let vis_start = start_row.max(scroll);
+            let vis_end = end_row.min(scroll + inner_h);
+            if vis_start < vis_end {
+                let y = inner.y.saturating_add((vis_start - scroll) as u16);
+                let h = (vis_end - vis_start) as u16;
+                map.push(
+                    Rect::new(inner.x, y, inner.width, h),
+                    ClickTarget::JumpBriefStep(step_idx),
+                );
+            }
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(all_lines)
+            .block(block)
+            .scroll((scroll as u16, 0)),
+        area,
+    );
 }
 
 fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
@@ -1103,25 +1593,27 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
             .constraints([Constraint::Length(1), Constraint::Min(3)])
             .split(inner);
         let strip_style = with_opt_bg(Style::default(), opt_bg(t.surface_bg));
-        let max_reason = (chunks[0].width as usize).saturating_sub(18).max(10);
         let banner_line = match prio {
-            ReviewSalience::Focus => Line::from(vec![
-                Span::styled(
+            ReviewSalience::Focus => {
+                let mut spans = vec![Span::styled(
                     " ★ Focus: ",
                     strip_style.fg(t.focus_fg).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(truncate_ellipsis(&reason, max_reason), strip_style.fg(t.text)),
-            ]),
-            ReviewSalience::Low => Line::from(vec![
-                Span::styled(
+                )];
+                spans.extend(parse_inline_markdown(&reason, strip_style.fg(t.text), t));
+                Line::from(spans)
+            }
+            ReviewSalience::Low => {
+                let mut spans = vec![Span::styled(
                     " · Low salience: ",
                     strip_style.fg(t.text_muted).add_modifier(Modifier::ITALIC),
-                ),
-                Span::styled(
-                    truncate_ellipsis(&reason, max_reason),
+                )];
+                spans.extend(parse_inline_markdown(
+                    &reason,
                     strip_style.fg(t.text_muted),
-                ),
-            ]),
+                    t,
+                ));
+                Line::from(spans)
+            }
             ReviewSalience::Normal => Line::raw(""),
         };
         frame.render_widget(Paragraph::new(banner_line).style(strip_style), chunks[0]);
@@ -3207,8 +3699,11 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
         }
         ComposerMode::ReopenThread { .. } => 0,
     };
-    let height = (if comp.is_suggestion() { 15 } else { 12 }) + extra_snip_lines;
-    let modal = centered_rect(area, 84, height.min(area.height.saturating_sub(2).max(8)));
+    let base_h = (if comp.is_suggestion() { 15 } else { 12 }) + extra_snip_lines;
+    // Grow modal height smoothly for long drafts while staying bounded inside the viewport.
+    let est_extra = ((comp.body.len() + comp.suggestion.len()) / 60).min(8) as u16;
+    let desired_h = (base_h + est_extra).min(area.height.saturating_sub(2).max(8));
+    let modal = centered_rect(area, 84, desired_h);
     app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
     frame.render_widget(Clear, modal);
 
@@ -3294,8 +3789,118 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
         ),
     };
 
+    let inner_w = modal.width.saturating_sub(2).max(16) as usize;
+    let inner_h = modal.height.saturating_sub(2);
+    let editor_h = inner_h.saturating_sub(2).max(3) as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if !quote_lines.is_empty() {
+        lines.extend(quote_lines);
+        lines.push(Line::raw(""));
+    }
+
+    // Wrap body and cursor explicitly using Unicode display widths so we know exact visual rows
+    // and can auto-scroll to keep the active cursor & tail visible for 1000+ char drafts.
+    let body_prefix = if comp.active_field == ComposerField::Body {
+        "Comment > "
+    } else {
+        "Comment:  "
+    };
+    let body_cont = "          ";
+    let body_with_cursor = if comp.active_field == ComposerField::Body {
+        format!("{}▏", comp.body)
+    } else {
+        comp.body.clone()
+    };
+    let body_first_w = inner_w
+        .saturating_sub(UnicodeWidthStr::width(body_prefix))
+        .max(10);
+    let body_cont_w = inner_w
+        .saturating_sub(UnicodeWidthStr::width(body_cont))
+        .max(10);
+    let wrapped_body = wrap_display_text(&body_with_cursor, body_first_w, body_cont_w);
+    let body_last_idx = wrapped_body.len().saturating_sub(1);
+    for (idx, seg) in wrapped_body.into_iter().enumerate() {
+        let pref = if idx == 0 { body_prefix } else { body_cont };
+        let mut row_spans = vec![Span::styled(pref.to_string(), Style::default().fg(t.accent))];
+        if comp.active_field == ComposerField::Body
+            && idx == body_last_idx
+            && let Some(before_cursor) = seg.strip_suffix('▏')
+        {
+            row_spans.push(Span::styled(
+                before_cursor.to_string(),
+                Style::default().fg(t.text),
+            ));
+            row_spans.push(Span::styled("▏", Style::default().fg(t.changed_fg)));
+        } else {
+            row_spans.push(Span::styled(seg, Style::default().fg(t.text)));
+        }
+        lines.push(Line::from(row_spans));
+    }
+
+    if comp.is_suggestion() {
+        lines.push(Line::raw(""));
+        let sugg_prefix = if comp.active_field == ComposerField::Suggestion {
+            "Replace > "
+        } else {
+            "Replace:  "
+        };
+        let sugg_cont = "          ";
+        let sugg_with_cursor = if comp.active_field == ComposerField::Suggestion {
+            format!("{}▏", comp.suggestion)
+        } else {
+            comp.suggestion.clone()
+        };
+        let sugg_first_w = inner_w
+            .saturating_sub(UnicodeWidthStr::width(sugg_prefix))
+            .max(10);
+        let sugg_cont_w = inner_w
+            .saturating_sub(UnicodeWidthStr::width(sugg_cont))
+            .max(10);
+        let wrapped_sugg = wrap_display_text(&sugg_with_cursor, sugg_first_w, sugg_cont_w);
+        let sugg_last_idx = wrapped_sugg.len().saturating_sub(1);
+        for (idx, seg) in wrapped_sugg.into_iter().enumerate() {
+            let pref = if idx == 0 { sugg_prefix } else { sugg_cont };
+            let mut row_spans = vec![Span::styled(
+                pref.to_string(),
+                Style::default().fg(t.added_fg),
+            )];
+            if comp.active_field == ComposerField::Suggestion
+                && idx == sugg_last_idx
+                && let Some(before_cursor) = seg.strip_suffix('▏')
+            {
+                row_spans.push(Span::styled(
+                    before_cursor.to_string(),
+                    Style::default().fg(t.text),
+                ));
+                row_spans.push(Span::styled("▏", Style::default().fg(t.changed_fg)));
+            } else {
+                row_spans.push(Span::styled(seg, Style::default().fg(t.text)));
+            }
+            lines.push(Line::from(row_spans));
+        }
+    }
+
+    let max_scroll = lines.len().saturating_sub(editor_h);
+    app.hit_map.borrow_mut().composer_max_scroll = max_scroll;
+    let effective_scroll = match comp.scroll {
+        None => max_scroll,
+        Some(s) => s.min(max_scroll),
+    };
+
+    let full_title = if max_scroll > 0 {
+        format!(
+            "{}[scroll {}/{} · ↑/↓/PgUp/PgDn/End/wheel] ",
+            title,
+            effective_scroll + 1,
+            max_scroll + 1
+        )
+    } else {
+        title
+    };
+
     let block = Block::default()
-        .title(title)
+        .title(full_title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(t.changed_fg))
         .style(modal_block_style(t));
@@ -3311,57 +3916,8 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
         ])
         .split(inner);
 
-    let mut lines: Vec<Line<'_>> = Vec::new();
-    if !quote_lines.is_empty() {
-        lines.extend(quote_lines);
-        lines.push(Line::raw(""));
-    }
-
-    lines.push(Line::from(vec![
-        Span::styled(
-            if comp.active_field == ComposerField::Body {
-                "Comment > "
-            } else {
-                "Comment:  "
-            },
-            Style::default().fg(t.accent),
-        ),
-        Span::styled(comp.body.as_str(), Style::default().fg(t.text)),
-        Span::styled(
-            if comp.active_field == ComposerField::Body {
-                "▏"
-            } else {
-                ""
-            },
-            Style::default().fg(t.changed_fg),
-        ),
-    ]));
-
-    if comp.is_suggestion() {
-        lines.push(Line::raw(""));
-        lines.push(Line::from(vec![
-            Span::styled(
-                if comp.active_field == ComposerField::Suggestion {
-                    "Replace > "
-                } else {
-                    "Replace:  "
-                },
-                Style::default().fg(t.added_fg),
-            ),
-            Span::styled(comp.suggestion.as_str(), Style::default().fg(t.text)),
-            Span::styled(
-                if comp.active_field == ComposerField::Suggestion {
-                    "▏"
-                } else {
-                    ""
-                },
-                Style::default().fg(t.changed_fg),
-            ),
-        ]));
-    }
-
     frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        Paragraph::new(lines).scroll((effective_scroll as u16, 0)),
         sections[0],
     );
 
@@ -6882,5 +7438,189 @@ while True:
         let drawer = render_to_string(&app, 110, 26);
         assert!(drawer.contains("T1 Details"), "\n{drawer}");
         assert!(drawer.contains("tail_sentinel_ok"), "\n{drawer}");
+    }
+
+    #[test]
+    fn brief_markdown_renders_headings_emphasis_code_lists_links_fences_and_scrolls_preserving_step_jumps() {
+        let (_tmp, mut app) = sample_app(130);
+        app.state.brief = Some(ReviewBrief {
+            summary: concat!(
+                "# Auth Refresh Summary\n",
+                "Checks **session token** trimming in `verify_token()` with *fast* path.\n",
+                "- Keep existing state intact\n",
+                "- Reference [Rex Docs](https://rex.superlogical.com)\n",
+                "```rust\n",
+                "let ok = verify_token(tok);\n",
+                "```"
+            )
+            .into(),
+            steps: vec![BriefStep {
+                file: "src/auth.rs".into(),
+                symbol: Some("verify_token".into()),
+                note: "Check **trim()** and [Rex Docs](https://rex.superlogical.com)".into(),
+            }],
+            risks: vec!["If input has spaces, **verify_token()** changes behavior".into()],
+            checks_run: vec!["Verified `verify_token(\"  12345678  \")` returns `true`".into()],
+            annotations: vec![BriefAnnotation {
+                file: "src/auth.rs".into(),
+                symbol: Some("verify_token".into()),
+                priority: ReviewSalience::Focus,
+                reason: "Core logic with `tok.trim()` boundary".into(),
+            }],
+            updated_at: 100,
+        });
+
+        // Collapsed banner shows clean first heading line without raw `#` or `**` and never smashes lines.
+        let collapsed = render_to_string(&app, 130, 32);
+        assert!(collapsed.contains("Auth Refresh Summary"), "\n{collapsed}");
+        assert!(!collapsed.contains("# Auth"), "\n{collapsed}");
+        assert!(!collapsed.contains("SummaryChecks"), "\n{collapsed}");
+
+        // Expanded banner renders headings, bold, inline code, bullet lists, links, and fenced code!
+        app.brief_expanded = true;
+        let expanded_wide = render_to_string(&app, 130, 36);
+        assert!(expanded_wide.contains("Auth Refresh Summary"), "\n{expanded_wide}");
+        assert!(expanded_wide.contains("session token"), "\n{expanded_wide}");
+        assert!(expanded_wide.contains("verify_token()"), "\n{expanded_wide}");
+        assert!(expanded_wide.contains("• Keep existing state intact"), "\n{expanded_wide}");
+        assert!(
+            expanded_wide.contains("Rex Docs (https://rex.superlogical.com)"),
+            "\n{expanded_wide}"
+        );
+        assert!(expanded_wide.contains("┌ rust"), "\n{expanded_wide}");
+        assert!(expanded_wide.contains("let ok = verify_token(tok);"), "\n{expanded_wide}");
+        assert!(!expanded_wide.contains("**session token**"), "\n{expanded_wide}");
+        assert!(!expanded_wide.contains("`verify_token()`"), "\n{expanded_wide}");
+        assert!(!expanded_wide.contains("```rust"), "\n{expanded_wide}");
+        assert!(!expanded_wide.contains("[Rex Docs]("), "\n{expanded_wide}");
+
+        // On shorter/narrower pane (78x24), expanded Brief scrolls cleanly via Alt+Down and wheel!
+        app.on_resize(78);
+        let narrow_top = render_to_string(&app, 78, 24);
+        assert!(narrow_top.contains("scroll "), "\n{narrow_top}");
+        assert!(app.hit_map.borrow().brief_max_scroll > 0);
+        for _ in 0..8 {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        }
+        let narrow_bot = render_to_string(&app, 78, 24);
+        assert!(
+            narrow_bot.contains("Checks:") && narrow_bot.contains("returns true"),
+            "scrolling expanded Brief must reveal Checks without raw backticks:\n{narrow_bot}"
+        );
+
+        // Pressing `1` while Brief is expanded still jumps directly to step 1 (`verify_token`).
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.active_file().map(|f| f.path.as_str()), Some("src/auth.rs"));
+        assert_eq!(app.active_symbol().map(|s| s.name.as_str()), Some("verify_token"));
+    }
+
+    #[test]
+    fn long_user_draft_260_chars_renders_completely_inline_and_in_threads_drawer_across_widths() {
+        let (_tmp, mut app) = sample_app(130);
+        app.state.threads.clear();
+        app.view_mode = ViewMode::FullFileDiff;
+        app.focus = Focus::Main;
+
+        // Reproduce ~260-char user draft saved locally with Enter ending in `END`.
+        let draft_260 = "Section-01 checking whitespace trimming and constant-time equality in verify_token; Section-02 checking boundary lengths for empty and padded strings; Section-03 verifying audit logging and error propagation without allocating extra buffers; final check END";
+        assert!(draft_260.len() >= 250);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        for ch in draft_260.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.composer.is_none());
+        assert_eq!(app.state.threads.len(), 1);
+        assert_eq!(app.state.threads[0].status, ThreadStatus::Draft);
+
+        // Wide (130 cols) & narrow (78 cols) inline display both show full draft through `END`!
+        let wide = render_to_string(&app, 130, 34);
+        assert!(wide.contains("Section-01"), "\n{wide}");
+        assert!(
+            wide.contains("final check END"),
+            "260-char draft must not be clipped on wide pane:\n{wide}"
+        );
+
+        app.on_resize(78);
+        let narrow = render_to_string(&app, 78, 34);
+        assert!(narrow.contains("Section-01"), "\n{narrow}");
+        assert!(
+            narrow.contains("final check END"),
+            "260-char draft must not be clipped on 78-col narrow pane:\n{narrow}"
+        );
+
+        // Threads drawer (`d`) shows full draft in detail pane, and Enter jumps back with `END` visible!
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let drawer = render_to_string(&app, 90, 26);
+        assert!(
+            drawer.contains("final check END"),
+            "Threads drawer detail pane must show full 260-char draft:\n{drawer}"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let after_jump = render_to_string(&app, 78, 34);
+        assert!(after_jump.contains("final check END"), "\n{after_jump}");
+    }
+
+    #[test]
+    fn composer_long_1000_char_draft_auto_scrolls_tail_and_supports_keyboard_and_wheel_scroll() {
+        let (_tmp, mut app) = sample_app(130);
+        app.view_mode = ViewMode::FullFileDiff;
+        app.focus = Focus::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+
+        // Build ~1000-char draft with numbered segments ending in `END-10`.
+        let mut long_text = String::new();
+        for idx in 1..=10 {
+            long_text.push_str(&format!(
+                "SEG-{idx:02} detailed review commentary verifying multi-line composer scrolling across desktop widths and ensuring tail visibility. "
+            ));
+        }
+        long_text.push_str("END-10");
+        assert!(long_text.len() >= 1000);
+
+        for ch in long_text.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+
+        // Across wide (130x28), medium (100x20), and narrow (76x18), auto-scroll MUST show `END-10▏`!
+        for (w, h) in [(130u16, 28u16), (100, 20), (76, 18)] {
+            let screen = render_to_string(&app, w, h);
+            assert!(
+                screen.contains("END-10▏"),
+                "composer at {w}x{h} must auto-scroll to keep tail `END-10▏` visible:\n{screen}"
+            );
+        }
+
+        // At 100x20, 1000-char draft overflows and supports Home / mouse wheel / End scrolling!
+        let _ = render_to_string(&app, 100, 20);
+        assert!(
+            app.hit_map.borrow().composer_max_scroll > 0,
+            "1000-char draft at 100x20 should overflow and enable scroll"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        let top_screen = render_to_string(&app, 100, 20);
+        assert!(top_screen.contains("SEG-01"), "Home must scroll to top:\n{top_screen}");
+        assert!(!top_screen.contains("END-10▏"), "\n{top_screen}");
+
+        // Scroll down via mouse wheel and End -> returns to `END-10▏`!
+        let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: modal.x + 2,
+            row: modal.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.composer.as_ref().unwrap().scroll != Some(0));
+
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let bot_screen = render_to_string(&app, 100, 20);
+        assert!(bot_screen.contains("END-10▏"), "End must snap back to tail:\n{bot_screen}");
+
+        // Esc cancels without saving or mutating review threads.
+        let threads_before = app.state.threads.len();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.composer.is_none());
+        assert_eq!(app.state.threads.len(), threads_before);
     }
 }
