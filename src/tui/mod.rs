@@ -220,6 +220,7 @@ pub enum ComposerField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposerState {
     editing: Option<ThreadId>,
+    recovered_note: Option<String>,
     pub mode: ComposerMode,
     pub body: String,
     pub suggestion: String,
@@ -236,6 +237,7 @@ impl ComposerState {
     ) -> Self {
         Self {
             editing: None,
+            recovered_note: None,
             mode: ComposerMode::NewThread {
                 anchor,
                 intent,
@@ -251,6 +253,7 @@ impl ComposerState {
     pub fn reopen(thread_id: String) -> Self {
         Self {
             editing: None,
+            recovered_note: None,
             mode: ComposerMode::ReopenThread { thread_id },
             body: String::new(),
             suggestion: String::new(),
@@ -548,6 +551,7 @@ pub struct UiHitMap {
     pub brief_area: Option<Rect>,
     pub brief_max_scroll: usize,
     pub max_code_offset: usize,
+    help_max_scroll: usize,
     pub preview_max_scroll: usize,
     wrap_extra: usize,
     code_rows: Vec<display::CodeRow>,
@@ -2321,7 +2325,7 @@ impl App {
                     }
                     KeyCode::Char('j') | KeyCode::Down => {
                         self.overlay = Overlay::Help {
-                            scroll: scroll.saturating_add(1).min(40),
+                            scroll: scroll.saturating_add(1).min(self.hit_map.borrow().help_max_scroll),
                         };
                     }
                     KeyCode::Char('k') | KeyCode::Up => {
@@ -2331,7 +2335,7 @@ impl App {
                     }
                     KeyCode::PageDown | KeyCode::Char(' ') => {
                         self.overlay = Overlay::Help {
-                            scroll: scroll.saturating_add(8).min(40),
+                            scroll: scroll.saturating_add(8).min(self.hit_map.borrow().help_max_scroll),
                         };
                     }
                     KeyCode::PageUp => {
@@ -2343,7 +2347,7 @@ impl App {
                         self.overlay = Overlay::Help { scroll: 0 };
                     }
                     KeyCode::Char('G') | KeyCode::End => {
-                        self.overlay = Overlay::Help { scroll: 40 };
+                        self.overlay = Overlay::Help { scroll: self.hit_map.borrow().help_max_scroll };
                     }
                     _ => {}
                 }
@@ -3341,7 +3345,7 @@ impl App {
             }
             Overlay::Help { scroll } => {
                 let next = if delta > 0 {
-                    scroll.saturating_add(delta as usize).min(40)
+                    scroll.saturating_add(delta as usize).min(self.hit_map.borrow().help_max_scroll)
                 } else {
                     scroll.saturating_sub(delta.unsigned_abs())
                 };
@@ -5299,7 +5303,10 @@ impl App {
                     thread.suggestion = suggestion;
                     id.clone()
                 } else {
-                    store::add_thread(&mut self.state, anchor, intent, body, suggestion)
+                    let note = self.state.pending_note().or(comp.recovered_note);
+                    let id = store::add_thread(&mut self.state, anchor, intent, body, suggestion);
+                    self.state.threads.last_mut().unwrap().review_note = note;
+                    id
                 };
                 self.clear_selection();
                 match self.save_review() {
@@ -5360,6 +5367,7 @@ impl App {
         comp.suggestion = thread.suggestion.clone().unwrap_or_default();
         self.overlay = Overlay::None;
         if delete {
+            comp.recovered_note.clone_from(&thread.review_note);
             let removed = self.state.threads.remove(selected);
             if let Err(err) = self.save_review() {
                 self.state.threads.insert(selected, removed);
@@ -5374,10 +5382,18 @@ impl App {
         }
     }
 
+    fn preview_agent(&self) -> Option<String> {
+        self.rex.as_ref()?;
+        self.linked_agent_display()
+    }
+
     fn open_preview(&mut self) {
         if self.pending_send_count() == 0 {
             self.status_message = Some("No pending threads to preview.".into());
             return;
+        }
+        if self.state.rex.agent_block_id.is_none() {
+            self.resolve_agent_block();
         }
         self.overlay = Overlay::Preview { scroll: 0, edit: None };
     }
@@ -5417,12 +5433,12 @@ impl App {
             KeyCode::PageDown => self.scroll_overlay(6),
             KeyCode::PageUp => self.scroll_overlay(-6),
             KeyCode::Char('e') => {
-                let note = self.state.threads.iter().filter(|t| t.status.is_pending_send())
-                    .find_map(|t| t.review_note.clone()).unwrap_or_default();
+                let note = self.state.pending_note().unwrap_or_default();
                 self.overlay = Overlay::Preview { scroll: 0, edit: Some(note) };
             }
             KeyCode::Char('y') => self.copy_review(),
-            KeyCode::Char(c @ ('s' | 'S')) => {
+            KeyCode::Char('@') if self.rex.is_some() => self.open_agent_picker(),
+            KeyCode::Char(c @ ('s' | 'S')) if self.preview_agent().is_some() => {
                 self.overlay = Overlay::None;
                 self.dispatch_pending_threads(c == 'S');
             }
@@ -5543,8 +5559,8 @@ impl App {
             }
             self.focus = Focus::Main;
             self.status_message = Some(format!(
-                "Jumped to {} ({}:{})",
-                thread.id, thread.anchor.file, thread.anchor.start_line
+                "Jumped to {} ({})",
+                thread.id, thread.anchor.location()
             ));
         } else {
             self.status_message = Some(format!(
@@ -6350,12 +6366,7 @@ impl App {
                 Some(p.block_id.as_str()) != self_block
                     && p.cwd
                         .as_deref()
-                        .is_some_and(|c| c.starts_with(&self.state.repo_root))
-            })
-            .or_else(|| {
-                panes
-                    .iter()
-                    .find(|p| Some(p.block_id.as_str()) != self_block)
+                        .is_some_and(|c| Path::new(c).starts_with(&self.state.repo_root))
             })?;
         self.state.rex.agent_block_id = Some(chosen.block_id.clone());
         self.linked_agent_label = Some(chosen.display_name());

@@ -3376,8 +3376,8 @@ fn render_thread_header_line(
         thread_status_style(t, tr.status),
     );
     match tr.anchor.kind {
-        crate::model::AnchorKind::File => push("file ".into(), Style::default().fg(t.accent)),
-        crate::model::AnchorKind::Hunk => push("hunk ".into(), Style::default().fg(t.accent)),
+        crate::model::AnchorKind::File => push(" · file".into(), Style::default().fg(t.accent)),
+        crate::model::AnchorKind::Hunk => push(" · hunk".into(), Style::default().fg(t.accent)),
         _ => {}
     }
     if tr.anchor.end_line > tr.anchor.start_line {
@@ -3874,6 +3874,12 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let t = &app.theme;
     let rail_visible = app.is_rail_visible(area.width);
     let actions = match (app.focus, app.view_mode, rail_visible) {
+        (Focus::FileRail, _, true) if app.browse.tree.is_some() => [
+            ("Enter", "open"), ("4", "changes"), ("Tab", "code"), ("Ctrl+G", "search"),
+        ],
+        _ if app.preview.is_some() => [
+            ("m", "source"), ("c", "comment"), ("Enter", "link"), ("j/k", "move"),
+        ],
         (Focus::FileRail, _, true) => [
             ("Enter", "open"), ("Space", "reviewed"), ("Tab", "code"), ("[ / ]", "file"),
         ],
@@ -3960,7 +3966,9 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
                 .max(12);
             let mut q_lines = Vec::new();
             let raw_lines: Vec<&str> = anchor.snippet.lines().collect();
-            if raw_lines.is_empty() {
+            if anchor.kind == crate::model::AnchorKind::File {
+                q_lines.push(Line::styled(format!("Whole file · {}", anchor.file), Style::default().fg(t.accent)));
+            } else if raw_lines.is_empty() {
                 q_lines.push(Line::from(vec![
                     Span::styled(
                         format!("> {line_tag}: "),
@@ -4526,12 +4534,15 @@ fn draw_preview(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize, edi
         append("Overall note", accent);
         append(&format!("{input}▏"), text);
     } else {
-        let recipient = app.state.rex.agent_block_id.as_deref().unwrap_or("Clipboard");
-        append(&format!("To  {recipient}"), muted);
-        let note = drafts.iter().find_map(|tr| tr.review_note.as_deref());
+        if let Some(recipient) = app.preview_agent() {
+            append(&format!("To  {recipient}"), muted);
+        } else if app.rex.is_some() {
+            append("No linked agent · @ to choose one", muted);
+        }
+        let note = app.state.pending_note();
         if let Some(note) = note {
             append("Overall note", accent);
-            append(note, text);
+            append(&note, text);
         }
         for tr in drafts {
             append(" ", muted);
@@ -4554,7 +4565,9 @@ fn draw_preview(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize, edi
     frame.render_widget(Paragraph::new(Text::from(lines.into_iter().skip(start).collect::<Vec<_>>())), body);
     let hint = if edit.is_some() {
         "Enter Save   Esc Cancel"
-    } else if inner.width < 55 {
+    } else if app.preview_agent().is_none() {
+        "e Note   y Copy   Esc Close"
+    } else if inner.width < 62 {
         "e Note  y Copy  s Paste  S Send"
     } else {
         "e Overall note    y Copy    s Paste    S Send    Esc Close"
@@ -5363,7 +5376,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
     let compact = inner_w < 78;
 
     let heading = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
-    let lines: Vec<Line<'static>> = if compact {
+    let mut lines: Vec<Line<'static>> = if compact {
         vec![
             Line::from(Span::styled("Navigation & Diff", heading)),
             Line::from(format!(" {rex_toggle:<12} Toggle Rex Scope")),
@@ -5391,9 +5404,6 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from(" S / s / r    Send & submit / Paste drafts / Reload"),
             Line::from(" o / O / q    Rex viewer (ro) / Open $EDITOR / Quit"),
             Line::raw(""),
-            Line::from(Span::styled("Mouse (Shift/Option drag copies text)", heading)),
-            Line::from(" Click header tabs, [Files z], rail & Brief steps"),
-            Line::from(" Click/drag line gutter for range · Right-click Explain"),
         ]
     } else {
         vec![
@@ -5423,15 +5433,37 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from("  S / s / r       Send & submit / Paste drafts / Reload"),
             Line::from("  o / O / q       Rex viewer (read-only) / Open in $EDITOR / Quit"),
             Line::raw(""),
-            Line::from(Span::styled(
-                "Mouse  (hold Shift or Option to drag-select native terminal text)",
-                heading,
-            )),
-            Line::from("  Click header tabs/scope/layout/drafts/agent · Click rail folders/files/✓"),
-            Line::from("  Click or drag line-number gutter for single/multi-line · Right-click: Explain"),
-            Line::from("  Click Brief steps to jump · Click inline chips & modal buttons · Wheel scrolls"),
+            Line::from("  Shift or Option with drag selects native terminal text"),
         ]
     };
+
+    lines.push(Line::styled("Files & review", heading));
+    for (keys, label) in [
+        ("w  < >", "Wrap code · resize file rail"),
+        ("( )  :", "Previous / next hunk · go to line"),
+        ("Ctrl+F", "Find in file"),
+        ("Ctrl+G", "Search worktree"),
+        ("4  m", "All Files · Markdown preview"),
+        ("W  D", "Switch checkout · external diff"),
+        ("C Space", "Pin range start · Enter to compare"),
+        ("P", "Pull request · n/N comments · o browser"),
+        ("gf", "Comment on file · c on a hunk header"),
+        ("d e / d D", "Edit / delete selected draft"),
+        ("U", "Recover deleted or cancelled draft"),
+        ("p  y", "Preview and add note · copy review"),
+        ("Drag", "Copy code · resize rail at divider"),
+        ("Ctrl+click", "Open web link in code"),
+    ] {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {keys:<12}"), Style::default().fg(t.text)),
+            Span::styled(label, Style::default().fg(t.text_dim)),
+        ]));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::styled("Mouse (Shift/Option drag copies text)", heading));
+    lines.push(Line::from(" Click or drag gutter to comment · right-click to explain"));
+    lines.push(Line::from(" Click file names, Brief steps and thread actions"));
 
     // Compute wrapped visual line count so scroll clamps cleanly without blank overshoot.
     let wrapped_rows: usize = lines
@@ -5446,6 +5478,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
         })
         .sum();
     let max_scroll = wrapped_rows.saturating_sub(inner_h);
+    app.hit_map.borrow_mut().help_max_scroll = max_scroll;
     let clamped_scroll = scroll.min(max_scroll);
 
     let title = if max_scroll > 0 {
@@ -5946,6 +5979,28 @@ mod tests {
         app.handle_mouse(click_left(1, 0));
         app.handle_key(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE));
         assert_eq!(app.composer.unwrap().body, "test\nS");
+    }
+
+    #[test]
+    fn overall_note_follows_new_and_recovered_drafts() {
+        let (_tmp, mut app) = sample_app(100);
+        app.store = None;
+        app.state.threads[0].status = ThreadStatus::Draft;
+        app.state.threads[0].review_note = Some("Batch note".into());
+        app.change_draft(0, true);
+        for ch in ['U', '\n', 'g', 'f', 'x', '\n', 'p'] {
+            let key = if ch == '\n' { KeyCode::Enter } else { KeyCode::Char(ch) };
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+            if ch == 'f' {
+                let screen = render_to_string(&app, 100, 30);
+                assert!(screen.contains("Whole file · src/auth.rs") && !screen.contains("L0:"));
+            }
+        }
+        assert_eq!(app.state.threads.len(), 2);
+        assert!(app.state.threads.iter().all(|t| t.review_note.as_deref() == Some("Batch note")));
+        let screen = render_to_string(&app, 70, 24);
+        assert_eq!(screen.matches("Batch note").count(), 1);
+        assert!(!screen.contains("S Send"));
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {

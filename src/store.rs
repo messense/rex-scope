@@ -470,6 +470,7 @@ pub fn resolve_thread(state: &mut ReviewState, thread_id: &str) -> Result<()> {
 
 pub fn reopen_thread(state: &mut ReviewState, thread_id: &str, note: String) -> Result<()> {
     let now = unix_now();
+    let note_for_batch = state.pending_note();
     let round = state.round;
     let thread = state
         .threads
@@ -477,7 +478,7 @@ pub fn reopen_thread(state: &mut ReviewState, thread_id: &str, note: String) -> 
         .find(|t| t.id.as_str() == thread_id)
         .with_context(|| format!("thread not found: {thread_id}"))?;
     thread.status = ThreadStatus::Reopened;
-    thread.review_note = None;
+    thread.review_note = note_for_batch;
     if !note.trim().is_empty() {
         thread.replies.push(ThreadReply {
             author: ReplyAuthor::Human,

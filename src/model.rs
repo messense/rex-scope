@@ -470,6 +470,11 @@ pub struct ReviewState {
 }
 
 impl ReviewState {
+    pub fn pending_note(&self) -> Option<String> {
+        self.threads.iter().filter(|t| t.status.is_pending_send())
+            .find_map(|t| t.review_note.clone())
+    }
+
     pub fn next_thread_id(&self) -> ThreadId {
         let max_num = self
             .threads
