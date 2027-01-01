@@ -1,4 +1,4 @@
-use crate::languages::{detect_lang, ts_language};
+use crate::languages::{LangKind, detect_lang, ts_language};
 use std::ops::Range;
 use std::path::Path;
 use tree_sitter::{Node, Parser};
@@ -33,7 +33,9 @@ impl FileHighlights {
         let line_count = source.lines().count().max(1);
         let mut lines = vec![Vec::new(); line_count];
 
-        if let Some(lang) = detect_lang(path).and_then(ts_language) {
+        if let Some(kind) = detect_lang(path)
+            && let Some(lang) = ts_language(kind)
+        {
             let mut parser = Parser::new();
             if parser.set_language(&lang).is_ok()
                 && let Some(tree) = parser.parse(source, None)
@@ -45,7 +47,7 @@ impl FileHighlights {
                         line_starts.push(i + 1);
                     }
                 }
-                collect_leaf_tokens(tree.root_node(), source, &line_starts, &mut lines);
+                collect_leaf_tokens(kind, tree.root_node(), source, &line_starts, &mut lines);
                 for row in &mut lines {
                     row.sort_by_key(|(r, _)| r.start);
                 }
@@ -221,10 +223,29 @@ pub fn inline_diff_ranges(old: &str, new: &str) -> (Option<Range<usize>>, Option
     (old_range, new_range)
 }
 
-fn classify_ts_node(node: Node<'_>, source: &str) -> TokenKind {
+fn classify_ts_node(lang: LangKind, node: Node<'_>, source: &str) -> TokenKind {
     let kind = node.kind();
     let parent_kind = node.parent().map(|p| p.kind()).unwrap_or("");
 
+    if lang == LangKind::Hcl {
+        match (parent_kind, kind) {
+            ("block", "identifier") => return TokenKind::Keyword,
+            ("function_call", "identifier") => return TokenKind::Function,
+            ("variable_expr", "identifier") => return TokenKind::Type,
+            ("get_attr", "identifier") => return TokenKind::Attribute,
+            (_, "numeric_lit" | "bool_lit" | "null_lit") => return TokenKind::Number,
+            (
+                _,
+                "template_literal"
+                | "heredoc_identifier"
+                | "quoted_template_start"
+                | "quoted_template_end",
+            ) => {
+                return TokenKind::String;
+            }
+            _ => {}
+        }
+    }
     if kind.contains("comment") {
         return TokenKind::Comment;
     }
@@ -332,6 +353,7 @@ fn classify_ts_node(node: Node<'_>, source: &str) -> TokenKind {
 }
 
 fn collect_leaf_tokens(
+    lang: LangKind,
     node: Node<'_>,
     source: &str,
     line_starts: &[usize],
@@ -345,7 +367,8 @@ fn collect_leaf_tokens(
             || kind_name.contains("comment")
             || matches!(
                 kind_name,
-                "quoted_key"
+                "string_lit"
+                    | "quoted_key"
                     | "block_scalar"
                     | "double_quote_scalar"
                     | "single_quote_scalar"
@@ -362,7 +385,7 @@ fn collect_leaf_tokens(
         if !is_atomic && cursor.goto_first_child() {
             continue;
         }
-        let tok = classify_ts_node(node, source);
+        let tok = classify_ts_node(lang, node, source);
         if tok != TokenKind::Plain {
             let start_row = node.start_position().row;
             let end_row = node.end_position().row;
@@ -399,13 +422,8 @@ fn highlight_single_line_fallback(path: &str, line: &str) -> Vec<(Range<usize>, 
 }
 
 fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if ext == "md" {
+    let lang = detect_lang(path);
+    if lang == Some(LangKind::Markdown) {
         let trimmed = line.trim_start();
         if trimmed.starts_with('#') {
             return vec![(0..line.len(), TokenKind::Function)];
@@ -415,6 +433,20 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
         }
     }
 
+    let hash_comments = matches!(
+        lang,
+        Some(
+            LangKind::Hcl
+                | LangKind::Python
+                | LangKind::Ruby
+                | LangKind::Php
+                | LangKind::Toml
+                | LangKind::Yaml
+                | LangKind::Bash
+        )
+    ) || Path::new(path)
+        .extension()
+        .is_none_or(|ext| ext.eq_ignore_ascii_case("zsh"));
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -423,18 +455,14 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
         let b = bytes[i];
         // Line comments
         if (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/')
-            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' && ext == "lua")
-            || (b == b'#'
-                && matches!(
-                    ext.as_str(),
-                    "py" | "pyi" | "rb" | "php" | "toml" | "yaml" | "yml" | "sh" | "bash" | "zsh" | ""
-                ))
+            || (b == b'-' && bytes.get(i + 1) == Some(&b'-') && lang == Some(LangKind::Lua))
+            || (b == b'#' && hash_comments)
         {
             out.push((i..bytes.len(), TokenKind::Comment));
             break;
         }
         // Rust lifetimes (`'static`, `'a`, `'_`) must not be misparsed as unclosed char strings.
-        if b == b'\'' && ext == "rs" {
+        if b == b'\'' && lang == Some(LangKind::Rust) {
             let start = i;
             if i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
                 let mut end = i + 2;
@@ -510,7 +538,19 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
                 i += 1;
             }
             let word = &line[start..i];
-            if is_common_keyword(word) {
+            if is_common_keyword(word)
+                || (lang == Some(LangKind::Hcl)
+                    && matches!(
+                        word,
+                        "terraform"
+                            | "provider"
+                            | "resource"
+                            | "data"
+                            | "variable"
+                            | "output"
+                            | "locals"
+                    ))
+            {
                 out.push((start..i, TokenKind::Keyword));
             } else if is_primitive_type(word) {
                 out.push((start..i, TokenKind::Type));
@@ -696,6 +736,39 @@ fn materialize_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "extra-languages")]
+    #[test]
+    fn hcl_highlights_blocks_attributes_expressions_and_comments() {
+        let source = "resource \"aws_instance\" \"web\" {\n  count = max(var.size, 2) # note\n}";
+        let hl = FileHighlights::build("main.tf", source);
+        let mut spans = Vec::new();
+        for (idx, line) in source.lines().enumerate() {
+            spans.extend(hl.highlight_line(Some(idx as u32 + 1), line, None, "main.tf"));
+        }
+        for (text, kind) in [
+            ("resource", TokenKind::Keyword),
+            ("\"web\"", TokenKind::String),
+            ("count", TokenKind::Attribute),
+            ("max", TokenKind::Function),
+            ("size", TokenKind::Attribute),
+            ("2", TokenKind::Number),
+            ("# note", TokenKind::Comment),
+        ] {
+            assert!(
+                spans.iter().any(|s| s.text == text && s.kind == kind),
+                "{text}: {spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terraform_fence_supports_hcl_comments_without_a_parser() {
+        let path = crate::languages::fence_path("terraform");
+        let spans = highlight_standalone_line(&path, "resource \"x\" \"y\" { # note", None);
+        assert_eq!(spans.first().unwrap().kind, TokenKind::Keyword);
+        assert_eq!(spans.last().unwrap().kind, TokenKind::Comment);
+    }
 
     #[cfg(feature = "extra-languages")]
     #[test]

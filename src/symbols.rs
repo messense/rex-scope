@@ -19,7 +19,6 @@ const LOCKFILES: &[&str] = &[
 
 const CORE_DIRS: &[&str] = &["src", "lib", "cmd", "pkg", "app"];
 const MUTED_DIRS: &[&str] = &["dist", "build"];
-const CONFIG_EXTS: &[&str] = &["toml", "json", "yaml", "yml", "md"];
 
 /// Classifies a repository-relative file path into `(FileImportance, muted)`.
 pub fn classify_file(path: &str) -> (FileImportance, bool) {
@@ -78,10 +77,10 @@ fn is_test_file(filename: &str, dir_segments: &[&str]) -> bool {
 }
 
 fn is_config_file(filename: &str) -> bool {
-    Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| CONFIG_EXTS.iter().any(|c| c.eq_ignore_ascii_case(ext)))
+    matches!(
+        detect_lang(filename),
+        Some(LangKind::Hcl | LangKind::Toml | LangKind::Json | LangKind::Yaml | LangKind::Markdown)
+    )
 }
 
 #[derive(Debug)]
@@ -308,7 +307,7 @@ fn collect_ts_symbols(
         }
         LangKind::Python => collect_python(node, src, lines, parent, depth, out),
         LangKind::Go => collect_go(node, src, lines, parent, depth, out),
-        LangKind::Toml | LangKind::Yaml | LangKind::Json => {
+        LangKind::Hcl | LangKind::Toml | LangKind::Yaml | LangKind::Json => {
             config::collect(lang, node, src, parent, depth, out);
         }
         LangKind::Markdown => {}
@@ -826,6 +825,9 @@ mod tests {
         assert_eq!(classify_file("src/app.test.tsx"), (FileImportance::Tests, false));
         assert_eq!(classify_file("web/button.spec.ts"), (FileImportance::Tests, false));
 
+        for path in ["main.tf", "dev.tfvars", "terragrunt.hcl", "app.tofu", "dev.tofuvars"] {
+            assert_eq!(classify_file(path), (FileImportance::Config, false));
+        }
         assert_eq!(classify_file("Cargo.toml"), (FileImportance::Config, false));
         assert_eq!(classify_file("tsconfig.json"), (FileImportance::Config, false));
         assert_eq!(classify_file(".github/ci.yaml"), (FileImportance::Config, false));

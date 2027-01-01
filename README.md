@@ -24,7 +24,7 @@ Install `rex-scope` from a local checkout with Cargo:
 cargo install --path .
 ```
 
-The default build includes all 20 Tree-sitter grammars. For a smaller binary, use `cargo install --path . --no-default-features`. This disables `extra-languages` and keeps Rust, JavaScript, TypeScript, TSX, Go, Python, and Markdown heading navigation.
+The default build includes all 21 Tree-sitter grammars. For a smaller binary, use `cargo install --path . --no-default-features`. This disables `extra-languages` and keeps Rust, JavaScript, TypeScript, TSX, Go, Python, and Markdown heading navigation.
 
 Install the Rex Lua plugin, idle watcher, `init.lua` wiring, and agent skill, then reload Rex:
 
@@ -68,7 +68,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 ### Review views and diff scopes
 
 - **File rail and importance grouping.** Core source files appear ahead of tests and configuration, while lockfiles, snapshots, and generated assets stay under a muted group (`M` toggles visibility). Narrow desktop panes (`< 96` columns) collapse the file rail into a clickable `[Files z]` toggle.
-- **Tree-sitter symbols and highlighting.** Browse declarations in Bash, C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript, TSX, and Zig. For configuration files, navigate TOML tables and arrays of tables, YAML mapping keys, and JSON object keys. Markdown uses heading navigation. Other text files use fallback highlighting.
+- **Tree-sitter symbols and highlighting.** Browse declarations in Bash, C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript, TSX, and Zig. For configuration files, navigate HCL blocks and attributes (`.hcl`, `.tf`, `.tfvars`, `.tofu`, `.tofuvars`), TOML tables and arrays of tables, YAML mapping keys, and JSON object keys. Markdown uses heading navigation. Other text files use fallback highlighting.
 - **Diff scopes.** Press `v` to open the scope menu, `B` to compare with a branch, `C` to pick a commit, or `Shift+Tab` to cycle scopes (`uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff`).
 - **Reviewed progress.** Press `Space` to toggle hunk-hashed reviewed marks on a symbol, file, or folder, or `V` to toggle the active file. Marks invalidate automatically when the underlying diff hunk changes.
 

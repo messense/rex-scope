@@ -21,6 +21,7 @@ pub(crate) enum LangKind {
     Php,
     Bash,
     Zig,
+    Hcl,
     Toml,
     Yaml,
     Json,
@@ -57,6 +58,7 @@ pub(crate) fn detect_lang(path: &str) -> Option<LangKind> {
         "php" | "phtml" => Php,
         "sh" | "bash" => Bash,
         "zig" => Zig,
+        "hcl" | "tf" | "tfvars" | "tofu" | "tofuvars" => Hcl,
         "toml" => Toml,
         "yaml" | "yml" => Yaml,
         "json" => Json,
@@ -100,6 +102,8 @@ pub(crate) fn ts_language(kind: LangKind) -> Option<Language> {
             #[cfg(feature = "extra-languages")]
             Zig => tree_sitter_zig::LANGUAGE,
             #[cfg(feature = "extra-languages")]
+            Hcl => tree_sitter_hcl::LANGUAGE,
+            #[cfg(feature = "extra-languages")]
             Toml => tree_sitter_toml_ng::LANGUAGE,
             #[cfg(feature = "extra-languages")]
             Yaml => tree_sitter_yaml::LANGUAGE,
@@ -127,6 +131,7 @@ pub(crate) fn fence_path(info: &str) -> String {
         "kotlin" => "kt",
         "ruby" => "rb",
         "shell" | "zsh" => "sh",
+        "terraform" | "opentofu" => "hcl",
         other => other,
     };
     format!("snippet.{ext}")
