@@ -842,6 +842,7 @@ fn cmd_brief(args: BriefArgs) -> Result<()> {
     let brief = ReviewBrief {
         summary: args.summary,
         steps: args.steps.iter().map(|s| parse_brief_step(s)).collect(),
+        annotations: Vec::new(),
         risks: args.risks,
         checks_run: args.checks,
         updated_at: unix_now(),

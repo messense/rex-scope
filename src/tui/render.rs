@@ -2908,6 +2908,7 @@ mod tests {
                     symbol: Some("verify_token".into()),
                     note: "Core timing-safe comparison".into(),
                 }],
+                annotations: Vec::new(),
                 risks: vec!["Empty tokens now return false earlier".into()],
                 checks_run: vec!["cargo test".into()],
                 updated_at: 1_700_000_000,

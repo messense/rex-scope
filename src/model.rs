@@ -259,16 +259,70 @@ pub struct BriefStep {
     pub note: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSalience {
+    Focus,
+    Normal,
+    Low,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefAnnotation {
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    pub priority: ReviewSalience,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewBrief {
     pub summary: String,
     #[serde(default)]
     pub steps: Vec<BriefStep>,
     #[serde(default)]
+    pub annotations: Vec<BriefAnnotation>,
+    #[serde(default)]
     pub risks: Vec<String>,
     #[serde(default)]
     pub checks_run: Vec<String>,
     pub updated_at: u64,
+}
+
+impl ReviewBrief {
+    /// Resolves the agent-declared review salience and short reason for a file (and optional symbol).
+    /// Explicitly declared `annotations` take precedence; otherwise any `step` mentioning the file/symbol
+    /// elevates it to `Focus` with its step note as the reason.
+    pub fn salience_for(&self, file: &str, symbol: Option<&str>) -> Option<(ReviewSalience, &str)> {
+        if let Some(sym) = symbol
+            && let Some(ann) = self
+                .annotations
+                .iter()
+                .find(|a| a.file == file && a.symbol.as_deref() == Some(sym))
+        {
+            return Some((ann.priority, ann.reason.as_str()));
+        }
+        if let Some(ann) = self
+            .annotations
+            .iter()
+            .find(|a| a.file == file && a.symbol.is_none())
+        {
+            return Some((ann.priority, ann.reason.as_str()));
+        }
+        if let Some(sym) = symbol
+            && let Some(step) = self
+                .steps
+                .iter()
+                .find(|s| s.file == file && s.symbol.as_deref() == Some(sym))
+        {
+            return Some((ReviewSalience::Focus, step.note.as_str()));
+        }
+        if let Some(step) = self.steps.iter().find(|s| s.file == file) {
+            return Some((ReviewSalience::Focus, step.note.as_str()));
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

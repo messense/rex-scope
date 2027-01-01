@@ -1,10 +1,12 @@
 pub mod agent;
 pub mod highlight;
 pub mod install;
+pub mod lsp;
 pub mod model;
 pub mod protocol;
 pub mod rex;
 pub mod store;
 pub mod symbols;
+pub mod theme;
 pub mod tui;
 pub mod vcs;
