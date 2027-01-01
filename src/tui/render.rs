@@ -4011,6 +4011,9 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         (Focus::FileRail, _, true) => [
             ("Enter", "open"), ("Space", "reviewed"), ("Tab", "code"), ("[ / ]", "file"),
         ],
+        _ if app.hit_map.borrow().note_outdated => [
+            ("gx", "dismiss"), ("gn", "next note"), ("ga", "hide"), ("gN", "previous"),
+        ],
         _ if app.hit_map.borrow().active_note.is_some() => [
             ("gq", "ask"), ("gx", "dismiss"), ("gn", "next note"), ("ga", "hide"),
         ],
@@ -6254,7 +6257,8 @@ mod tests {
             assert!(render_to_string(&app, width, 24).contains("Outdated"));
             app.handle_key(press('g'));
             app.handle_key(press('n'));
-            render_to_string(&app, width, 24);
+            let outdated = render_to_string(&app, width, 24);
+            assert!(!outdated.contains("gq ask"));
             app.handle_key(press('g'));
             app.handle_key(press('x'));
             assert!(app.state.agent_notes[0].dismissed);

@@ -148,6 +148,7 @@ impl Notes {
             if selected {
                 let mut hits = app.hit_map.borrow_mut();
                 hits.active_note = Some(note.id.clone());
+                hits.note_outdated = stale;
                 hits.note_max_scroll = max;
             }
             out.0.insert(index, (note.id.clone(), lines));

@@ -567,6 +567,7 @@ pub struct UiHitMap {
     wrap_extra: usize,
     code_rows: Vec<display::CodeRow>,
     active_note: Option<String>,
+    note_outdated: bool,
     note_max_scroll: usize,
     pub composer_max_scroll: usize,
     pub overlay_modal_area: Option<Rect>,
@@ -583,6 +584,7 @@ impl UiHitMap {
         self.wrap_extra = 0;
         self.code_rows.clear();
         self.active_note = None;
+        self.note_outdated = false;
         self.note_max_scroll = 0;
         self.composer_max_scroll = 0;
         self.overlay_modal_area = None;
