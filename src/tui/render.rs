@@ -3804,7 +3804,8 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
                 Some(DiffLineKind::Context) => ("context", " ", t.text_muted),
                 None => ("symbol", " ", t.accent),
             };
-            let title = format!(" New Thread [{}] · {loc} [{badge}] ", intent.label());
+            let action = if comp.editing.is_some() { "Edit Draft" } else { "New Thread" };
+            let title = format!(" {action} [{}] · {loc} [{badge}] ", intent.label());
             let line_tag = if anchor.end_line > anchor.start_line {
                 format!("L{}–{}", anchor.start_line, anchor.end_line)
             } else {
@@ -4351,7 +4352,7 @@ fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: 
 
     let block = Block::default()
         .title(format!(
-            " Threads ({}) [Enter/click: jump  a: resolve  R: reopen  S: send  s: paste  Esc: close] ",
+            " Threads ({}) [e: edit  D: delete  Enter: jump  a: resolve  R: reopen  Esc: close] ",
             app.state.threads.len()
         ))
         .borders(Borders::ALL)
@@ -5567,6 +5568,30 @@ mod tests {
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.current_diff_cursor_line(), Some(11));
+    }
+
+    #[test]
+    fn edit_delete_and_recover_only_drafts() {
+        let (_tmp, mut app) = sample_app(130);
+        app.store = None;
+        app.change_draft(0, true);
+        assert_eq!(app.state.threads.len(), 1);
+        let mut press = |key| app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+        press(KeyCode::Char('c'));
+        press(KeyCode::Char('A'));
+        press(KeyCode::Enter);
+        let original = app.state.threads[1].clone();
+        app.change_draft(1, false);
+        app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.state.threads[1].body, "AB");
+        assert_eq!(app.state.threads[1].id, original.id);
+        app.change_draft(1, true);
+        assert_eq!(app.state.threads.len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.state.threads[1].anchor, original.anchor);
+        assert_eq!(app.state.threads[1].body, "AB");
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {

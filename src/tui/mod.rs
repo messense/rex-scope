@@ -210,6 +210,7 @@ pub enum ComposerField {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposerState {
+    editing: Option<ThreadId>,
     pub mode: ComposerMode,
     pub body: String,
     pub suggestion: String,
@@ -225,6 +226,7 @@ impl ComposerState {
         line_kind: Option<DiffLineKind>,
     ) -> Self {
         Self {
+            editing: None,
             mode: ComposerMode::NewThread {
                 anchor,
                 intent,
@@ -239,6 +241,7 @@ impl ComposerState {
 
     pub fn reopen(thread_id: String) -> Self {
         Self {
+            editing: None,
             mode: ComposerMode::ReopenThread { thread_id },
             body: String::new(),
             suggestion: String::new(),
@@ -600,6 +603,7 @@ pub struct App {
     pub rex: Option<RexClient>,
     pub linked_agent_label: Option<String>,
     pub pending_paste_submit: Option<PendingPasteSubmit>,
+    recoverable: Option<ComposerState>,
     goto_line: Option<String>,
     pub pending_editor_launch: Option<EditorLaunchRequest>,
     pub theme: Theme,
@@ -707,6 +711,7 @@ impl App {
             rex,
             linked_agent_label: None,
             pending_paste_submit: None,
+            recoverable: None,
             goto_line: None,
             pending_editor_launch: None,
             theme: Theme::ansi_fallback(),
@@ -2613,6 +2618,13 @@ impl App {
                 self.toggle_file_reviewed_and_save(idx);
             }
             KeyCode::Char('c') => self.open_new_composer(ThreadIntent::Fix),
+            KeyCode::Char('U') => {
+                self.composer = self.recoverable.take();
+                if self.composer.is_none() {
+                    self.status_message = Some("No cancelled or deleted draft.".into());
+                }
+            }
+            KeyCode::Char('y') => self.copy_review(),
             KeyCode::Char('Q') => self.open_new_composer(ThreadIntent::Question),
             KeyCode::Char('x') => self.instant_explain(false),
             KeyCode::Char('a') => self.resolve_active_thread(),
@@ -5043,8 +5055,12 @@ impl App {
     fn handle_composer_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
-                self.composer = None;
-                self.status_message = Some("Cancelled comment.".into());
+                if let Some(comp) = self.composer.take()
+                    && (!comp.body.is_empty() || !comp.suggestion.is_empty())
+                {
+                    self.recoverable = Some(comp);
+                    self.status_message = Some("Cancelled comment · U to recover".into());
+                }
             }
             KeyCode::Tab => {
                 if let Some(comp) = self.composer.as_mut()
@@ -5143,7 +5159,20 @@ impl App {
                 } else {
                     None
                 };
-                let tid = store::add_thread(&mut self.state, anchor, intent, body, suggestion);
+                let tid = if let Some(id) = &comp.editing {
+                    let Some(thread) = self.state.threads.iter_mut()
+                        .find(|t| t.id == *id && t.status == ThreadStatus::Draft)
+                    else {
+                        self.status_message = Some("Draft no longer available.".into());
+                        return;
+                    };
+                    thread.body = body;
+                    thread.intent = intent;
+                    thread.suggestion = suggestion;
+                    id.clone()
+                } else {
+                    store::add_thread(&mut self.state, anchor, intent, body, suggestion)
+                };
                 self.clear_selection();
                 match self.save_review() {
                     Ok(()) => {
@@ -5192,9 +5221,51 @@ impl App {
         }
     }
 
+    fn change_draft(&mut self, selected: usize, delete: bool) {
+        let Some(thread) = self.state.threads.get(selected) else { return };
+        if thread.status != ThreadStatus::Draft {
+            self.status_message = Some("Only unsent drafts can be edited or deleted.".into());
+            return;
+        }
+        let mut comp = ComposerState::new_thread(thread.anchor.clone(), thread.intent, None);
+        comp.body.clone_from(&thread.body);
+        comp.suggestion = thread.suggestion.clone().unwrap_or_default();
+        self.overlay = Overlay::None;
+        if delete {
+            let removed = self.state.threads.remove(selected);
+            if let Err(err) = self.save_review() {
+                self.state.threads.insert(selected, removed);
+                self.status_message = Some(format!("Could not delete draft: {err}"));
+                return;
+            }
+            self.recoverable = Some(comp);
+            self.status_message = Some(format!("Deleted draft {} · U to recover", removed.id));
+        } else {
+            comp.editing = Some(thread.id.clone());
+            self.composer = Some(comp);
+        }
+    }
+
+    fn copy_review(&mut self) {
+        let drafts: Vec<_> = self.state.threads.iter()
+            .filter(|t| t.status.is_pending_send()).collect();
+        if drafts.is_empty() {
+            self.status_message = Some("No pending threads to copy.".into());
+            return;
+        }
+        let prompt = agent::build_dispatch_prompt(&self.state, &drafts, DispatchMode::Inline);
+        self.status_message = Some(match RexClient::copy_to_clipboard(&prompt) {
+            Ok(()) => format!("Copied {} thread(s) · drafts kept", drafts.len()),
+            Err(err) => format!("Could not copy review: {err}"),
+        });
+    }
+
     fn handle_threads_overlay_key(&mut self, key: KeyEvent, selected: usize) {
         let count = self.state.threads.len();
         match key.code {
+            KeyCode::Char('e') => self.change_draft(selected, false),
+            KeyCode::Delete | KeyCode::Char('D') => self.change_draft(selected, true),
+            KeyCode::Char('y') => self.copy_review(),
             KeyCode::Esc | KeyCode::Char('d') | KeyCode::Char('q') => {
                 self.overlay = Overlay::None;
             }
@@ -6346,10 +6417,8 @@ impl App {
                 ));
             }
             Err(e) => {
-                store::mark_threads_sent(&mut self.state, &pending_ids, false);
-                let _ = self.save_review();
                 self.status_message = Some(format!(
-                    "No Rex agent pane and clipboard copy failed: {e}"
+                    "Clipboard copy failed, drafts kept: {e}"
                 ));
             }
         }
