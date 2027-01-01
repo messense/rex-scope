@@ -109,8 +109,30 @@ fn outline_and_atomic_notes_follow_review_anchors_without_creating_threads() {
         notes[1]["anchor"]["snippet"],
         "    println!(\"private payload\");"
     );
+    let walk = tmp.path().join("walk.json");
+    fs::write(
+        &walk,
+        json!([{"file":"lib.rs","symbol":symbol,"group":"Entry points","note":"Read the greeting"}])
+            .to_string(),
+    )
+    .unwrap();
+    let brief = [
+        "brief",
+        "--review",
+        id,
+        "--summary",
+        "Greeting",
+        "--walkthrough",
+        walk.to_str().unwrap(),
+    ];
+    ok(&brief);
+    fs::write(&walk, r#"[{"file":"../other.rs","note":"Invalid"}]"#).unwrap();
+    assert!(!run(&brief).status.success());
     let state: ReviewState =
         serde_json::from_slice(&ok(&["review", "show", id, "--json"])).unwrap();
+    let steps = &state.brief.as_ref().unwrap().steps;
+    assert_eq!(steps[0].group.as_deref(), Some("Entry points"));
+    assert_eq!(steps[0].symbol.as_deref(), Some(symbol));
     assert!(state.threads.is_empty() && state.reviewed_hashes.is_empty());
     let context = vcs::detect_repo(&repo).unwrap();
     let diffs = || vcs::load_diffs(&context, state.scope, None, None).unwrap();

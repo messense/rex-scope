@@ -304,6 +304,9 @@ struct ReplyArgs {
 struct BriefArgs {
     #[arg(long)]
     summary: String,
+    /// Ordered JSON steps with file, optional group and symbol, and note
+    #[arg(long, conflicts_with = "steps")]
+    walkthrough: Option<PathBuf>,
     #[arg(long = "step")]
     steps: Vec<String>,
     #[arg(long = "focus")]
@@ -483,6 +486,7 @@ fn parse_brief_step(raw: &str) -> BriefStep {
         (Some(sym), Some(note)) => {
             let sym_clean = sym.trim();
             BriefStep {
+                group: None,
                 file,
                 symbol: if sym_clean.is_empty() {
                     None
@@ -493,11 +497,13 @@ fn parse_brief_step(raw: &str) -> BriefStep {
             }
         }
         (Some(note), None) => BriefStep {
+            group: None,
             file,
             symbol: None,
             note: note.trim().to_string(),
         },
         (None, _) => BriefStep {
+            group: None,
             file,
             symbol: None,
             note: String::new(),
@@ -1165,9 +1171,23 @@ fn cmd_brief(args: BriefArgs) -> Result<()> {
     for raw in &args.low {
         annotations.push(parse_brief_annotation(raw, ReviewSalience::Low));
     }
+    let steps = if let Some(path) = args.walkthrough {
+        let input = fs::read(&path).with_context(|| format!("Cannot read {}", path.display()))?;
+        let steps: Vec<BriefStep> = serde_json::from_slice(&input).context("Invalid walkthrough JSON")?;
+        for step in &steps {
+            if step.file.trim().is_empty() || step.note.trim().is_empty()
+                || !Path::new(&step.file).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                bail!("Walkthrough steps require a repository-relative file and a note");
+            }
+        }
+        steps
+    } else {
+        args.steps.iter().map(|s| parse_brief_step(s)).collect()
+    };
     let brief = ReviewBrief {
         summary: args.summary,
-        steps: args.steps.iter().map(|s| parse_brief_step(s)).collect(),
+        steps,
         annotations,
         risks: args.risks,
         checks_run: args.checks,

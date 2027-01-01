@@ -1311,6 +1311,14 @@ fn build_expanded_brief_lines(
     let mut step_ranges: Vec<(usize, usize, usize)> = Vec::new();
 
     for (i, step) in brief.steps.iter().enumerate() {
+        if let Some(group) = &step.group
+            && (i == 0 || brief.steps[i - 1].group.as_ref() != Some(group))
+        {
+            lines.push(Line::styled(
+                truncate_ellipsis(group, inner_w),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            ));
+        }
         let start_row = lines.len();
         let loc = match &step.symbol {
             Some(sym) => format!("{}:{sym}", step.file),
@@ -1377,6 +1385,14 @@ fn build_expanded_brief_lines(
     (lines, step_ranges)
 }
 
+pub(super) fn step_scroll(app: &App, step: usize) -> usize {
+    let Some(brief) = app.state.brief.as_ref() else { return 0 };
+    let Some(area) = app.hit_map.borrow().brief_area else { return 0 };
+    let width = usize::from(area.width.saturating_sub(2)).max(12);
+    build_expanded_brief_lines(&app.theme, brief, width).1.get(step)
+        .map_or(0, |(start, _, _)| start.saturating_sub(1))
+}
+
 fn draw_brief_banner(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1412,12 +1428,17 @@ fn draw_brief_banner(
             .unwrap_or(brief.summary.as_str())
             .trim_start_matches('#')
             .trim();
-        let meta = format!(
-            " ({} steps, {} risks, {} checks)",
-            brief.steps.len(),
-            brief.risks.len(),
-            brief.checks_run.len()
-        );
+        let mut meta = String::new();
+        for (count, label) in [(brief.steps.len(), "step"), (brief.risks.len(), "risk"),
+            (brief.checks_run.len(), "check")] {
+            if count > 0 {
+                let plural = if count == 1 { "" } else { "s" };
+                let part = format!(" · {count} {label}{plural}");
+                if meta.width() + part.width() + 12 <= inner_w {
+                    meta.push_str(&part);
+                }
+            }
+        }
         let meta_w = UnicodeWidthStr::width(meta.as_str());
         let summary_budget = inner_w.saturating_sub(meta_w + 2).max(10);
         let mut spans = vec![Span::raw(" ")];
@@ -1463,7 +1484,12 @@ fn draw_brief_banner(
         return;
     }
 
-    let (all_lines, step_ranges) = build_expanded_brief_lines(t, brief, inner_w.max(12));
+    let (mut all_lines, step_ranges) = build_expanded_brief_lines(t, brief, inner_w.max(12));
+    if let Some((start, end, _)) = app.guidance.step.and_then(|idx| step_ranges.get(idx)) {
+        for line in &mut all_lines[*start..*end] {
+            line.style = line.style.bg(t.selected_unfocused_bg);
+        }
+    }
     let max_scroll = all_lines.len().saturating_sub(inner_h);
     let scroll = app.brief_scroll.min(max_scroll);
     app.hit_map.borrow_mut().brief_max_scroll = max_scroll;
@@ -5660,6 +5686,7 @@ mod tests {
             brief: Some(ReviewBrief {
                 summary: "Switched token validation to constant-time compare.".into(),
                 steps: vec![BriefStep {
+                    group: None,
                     file: "src/auth.rs".into(),
                     symbol: Some("verify_token".into()),
                     note: "Core timing-safe comparison".into(),
@@ -6287,6 +6314,31 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             assert!(matches!(app.diff_rows().last(), Some(DiffRow::Line { new_line: Some(49), .. })));
         }
+    }
+
+    #[test]
+    fn guided_steps_reach_groups_past_nine_and_keep_independent_navigation() {
+        let (_tmp, mut app) = sample_app(80);
+        app.brief_expanded = true;
+        let brief = app.state.brief.as_mut().unwrap();
+        let mut step = brief.steps[0].clone();
+        step.group = Some("Authentication".into());
+        brief.steps = vec![step.clone(); 10];
+        step.group = Some("Supporting tests".into());
+        step.symbol = Some("helper".into());
+        brief.steps.push(step);
+        render_to_string(&app, 80, 24);
+        let press = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        app.handle_key(press('g'));
+        app.handle_key(press('W'));
+        assert_eq!(app.guidance.step, Some(10));
+        assert_eq!(app.active_symbol().unwrap().id, "helper");
+        assert!(app.is_active_symbol_expanded());
+        assert!(render_to_string(&app, 80, 24).contains("Supporting tests"));
+        app.handle_key(press('g'));
+        app.handle_key(press('w'));
+        assert_eq!(app.guidance.step, Some(0));
+        assert_eq!(app.active_symbol().unwrap().id, "verify_token");
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {
@@ -7666,11 +7718,13 @@ mod tests {
             summary: "Hardened auth checks.".into(),
             steps: vec![
                 BriefStep {
+                    group: None,
                     file: "src/auth.rs".into(),
                     symbol: Some("verify_token".into()),
                     note: "Inspect timing-safe comparison".into(),
                 },
                 BriefStep {
+                    group: None,
                     file: "src/types.rs".into(),
                     symbol: None,
                     note: "Check renamed type aliases".into(),
@@ -8808,6 +8862,7 @@ while True:
             )
             .into(),
             steps: vec![BriefStep {
+                group: None,
                 file: "src/auth.rs".into(),
                 symbol: Some("verify_token".into()),
                 note: "Check **trim()** and [Rex Docs](https://rex.superlogical.com)".into(),

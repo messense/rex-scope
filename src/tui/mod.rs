@@ -1249,6 +1249,10 @@ impl App {
 
         self.guidance.step = Some(step_idx);
         let count = self.state.brief.as_ref().map_or(0, |brief| brief.steps.len());
+        let group = step.group.as_deref().unwrap_or("Brief step");
+        if self.brief_expanded {
+            self.brief_scroll = render::step_scroll(self, step_idx);
+        }
         self.push_jump_origin();
         if let Some(idx) = self.diffs.iter().position(|d| d.path == step.file) {
             if self.diffs[idx].muted {
@@ -1265,38 +1269,30 @@ impl App {
             return;
         }
         if let Some(sym_name) = step.symbol.as_deref()
-            && let Some(file) = self.active_file().cloned()
+            && let Some(file) = self.active_file()
             && let Some(sym_idx) = file
                 .symbols
                 .iter()
                 .position(|s| s.id == sym_name || s.name == sym_name)
         {
+            let key = format!("{}::{}", file.path, file.symbols[sym_idx].id);
             if file.symbols[sym_idx].change == SymbolChange::Unchanged {
                 self.show_unchanged_symbols = true;
             }
             self.symbol_index = sym_idx;
-            let key = format!("{}::{}", file.path, file.symbols[sym_idx].id);
             self.expanded_symbols.insert(key);
             self.view_mode = ViewMode::SymbolTree;
             self.sync_symbol_row_cursor_to_symbol();
-            self.focus = Focus::Main;
-            self.status_message = Some(format!(
-                "Brief step {}/{count}: {}:{} — {}",
-                step_idx + 1,
-                step.file,
-                sym_name,
-                step.note
-            ));
+        } else if let Some(symbol) = step.symbol {
+            self.status_message = Some(format!("Walkthrough symbol unavailable: {}::{symbol}", step.file));
             return;
         }
-
         self.focus = Focus::Main;
-        self.status_message = Some(format!(
-            "Brief step {}/{count}: {} — {}",
-            step_idx + 1,
-            step.file,
-            step.note
-        ));
+        let mut progress = format!("{group} {}/{count}", step_idx + 1);
+        if !self.brief_expanded && self.active_salience_banner().is_none_or(|(_, reason)| reason != step.note) {
+            progress.push_str(&format!(" · {}", step.note));
+        }
+        self.status_message = Some(progress);
     }
 
     pub fn on_resize(&mut self, width: u16) {
