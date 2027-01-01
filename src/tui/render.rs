@@ -1,3 +1,4 @@
+mod notes;
 mod composer;
 
 use super::display::{CodeRow, split_gutter, unified_gutter, wrap_spans};
@@ -1866,7 +1867,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     } else {
         visible_height.max(1)
     };
-    let row_heights: Vec<usize> = rows
+    let mut row_heights: Vec<usize> = rows
         .iter()
         .map(|r| match r {
             SymbolTreeRow::CodeLine { old_line, new_line, text, .. } => {
@@ -1876,6 +1877,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
             _ => symbol_tree_row_visual_height(r, total_w),
         })
         .collect();
+    let mut notes = notes::Notes::prepare(app, &rows, 0, Some(cursor), tree_area, &mut row_heights);
     let scroll = compute_visual_scroll(cursor, &row_heights, scroll_budget);
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
@@ -1933,6 +1935,13 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 let sig_clean = clean_symbol_signature(&sym.kind, &sym.name, &sym.signature);
 
                 let mut right_groups: Vec<Vec<(String, Style)>> = Vec::new();
+                if app.state.agent_notes.iter().any(|note| !note.dismissed
+                    && note.anchor.file == file.path
+                    && note.anchor.symbol_path.as_ref() == Some(&sym.id)
+                    && !note.is_stale(file))
+                {
+                    right_groups.push(vec![("◆".into(), Style::default().fg(t.thread_fg))]);
+                }
                 for tr in sym_threads {
                     right_groups.push(vec![(
                         format!("[{}]", tr.id),
@@ -2221,6 +2230,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
         }
 
         screen_row += item_h;
+        notes.append(app, row_idx, tree_area, &mut screen_row, &mut items);
         if selected {
             layout.place_after(items.len(), screen_row);
         }
@@ -2365,7 +2375,7 @@ fn draw_diff_row_slice(
     } else {
         visible_height.max(1)
     };
-    let row_heights: Vec<usize> = rows
+    let mut row_heights: Vec<usize> = rows
         .iter()
         .map(|r| match r {
             DiffRow::Line { old_line, new_line, text, .. } => {
@@ -2376,6 +2386,7 @@ fn draw_diff_row_slice(
                 + usize::from(space_hunks && matches!(r, DiffRow::HunkHeader { .. })),
         })
         .collect();
+    let mut notes = notes::Notes::prepare(app, rows, first, cursor, area, &mut row_heights);
     let scroll = cursor.map_or(0, |c| compute_visual_scroll(c - first, &row_heights, scroll_budget));
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
     let active_thread_id = cursor.and_then(|c| rows.get(c - first).and_then(|r| r.thread_id()));
@@ -2577,6 +2588,7 @@ fn draw_diff_row_slice(
         }
 
         screen_row += item_h;
+        notes.append(app, idx, area, &mut screen_row, &mut items);
         if selected {
             layout.place_after(items.len(), screen_row);
         }
@@ -2636,7 +2648,7 @@ fn draw_split_diff_rows(
     } else {
         visible_height.max(1)
     };
-    let row_heights: Vec<usize> = rows
+    let mut row_heights: Vec<usize> = rows
         .iter()
         .map(|r| match r {
             SplitRow::Full(inner) => {
@@ -2654,6 +2666,7 @@ fn draw_split_diff_rows(
             }
         })
         .collect();
+    let mut notes = notes::Notes::prepare(app, rows, first, Some(cursor), area, &mut row_heights);
     let scroll = compute_visual_scroll(cursor - first, &row_heights, scroll_budget);
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
     let active_thread_id = rows.get(cursor - first).and_then(|r| r.thread_id());
@@ -2881,6 +2894,7 @@ fn draw_split_diff_rows(
         }
 
         screen_row += item_h;
+        notes.append(app, idx, area, &mut screen_row, &mut items);
         if selected {
             layout.place_after(items.len(), screen_row);
         }
@@ -3928,6 +3942,9 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ],
         (Focus::FileRail, _, true) => [
             ("Enter", "open"), ("Space", "reviewed"), ("Tab", "code"), ("[ / ]", "file"),
+        ],
+        _ if app.hit_map.borrow().active_note.is_some() => [
+            ("gq", "ask"), ("gx", "dismiss"), ("gn", "next note"), ("ga", "hide"),
         ],
         (_, ViewMode::SymbolTree, _) => [
             ("Enter", "expand"), ("Z", "fold file"), ("f", "diff"), ("z", "files"),
@@ -5293,6 +5310,10 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
         ("W  D", "Switch checkout · external diff"),
         ("C Space", "Pin range start · Enter to compare"),
         ("P", "Pull request · n/N comments · o browser"),
+        ("ga  gn gN", "Agent notes · next / previous"),
+        ("gq gx", "Ask / dismiss note · PgUp/PgDn scroll"),
+        ("gw gW", "Next / previous Brief step"),
+        ("gb gF", "Jump back / forward"),
         ("gf", "Comment on file · c on a hunk header"),
         ("d e / d D", "Edit / delete selected draft"),
         ("U", "Recover deleted or cancelled draft"),
@@ -6094,6 +6115,46 @@ mod tests {
         assert_eq!(app.view_mode, ViewMode::FullFileDiff);
         assert_eq!(app.diff_layout, DiffLayout::Split);
         assert_eq!(app.current_diff_cursor_line(), Some(12));
+    }
+
+    #[test]
+    fn agent_notes_follow_the_added_line_and_only_create_questions_on_request() {
+        for (width, layout) in [(60, DiffLayout::Unified), (80, DiffLayout::Unified), (130, DiffLayout::Split)] {
+            let (_tmp, mut app) = sample_app(width);
+            app.store = None;
+            app.diff_layout = layout;
+            let anchor = app.state.threads[0].anchor.clone();
+            app.state.agent_notes.push(crate::model::AgentNote {
+                id: "N1".into(), anchor: anchor.clone(), kind: crate::model::NoteKind::Risk,
+                body: "Check the boundary".into(), dismissed: false,
+            });
+            app.state.threads.clear();
+            let press = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            assert!(!render_to_string(&app, width, 24).contains("Check the boundary"));
+            app.handle_key(press('g'));
+            app.handle_key(press('n'));
+            let screen = render_to_string(&app, width, 24);
+            let lines: Vec<_> = screen.lines().collect();
+            let idx = lines.iter().position(|line|line.contains("Agent · Risk")).unwrap_or_else(||panic!("{screen}"));
+            assert!(lines[idx-1].contains("constant_time_eq"), "{screen}");
+            assert!(lines[idx+1].contains("Check the boundary"));
+            assert!(app.state.threads.is_empty() && app.state.reviewed_hashes.is_empty());
+            app.handle_key(press('g'));
+            app.handle_key(press('q'));
+            let comp = app.composer.as_ref().unwrap();
+            assert_eq!(comp.intent(), Some(ThreadIntent::Question));
+            assert!(comp.body.contains("Check the boundary"));
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            app.diffs[0].hunks[0].hash = "changed".into();
+            assert!(render_to_string(&app, width, 24).contains("Outdated"));
+            app.handle_key(press('g'));
+            app.handle_key(press('n'));
+            render_to_string(&app, width, 24);
+            app.handle_key(press('g'));
+            app.handle_key(press('x'));
+            assert!(app.state.agent_notes[0].dismissed);
+            assert!(app.state.threads.is_empty());
+        }
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {

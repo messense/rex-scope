@@ -736,6 +736,7 @@ fn load_for_review(
             .threads
             .iter()
             .map(|t| t.anchor.file.as_str())
+            .chain(state.agent_notes.iter().map(|n| n.anchor.file.as_str()))
             .collect();
         for file in &diffs {
             if !matches!(file.status, FileStatus::Deleted | FileStatus::Untracked)

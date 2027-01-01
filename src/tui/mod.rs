@@ -5,6 +5,7 @@ mod browse;
 mod checkout;
 mod folds;
 use folds::Fold;
+mod guidance;
 mod history;
 mod markdown;
 mod repo_search;
@@ -546,6 +547,7 @@ pub enum ClickTarget {
     QuickSearchToggleCase,
     QuickSearchToggleChangedOnly,
     AgentPickerFlushQueued,
+    AgentNote(String),
     JumpBack,
 
     OverlayItem(usize),
@@ -562,6 +564,8 @@ pub struct UiHitMap {
     pub preview_max_scroll: usize,
     wrap_extra: usize,
     code_rows: Vec<display::CodeRow>,
+    active_note: Option<String>,
+    note_max_scroll: usize,
     pub composer_max_scroll: usize,
     pub overlay_modal_area: Option<Rect>,
     pub regions: Vec<(Rect, ClickTarget)>,
@@ -576,6 +580,8 @@ impl UiHitMap {
         self.max_code_offset = 0;
         self.wrap_extra = 0;
         self.code_rows.clear();
+        self.active_note = None;
+        self.note_max_scroll = 0;
         self.composer_max_scroll = 0;
         self.overlay_modal_area = None;
         self.regions.clear();
@@ -674,6 +680,7 @@ pub struct App {
     pub last_content_matches: Vec<ContentMatch>,
     pub active_match_idx: Option<usize>,
     pub pending_g: bool,
+    guidance: guidance::Guidance,
     history: history::History,
 
     pub show_muted: bool,
@@ -790,6 +797,7 @@ impl App {
             last_content_matches: Vec::new(),
             active_match_idx: None,
             pending_g: false,
+            guidance: guidance::Guidance::default(),
             history: history::History::default(),
             show_muted: false,
             show_unchanged_symbols: false,
@@ -1226,6 +1234,8 @@ impl App {
         };
         self.clear_selection();
 
+        self.guidance.step = Some(step_idx);
+        let count = self.state.brief.as_ref().map_or(0, |brief| brief.steps.len());
         self.push_jump_origin();
         if let Some(idx) = self.diffs.iter().position(|d| d.path == step.file) {
             if self.diffs[idx].muted {
@@ -1237,6 +1247,10 @@ impl App {
             self.open_repo_file(&step.file, None);
         }
 
+        if self.active_file().is_none_or(|file| file.path != step.file) {
+            self.status_message = Some(format!("Walkthrough file unavailable: {}", step.file));
+            return;
+        }
         if let Some(sym_name) = step.symbol.as_deref()
             && let Some(file) = self.active_file().cloned()
             && let Some(sym_idx) = file
@@ -1244,6 +1258,9 @@ impl App {
                 .iter()
                 .position(|s| s.id == sym_name || s.name == sym_name)
         {
+            if file.symbols[sym_idx].change == SymbolChange::Unchanged {
+                self.show_unchanged_symbols = true;
+            }
             self.symbol_index = sym_idx;
             let key = format!("{}::{}", file.path, file.symbols[sym_idx].id);
             self.expanded_symbols.insert(key);
@@ -1251,7 +1268,7 @@ impl App {
             self.sync_symbol_row_cursor_to_symbol();
             self.focus = Focus::Main;
             self.status_message = Some(format!(
-                "Brief step {}: {}:{} — {}",
+                "Brief step {}/{count}: {}:{} — {}",
                 step_idx + 1,
                 step.file,
                 sym_name,
@@ -1262,7 +1279,7 @@ impl App {
 
         self.focus = Focus::Main;
         self.status_message = Some(format!(
-            "Brief step {}: {} — {}",
+            "Brief step {}/{count}: {} — {}",
             step_idx + 1,
             step.file,
             step.note
@@ -2465,6 +2482,22 @@ impl App {
             return;
         }
 
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            && self.hit_map.borrow().note_max_scroll > 0
+        {
+            let hits = self.hit_map.borrow();
+            if self.guidance.selected != hits.active_note {
+                self.guidance.selected.clone_from(&hits.active_note);
+                self.guidance.scroll = 0;
+            }
+            self.guidance.scroll = if key.code == KeyCode::PageDown {
+                (self.guidance.scroll + 1).min(hits.note_max_scroll)
+            } else {
+                self.guidance.scroll.saturating_sub(1)
+            };
+            return;
+        }
+
         if self.markdown_key(key) {
             return;
         }
@@ -2477,6 +2510,9 @@ impl App {
 
         if self.pending_g {
             self.pending_g = false;
+            if self.guidance_key(key.code) {
+                return;
+            }
             match key.code {
                 KeyCode::Char('b') => { self.jump_back(); return; }
                 KeyCode::Char('F') => { self.history_step(true); return; }
@@ -3281,6 +3317,7 @@ impl App {
             | ClickTarget::QuickSearchToggleCase
             | ClickTarget::QuickSearchToggleChangedOnly
             | ClickTarget::AgentPickerFlushQueued => {}
+            ClickTarget::AgentNote(id) => self.focus_note(&id),
             ClickTarget::JumpBack => {
                 self.jump_back();
             }
@@ -6981,6 +7018,7 @@ impl App {
             || disk.name != self.state.name
             || disk.threads != self.state.threads
             || disk.reviewed_hashes != self.state.reviewed_hashes
+            || disk.agent_notes != self.state.agent_notes
             || disk.brief != self.state.brief
             || disk.round != self.state.round
             || disk.snapshots != self.state.snapshots
@@ -7024,6 +7062,10 @@ impl App {
             self.state.status = fresh_state.status;
             self.state.threads = fresh_state.threads;
             self.state.reviewed_hashes = fresh_state.reviewed_hashes;
+            self.state.agent_notes = fresh_state.agent_notes;
+            if self.state.brief != fresh_state.brief {
+                self.guidance.step = None;
+            }
             self.state.brief = fresh_state.brief;
             self.state.round = fresh_state.round;
             self.state.snapshots = fresh_state.snapshots;
