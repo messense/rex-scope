@@ -627,7 +627,10 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         Style::default().fg(t.border_inactive)
     };
-    let rail_title = if app.focus_only {
+    let filter = filter_label(app);
+    let rail_title = if !filter.is_empty() {
+        format!(" Files · {filter} ")
+    } else if app.focus_only {
         format!(" Files ({}) [Focus] ", app.diffs.len())
     } else {
         format!(" Files ({}) ", app.diffs.len())
@@ -649,7 +652,9 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let entries = app.rail_entries();
     if entries.is_empty() {
-        let msg = if app.focus_only {
+        let msg = if app.nav.filtered() {
+            " No matches · g/ paths"
+        } else if app.focus_only {
             " No Focus files (I: all)"
         } else {
             " No changed files"
@@ -1561,6 +1566,9 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
         _ => " Review ".to_string(),
     };
 
+    let title = if app.nav.filtered() && !app.is_rail_visible(frame_width) {
+        format!(" {} ·{}", truncate_ellipsis(&filter_label(app), 16), title)
+    } else { title };
     let title = if let Some(folded) = app.file_folded() {
         app.hit_map.borrow_mut().push(
             Rect::new(area.x, area.y, area.width, 1),
@@ -3924,8 +3932,37 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App, message: &str, show
     frame.render_widget(Paragraph::new(line), area);
 }
 
+fn filter_label(app: &App) -> String {
+    let paths = app.nav.query();
+    match (app.nav.hide_reviewed, paths.is_empty()) {
+        (true, true) => "Unreviewed".into(),
+        (true, false) => format!("Unreviewed · {paths}"),
+        (false, _) => paths.to_owned(),
+    }
+}
+
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let t = &app.theme;
+    if let Some(input) = &app.nav.draft {
+        let count = app.diffs.iter().filter(|f| app.passes_filters(f)).count();
+        let prefix = format!(" Paths {count}  ");
+        let hint = if area.width >= 62 { "  !exclude  Enter apply  Esc cancel" } else { "  Esc cancel" };
+        let budget = usize::from(area.width).saturating_sub(prefix.width() + hint.width() + 1);
+        let mut tail = input.as_str();
+        let mut width = tail.width();
+        while width > budget && !tail.is_empty() {
+            let ch = tail.chars().next().unwrap();
+            tail = &tail[ch.len_utf8()..];
+            width = width.saturating_sub(ch.width().unwrap_or(0));
+        }
+        frame.set_cursor_position((area.x + (prefix.width() + tail.width()) as u16, area.y));
+        frame.render_widget(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(t.accent)),
+            Span::styled(tail, Style::default().fg(t.text)),
+            Span::styled(hint, Style::default().fg(t.text_dim)),
+        ]), area);
+        return;
+    }
     if let Some(comp) = &app.composer {
         let hint = match &comp.mode {
             ComposerMode::ReopenThread { .. } if area.width < 32 => " Esc cancel",
@@ -5318,6 +5355,11 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
         ("ga  gn gN", "Agent notes · next / previous"),
         ("gq gx", "Ask / dismiss note · PgUp/PgDn scroll"),
         ("gw gW", "Next / previous Brief step"),
+        ("g] g[", "Next / previous unreviewed"),
+        ("gU gA", "Hide reviewed / auto-advance"),
+        ("g/", "Filter paths · !exclude · Ctrl+U clear"),
+        ("gR", "Review changes since a request"),
+        ("P /", "Open PR by number or URL"),
         ("gb gF", "Jump back / forward"),
         ("gf", "Comment on file · c on a hunk header"),
         ("d e / d D", "Edit / delete selected draft"),
@@ -6190,6 +6232,41 @@ mod tests {
             assert!(app.state.agent_notes[0].dismissed);
             assert!(app.state.threads.is_empty());
         }
+    }
+
+    #[test]
+    fn path_filter_is_reversible_and_review_navigation_preserves_totals() {
+        let (_tmp, mut app) = sample_app(120);
+        app.store = None;
+        app.focus = Focus::Main;
+        app.diffs[0].symbols[1].change = SymbolChange::Changed;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let command = |app: &mut App, ch| {
+            app.handle_key(key(KeyCode::Char('g')));
+            app.handle_key(key(KeyCode::Char(ch)));
+        };
+        command(&mut app, '/');
+        app.handle_paste("src/ !auth".into());
+        assert!(render_to_string(&app, 60, 24).contains("Paths 0"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.nav.filtered());
+        command(&mut app, '/');
+        app.handle_paste("auth".into());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(render_to_string(&app, 120, 24).contains("Files · auth"));
+        command(&mut app, ']');
+        assert_eq!(app.symbol_index, 1);
+        command(&mut app, 'A');
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.symbol_index, 0);
+        assert_eq!(app.review_progress(), (1, 2, 50));
+        command(&mut app, 'U');
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.review_progress(), (2, 2, 100));
+        assert!(app.rail_entries().iter().any(|e| matches!(e, RailEntry::File{..})));
+        app.state.threads.clear();
+        assert!(app.rail_entries().is_empty());
+        assert_eq!(app.review_progress(), (2, 2, 100));
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {

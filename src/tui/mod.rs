@@ -9,6 +9,7 @@ mod guidance;
 mod history;
 mod markdown;
 mod repo_search;
+mod review_nav;
 mod rounds;
 mod watch;
 
@@ -686,6 +687,7 @@ pub struct App {
 
     pub show_muted: bool,
     pub show_unchanged_symbols: bool,
+    nav: review_nav::ReviewNav,
     pub focus_only: bool,
     pub brief_expanded: bool,
     pub brief_scroll: usize,
@@ -803,6 +805,7 @@ impl App {
             history: history::History::default(),
             show_muted: false,
             show_unchanged_symbols: false,
+            nav: review_nav::ReviewNav::default(),
             focus_only: false,
             brief_expanded: false,
             brief_scroll: 0,
@@ -1497,18 +1500,11 @@ impl App {
         let mut muted_indices = Vec::new();
 
         for (idx, diff) in self.diffs.iter().enumerate() {
-            if diff.muted {
-                if include_hidden || !self.focus_only {
-                    muted_indices.push(idx);
-                }
+            if !include_hidden && !self.passes_filters(diff) {
                 continue;
             }
-            if !include_hidden
-                && self.focus_only
-                && !self
-                    .file_salience(&diff.path)
-                    .is_some_and(|(p, _)| p == ReviewSalience::Focus)
-            {
+            if diff.muted {
+                muted_indices.push(idx);
                 continue;
             }
             let parts: Vec<&str> = diff.path.split('/').collect();
@@ -2315,6 +2311,8 @@ impl App {
         if let Some(comp) = self.composer.as_mut() {
             comp.current_buffer_mut().push_str(&text);
             comp.scroll = None;
+        } else if let Some(input) = &mut self.nav.draft {
+            input.push_str(text.lines().next().unwrap_or_default());
         } else if self.overlay == Overlay::PullRequest {
             self.pr.paste(&text);
         } else if let Overlay::Preview { edit: Some(note), .. } = &mut self.overlay {
@@ -2471,6 +2469,10 @@ impl App {
             Overlay::None => {}
         }
 
+        if self.nav.draft.is_some() {
+            self.edit_filter(key);
+            return;
+        }
         if let Some(mut input) = self.goto_line.take() {
             match key.code {
                 KeyCode::Esc => { self.status_message = None; return; }
@@ -2523,7 +2525,8 @@ impl App {
 
         if self.pending_g {
             self.pending_g = false;
-            if self.guidance_key(key.code) {
+            self.status_message = None;
+            if self.guidance_key(key.code) || self.review_nav_key(key.code) {
                 return;
             }
             match key.code {
@@ -2821,7 +2824,7 @@ impl App {
             }
             KeyCode::Char('g') => {
                 self.pending_g = true;
-                self.status_message = Some("g-  (gg: top · gd: definition · gf: file comment)".into());
+                self.status_message = Some("g  n notes  w walk  ] next  / paths  R re-review  ? help".into());
             }
             KeyCode::Char('G') => {
                 self.clear_selection();
@@ -2898,6 +2901,9 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.nav.draft.is_some() {
+            return;
+        }
         let col = mouse.column;
         let row = mouse.row;
         let (rail_area, main_area, brief_area, modal_area, hit) = {
@@ -5904,6 +5910,7 @@ impl App {
                 } else {
                     format!("Unmarked `{}`.", file.path)
                 });
+                self.after_mark(now_reviewed);
             }
             Err(e) => {
                 self.status_message = Some(format!("Failed to persist review mark: {e}"));
@@ -5917,7 +5924,7 @@ impl App {
             .diffs
             .iter()
             .enumerate()
-            .filter(|(_, d)| !d.muted && d.path.starts_with(&prefix))
+            .filter(|(_, d)| !d.muted && d.path.starts_with(&prefix) && self.passes_filters(d))
             .map(|(idx, _)| idx)
             .collect();
         if files.is_empty() {
@@ -5936,6 +5943,7 @@ impl App {
                 } else {
                     format!("Unmarked `{folder_key}/` ({} files).", files.len())
                 });
+                self.after_mark(mark);
             }
             Err(e) => {
                 self.status_message = Some(format!("Failed to persist review mark: {e}"));
@@ -5997,6 +6005,7 @@ impl App {
                 } else {
                     format!("Unmarked `{label}`.")
                 });
+                self.after_mark(now_reviewed);
             }
             Err(e) => {
                 self.status_message = Some(format!("Failed to persist review mark: {e}"));
