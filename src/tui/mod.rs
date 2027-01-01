@@ -2455,12 +2455,16 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Char('w') => {
+                self.display.wrap = !self.display.wrap;
+                self.code_offset = 0;
+            }
             KeyCode::Char('<') => self.resize_rail(-4),
             KeyCode::Char('>') => self.resize_rail(4),
             KeyCode::Char('H') => {
                 self.code_offset = self.code_offset.saturating_sub(8);
             }
-            KeyCode::Char('L') => {
+            KeyCode::Char('L') if !self.display.wrap => {
                 let limit = self.hit_map.borrow().max_code_offset;
                 if self.code_offset < limit {
                     self.code_offset = (self.code_offset + 8).min(limit);

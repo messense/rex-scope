@@ -1,3 +1,4 @@
+use super::display::{split_gutter, unified_gutter, wrap_spans};
 use crate::highlight::{self, StyledSpan, TokenKind};
 use crate::lsp::{HoverInfo, LspLocation};
 use crate::model::{
@@ -1820,7 +1821,13 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     };
     let row_heights: Vec<usize> = rows
         .iter()
-        .map(|r| symbol_tree_row_visual_height(r, total_w))
+        .map(|r| match r {
+            SymbolTreeRow::CodeLine { old_line, new_line, text, .. } => {
+                let gutter = unified_gutter(total_w, *old_line, *new_line) + 2;
+                app.display.height(text, total_w.saturating_sub(gutter), visible_height)
+            }
+            _ => symbol_tree_row_visual_height(r, total_w),
+        })
         .collect();
     let scroll = compute_visual_scroll(cursor, &row_heights, scroll_budget);
 
@@ -2027,18 +2034,19 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 emphasis,
                 ..
             } => {
-                let compact_gutter = total_w < 72;
-                let gutter_w: u16 = if compact_gutter { 9 } else { 15 };
+                item_h = row_heights[row_idx].min(remaining_h);
+                let code_rect = Rect { height: item_h as u16, ..row_rect };
+                let gutter_w = unified_gutter(total_w, *old_line, *new_line) as u16 + 2;
                 {
                     let mut map = app.hit_map.borrow_mut();
-                    map.push(row_rect, ClickTarget::SymbolCodeLineSelect { row_idx });
+                    map.push(code_rect, ClickTarget::SymbolCodeLineSelect { row_idx });
                     map.push(
-                        Rect::new(tree_area.x, row_y, gutter_w.min(tree_area.width), 1),
+                        Rect::new(tree_area.x, row_y, gutter_w.min(tree_area.width), item_h as u16),
                         ClickTarget::SymbolCodeLineGutter { row_idx },
                     );
                 }
 
-                let chips = if selected && focused && range_info.is_none() && total_w >= 82 {
+                let chips = if !app.display.wrap && selected && focused && range_info.is_none() && total_w >= 82 {
                     Some((
                         ClickTarget::SymbolCodeLineComment { row_idx },
                         ClickTarget::SymbolCodeLineExplain { row_idx },
@@ -2047,7 +2055,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     None
                 };
 
-                let line = render_unified_code_line(
+                let lines = render_unified_code_line(
                     app,
                     &file.path,
                     "  ",
@@ -2062,8 +2070,9 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     tree_area,
                     row_y,
                     chips,
+                    item_h,
                 );
-                items.push(ListItem::new(line));
+                items.extend(lines.into_iter().map(ListItem::new));
             }
             SymbolTreeRow::ThreadHeader { thread_id, .. } => {
                 app.hit_map
@@ -2286,8 +2295,14 @@ fn draw_diff_row_slice(
     };
     let row_heights: Vec<usize> = rows
         .iter()
-        .map(|r| diff_row_visual_height(r, total_w)
-            + usize::from(space_hunks && matches!(r, DiffRow::HunkHeader { .. })))
+        .map(|r| match r {
+            DiffRow::Line { old_line, new_line, text, .. } => {
+                let gutter = unified_gutter(total_w, *old_line, *new_line);
+                app.display.height(text, total_w.saturating_sub(gutter), visible_height)
+            }
+            _ => diff_row_visual_height(r, total_w)
+                + usize::from(space_hunks && matches!(r, DiffRow::HunkHeader { .. })),
+        })
         .collect();
     let scroll = cursor.map_or(0, |c| compute_visual_scroll(c - first, &row_heights, scroll_budget));
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
@@ -2375,20 +2390,21 @@ fn draw_diff_row_slice(
                 emphasis,
                 ..
             } => {
-                let compact_gutter = total_w < 72;
-                let gutter_w: u16 = if compact_gutter { 7 } else { 13 };
+                item_h = row_heights[idx].min(remaining_h);
+                let code_rect = Rect { height: item_h as u16, ..row_rect };
+                let gutter_w = unified_gutter(total_w, *old_line, *new_line) as u16;
                 if record_hits {
                     let mut map = app.hit_map.borrow_mut();
-                    map.push(row_rect, ClickTarget::DiffLineSelect { row_idx });
+                    map.push(code_rect, ClickTarget::DiffLineSelect { row_idx });
                     map.push(
-                        Rect::new(area.x, row_y, gutter_w.min(area.width), 1),
+                        Rect::new(area.x, row_y, gutter_w.min(area.width), item_h as u16),
                         ClickTarget::DiffLineGutter {
                             row_idx,
                             prefer_left: false,
                         },
                     );
                 }
-                let chips = if record_hits && selected && focused && range_info.is_none() && total_w >= 82 {
+                let chips = if !app.display.wrap && record_hits && selected && focused && range_info.is_none() && total_w >= 82 {
                     Some((
                         ClickTarget::DiffLineComment { row_idx },
                         ClickTarget::DiffLineExplain { row_idx },
@@ -2397,7 +2413,7 @@ fn draw_diff_row_slice(
                     None
                 };
 
-                let line = render_unified_code_line(
+                let lines = render_unified_code_line(
                     app,
                     file_path,
                     "",
@@ -2412,8 +2428,9 @@ fn draw_diff_row_slice(
                     area,
                     row_y,
                     chips,
+                    item_h,
                 );
-                items.push(ListItem::new(line));
+                items.extend(lines.into_iter().map(ListItem::new));
             }
             DiffRow::ThreadHeader { thread_id } => {
                 if record_hits {
@@ -2555,7 +2572,15 @@ fn draw_split_diff_rows(
                 diff_row_visual_height(inner, total_w)
                     + usize::from(space_hunks && matches!(inner, DiffRow::HunkHeader { .. }))
             }
-            SplitRow::Pair { .. } => 1,
+            SplitRow::Pair { left, right } => {
+                let height = |side: &Option<SplitSide>, width: usize| {
+                    side.as_ref().map_or(1, |s| {
+                        let budget = width.saturating_sub(split_gutter(s.line_no));
+                        app.display.height(&s.text, budget, visible_height)
+                    })
+                };
+                height(left, left_w).max(height(right, right_w))
+            }
         })
         .collect();
     let scroll = compute_visual_scroll(cursor - first, &row_heights, scroll_budget);
@@ -2707,22 +2732,25 @@ fn draw_split_diff_rows(
                 DiffRow::Line { .. } => {}
             },
             SplitRow::Pair { left, right } => {
+                item_h = row_heights[idx].min(remaining_h);
                 {
                     let mut map = app.hit_map.borrow_mut();
-                    map.push(row_rect, ClickTarget::DiffLineSelect { row_idx });
-                    if left.is_some() {
+                    map.push(Rect { height: item_h as u16, ..row_rect }, ClickTarget::DiffLineSelect { row_idx });
+                    if let Some(side) = left {
+                        let gutter = split_gutter(side.line_no).min(left_w) as u16;
                         map.push(
-                            Rect::new(area.x, row_y, 8.min(left_w as u16), 1),
+                            Rect::new(area.x, row_y, gutter, item_h as u16),
                             ClickTarget::DiffLineGutter {
                                 row_idx,
                                 prefer_left: true,
                             },
                         );
                     }
-                    if right.is_some() {
+                    if let Some(side) = right {
+                        let gutter = split_gutter(side.line_no).min(right_w) as u16;
                         let rx = area.x.saturating_add((left_w + sep_w) as u16);
                         map.push(
-                            Rect::new(rx, row_y, 8.min(right_w as u16), 1),
+                            Rect::new(rx, row_y, gutter, item_h as u16),
                             ClickTarget::DiffLineGutter {
                                 row_idx,
                                 prefer_left: false,
@@ -2731,7 +2759,7 @@ fn draw_split_diff_rows(
                     }
                 }
 
-                let mut spans = render_split_side(
+                let left_rows = render_split_side(
                     app,
                     file_path,
                     left.as_ref(),
@@ -2740,10 +2768,10 @@ fn draw_split_diff_rows(
                     in_range,
                     focused,
                     true,
+                    item_h,
                 );
-                spans.push(Span::styled(" │ ", Style::default().fg(t.border_inactive)));
 
-                let show_chips = selected && focused && range_info.is_none() && right_w >= 34;
+                let show_chips = !app.display.wrap && selected && focused && range_info.is_none() && right_w >= 34;
                 let labels = if right_w >= 48 {
                     INLINE_ACTION_LABELS
                 } else {
@@ -2754,7 +2782,7 @@ fn draw_split_diff_rows(
                 } else {
                     right_w
                 };
-                spans.extend(render_split_side(
+                let right_rows = render_split_side(
                     app,
                     file_path,
                     right.as_ref(),
@@ -2763,24 +2791,29 @@ fn draw_split_diff_rows(
                     in_range,
                     focused,
                     false,
-                ));
+                    item_h,
+                );
 
-                if show_chips {
-                    let chip_x = area
-                        .x
-                        .saturating_add((left_w + sep_w + right_code_w) as u16);
-                    push_inline_action_chips(
-                        &mut spans,
-                        app,
-                        chip_x,
-                        row_y,
-                        labels,
-                        ClickTarget::DiffLineComment { row_idx },
-                        ClickTarget::DiffLineExplain { row_idx },
-                    );
+                for (mut spans, right) in left_rows.into_iter().zip(right_rows) {
+                    spans.push(Span::styled(" │ ", Style::default().fg(t.border_inactive)));
+                    spans.extend(right);
+                    if show_chips {
+                        let chip_x = area
+                            .x
+                            .saturating_add((left_w + sep_w + right_code_w) as u16);
+                        push_inline_action_chips(
+                            &mut spans,
+                            app,
+                            chip_x,
+                            row_y,
+                            labels,
+                            ClickTarget::DiffLineComment { row_idx },
+                            ClickTarget::DiffLineExplain { row_idx },
+                        );
+                    }
+
+                    items.push(ListItem::new(Line::from(spans)));
                 }
-
-                items.push(ListItem::new(Line::from(spans)));
             }
         }
 
@@ -2831,7 +2864,8 @@ fn render_unified_code_line(
     area: Rect,
     row_y: u16,
     chips: Option<(ClickTarget, ClickTarget)>,
-) -> Line<'static> {
+    limit: usize,
+) -> Vec<Line<'static>> {
     let t = &app.theme;
     let base_bg = diff_selection_bg(t, selected, in_range, focused);
     let emph_bg = diff_emphasis_bg(t, kind);
@@ -2865,29 +2899,27 @@ fn render_unified_code_line(
     let total_w = area.width as usize;
     let compact_gutter = total_w < 72;
 
-    let (spans_prefix, gutter_chars) = if compact_gutter {
+    let spans = if compact_gutter {
         let ln_s = new_line
             .or(old_line)
             .map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
-        let pref = vec![
+        vec![
             Span::styled(lead_indent.to_string(), gutter_style),
             Span::styled(pointer.to_string(), ptr_style),
             Span::styled(format!("{ln_s}│"), gutter_style),
             Span::styled(format!("{sigil} "), sigil_style),
-        ];
-        (pref, lead_indent.chars().count() + 1 + 4 + 1 + 2)
+        ]
     } else {
         let old_s = old_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
         let new_s = new_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
-        let pref = vec![
+        vec![
             Span::styled(lead_indent.to_string(), gutter_style),
             Span::styled(pointer.to_string(), ptr_style),
             Span::styled(format!("{old_s} {new_s} │ "), gutter_style),
             Span::styled(format!("{sigil} "), sigil_style),
-        ];
-        (pref, lead_indent.chars().count() + 1 + 4 + 1 + 4 + 3 + 2)
+        ]
     };
-    let mut spans: Vec<Span<'static>> = spans_prefix;
+    let gutter_chars = lead_indent.width() + unified_gutter(total_w, old_line, new_line);
 
     let chip_w = if chips.is_some() {
         inline_actions_width(INLINE_ACTION_LABELS)
@@ -2898,13 +2930,11 @@ fn render_unified_code_line(
 
     let styled = highlight_code_line(app, file_path, kind, new_line, text, emphasis);
     let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
-    let fitted = code_window(app, code_spans, code_budget, base_bg);
-    spans.extend(fitted);
-
+    let mut rows = code_rows(app, spans, code_spans, code_budget, base_bg, limit);
     if let Some((comment_target, explain_target)) = chips {
         let chip_x = area.x.saturating_add((gutter_chars + code_budget) as u16);
         push_inline_action_chips(
-            &mut spans,
+            &mut rows[0],
             app,
             chip_x,
             row_y,
@@ -2914,7 +2944,7 @@ fn render_unified_code_line(
         );
     }
 
-    Line::from(spans)
+    rows.into_iter().map(Line::from).collect()
 }
 
 const INLINE_ACTION_LABELS: [&str; 2] = ["[c:Comment]", "[x:Explain]"];
@@ -2958,7 +2988,8 @@ fn render_split_side(
     in_range: bool,
     focused: bool,
     is_left: bool,
-) -> Vec<Span<'static>> {
+    height: usize,
+) -> Vec<Vec<Span<'static>>> {
     let t = &app.theme;
     if width == 0 {
         return Vec::new();
@@ -2966,7 +2997,7 @@ fn render_split_side(
     let Some(s) = side else {
         let bg = diff_selection_bg(t, selected, in_range, focused);
         let style = with_opt_bg(Style::default().fg(t.text_muted), bg);
-        return vec![Span::styled(" ".repeat(width), style)];
+        return vec![vec![Span::styled(" ".repeat(width), style)]; height];
     };
 
     let base_bg = diff_selection_bg(t, selected, in_range, focused);
@@ -3001,7 +3032,7 @@ fn render_split_side(
     }
     let ptr_style = with_opt_bg(Style::default().fg(t.accent), base_bg);
 
-    let gutter_w = ln_str.width() + 4;
+    let gutter_w = split_gutter(s.line_no);
     let code_w = width.saturating_sub(gutter_w);
 
     let line_for_hl = if s.kind == DiffLineKind::Delete {
@@ -3019,13 +3050,40 @@ fn render_split_side(
     );
     let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
 
-    let mut spans = vec![
+    let spans = vec![
         Span::styled(pointer.to_string(), ptr_style),
         Span::styled(format!("{ln_str} "), gutter_style),
         Span::styled(format!("{sigil} "), sigil_style),
     ];
-    spans.extend(code_window(app, code_spans, code_w, base_bg));
-    spans
+    code_rows(app, spans, code_spans, code_w, base_bg, height)
+}
+
+fn code_rows(
+    app: &App,
+    mut spans: Vec<Span<'static>>,
+    code_spans: Vec<Span<'static>>,
+    code_w: usize,
+    base_bg: Option<Color>,
+    height: usize,
+) -> Vec<Vec<Span<'static>>> {
+    if !app.display.wrap || code_w < 2 {
+        spans.extend(code_window(app, code_spans, code_w, base_bg));
+        return vec![spans];
+    }
+    let fill = with_opt_bg(Style::default(), base_bg);
+    let gutter_w = spans.iter().map(Span::width).sum();
+    let mut rows = wrap_spans(code_spans, code_w, height, fill);
+    rows.resize_with(height, || vec![Span::styled(" ".repeat(code_w), fill)]);
+    for (i, row) in rows.iter_mut().enumerate() {
+        let mut prefix = if i == 0 {
+            std::mem::take(&mut spans)
+        } else {
+            vec![Span::styled(" ".repeat(gutter_w), fill)]
+        };
+        prefix.append(row);
+        *row = prefix;
+    }
+    rows
 }
 
 fn highlight_code_line(
@@ -3039,7 +3097,11 @@ fn highlight_code_line(
     if text.len() > highlight::MAX_HIGHLIGHT_LINE_BYTES {
         // Include one pan step beyond the viewport so the scroll limit can
         // advance without measuring or styling an entire embedded output.
-        let limit = app.code_offset + app.last_width as usize + 8;
+        let limit = if app.display.wrap {
+            app.last_width as usize * app.hit_map.borrow().main_area.map_or(1, |r| r.height as usize)
+        } else {
+            app.code_offset + app.last_width as usize + 8
+        };
         let mut prefix = String::new();
         let mut cells = 0;
         for g in Span::raw(text).styled_graphemes(Style::default()) {
@@ -3746,7 +3808,9 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let label_style = Style::default().fg(t.text_dim);
     let mut remaining = usize::from(area.width).saturating_sub(" ? help".width());
     let mut spans = vec![Span::raw(" ")];
-    let pan_hint = if app.code_offset > 0 {
+    let pan_hint = if app.display.wrap {
+        Some(("w", "unwrap"))
+    } else if app.code_offset > 0 {
         Some(("H/L", "pan (0 reset)"))
     } else if app.hit_map.borrow().max_code_offset > 0 {
         Some(("H/L", "pan"))
@@ -6035,6 +6099,39 @@ mod tests {
             app.quick_file_hits("unit199.rs")[0],
             FileSearchHit::ChangedFile { file_idx: 199, .. }
         ));
+    }
+
+    #[test]
+    fn soft_wrap_keeps_logical_rows_and_gutter_targets() {
+        for (width, mode, layout) in [
+            (60, ViewMode::FullFileDiff, DiffLayout::Unified),
+            (80, ViewMode::SymbolTree, DiffLayout::Unified),
+            (120, ViewMode::FullFileDiff, DiffLayout::Split),
+        ] {
+            let (_tmp, mut app) = sample_app(width);
+            app.view_mode = mode;
+            app.diff_layout = layout;
+            app.focus = Focus::Main;
+            app.state.brief = None;
+            app.state.threads.clear();
+            app.diffs[0].hunks[0].lines[2].text = format!("{}END", "λ".repeat(140));
+            if mode == ViewMode::SymbolTree {
+                app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+            }
+            let original = render_to_string(&app, width, 32);
+            let cursor = (app.diff_cursor, app.symbol_row_cursor);
+            let toggle = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE);
+            app.handle_key(toggle);
+            let wrapped = render_to_string(&app, width, 32);
+            assert_eq!(wrapped.matches('λ').count(), 140, "{wrapped}");
+            assert_eq!((app.diff_cursor, app.symbol_row_cursor), cursor);
+            assert!(wrapped.contains("END"), "{wrapped}");
+            assert!(app.hit_map.borrow().regions.iter().any(|(r, hit)|
+                r.height > 1 && matches!(hit, ClickTarget::DiffLineGutter { .. }
+                | ClickTarget::SymbolCodeLineGutter { .. })));
+            app.handle_key(toggle);
+            assert_eq!(render_to_string(&app, width, 32), original);
+        }
     }
 
     #[test]
