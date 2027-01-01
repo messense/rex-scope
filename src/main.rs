@@ -1,3 +1,5 @@
+mod notes;
+
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rex_scope::agent::{self, DispatchMode};
@@ -45,6 +47,11 @@ enum Commands {
     Agent {
         #[command(subcommand)]
         command: AgentCommands,
+    },
+    /// Publish or inspect agent explanations without sending review threads
+    Note {
+        #[command(subcommand)]
+        command: notes::NoteCommand,
     },
     /// Post a structured agent reply to a review thread
     Reply(ReplyArgs),
@@ -177,6 +184,13 @@ enum ReviewCommands {
         cwd: Option<PathBuf>,
         #[arg(long)]
         all_repos: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show changed files, symbols and numbered hunks without patch text
+    Outline {
+        #[arg(long)]
+        review: String,
         #[arg(long)]
         json: bool,
     },
@@ -756,6 +770,7 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
                 }
             }
         }
+        ReviewCommands::Outline { review, json } => notes::outline(&store, &review, json)?,
         ReviewCommands::Show { id, json } => {
             let state = store.load_by_id(&id)?;
             if json {
@@ -1296,6 +1311,7 @@ fn main() -> Result<()> {
         Some(Commands::Pick(args)) => cmd_pick(args),
         Some(Commands::Repos(args)) => cmd_repos(args),
         Some(Commands::Agent { command }) => cmd_agent(command),
+        Some(Commands::Note { command }) => notes::run(command),
         Some(Commands::Reply(args)) => cmd_reply(args),
         Some(Commands::Brief(args)) => cmd_brief(args),
         Some(Commands::Status(args)) => cmd_status(args),
