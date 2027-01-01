@@ -379,6 +379,34 @@ function M.setup(opts)
     label = opts.label or "rex-scope",
   }
 
+  local function live_action(name, title, command, shortcut, keywords)
+    rex.action({
+      name = "rex_scope_" .. name,
+      title = "Rex Scope " .. title,
+      description = title .. " in the focused local Scope review (" .. shortcut .. ")",
+      category = "Rex Scope",
+      keywords = "review diff " .. keywords,
+      run = function(ctx)
+        if not ctx or type(ctx.block_id) ~= "string" or not ctx.block_id:match("%S") then
+          error("Focus a Scope review first", 0)
+        end
+        if ctx.server ~= nil then
+          error("Use " .. shortcut .. " inside the remote Scope review", 0)
+        end
+        local result = rex.exec({ cfg.binary, "action", "--block", ctx.block_id, command })
+        if not result or not result.ok then
+          local reason = (result and result.stderr or ""):gsub("^Error: ", ""):gsub("%s+$", "")
+          error(reason:match("%S") and reason or "Update Rex Scope and focus a local review", 0)
+        end
+        return { block_id = ctx.block_id, status = result.stdout:match("^%s*(.-)%s*$") }
+      end,
+    })
+  end
+
+  live_action("open_threads", "Open Threads", "threads", "d", "comments discussion drawer")
+  live_action("toggle_inline_threads", "Toggle Inline Threads", "toggle-threads", "t", "comments hide show")
+  live_action("toggle_agent_notes", "Toggle Agent Notes", "toggle-notes", "g a", "guidance hide show")
+
   rex.action({
     name = "rex_scope_toggle",
     title = "Toggle Rex Scope",
