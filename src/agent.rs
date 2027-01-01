@@ -46,10 +46,7 @@ pub fn build_dispatch_prompt(
         threads.iter().copied().partition(|t| t.intent.is_read_only());
 
     let mut out = String::new();
-    out.push_str(&format!(
-        "Rex Scope review feedback (review {}, round {}):\n\n",
-        state.id, state.round
-    ));
+    out.push_str(&format!("{}\n\n", format_review_baseline(state)));
 
     if resolved_mode == DispatchMode::Pointer {
         out.push_str(&format!(
@@ -155,14 +152,41 @@ fn append_inline_thread(out: &mut String, thread: &ReviewThread) {
     out.push('\n');
 }
 
+fn format_review_baseline(state: &ReviewState) -> String {
+    let ref_val = state
+        .active_ref()
+        .or(state.base_ref.as_deref())
+        .or(state.commit_ref.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let scope_str = match ref_val {
+        Some(r) => format!("{} [ref: {}]", state.scope.label(), r),
+        None => state.scope.label().to_string(),
+    };
+    format!(
+        "Review: {} | Repo: {} | Scope: {} | Round: {}",
+        state.id, state.repo_root, scope_str, state.round
+    )
+}
+
 fn format_anchor_location(thread: &ReviewThread) -> String {
-    if thread.anchor.start_line == thread.anchor.end_line {
+    let range = if thread.anchor.start_line == thread.anchor.end_line {
         format!("{}:{}", thread.anchor.file, thread.anchor.start_line)
     } else {
         format!(
             "{}:{}-{}",
             thread.anchor.file, thread.anchor.start_line, thread.anchor.end_line
         )
+    };
+    match thread
+        .anchor
+        .symbol_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(sym) => format!("{range} (`{sym}`)"),
+        None => range,
     }
 }
 
@@ -188,13 +212,8 @@ pub fn format_agent_list_markdown(
     let threads = visible_threads(state, include_resolved);
     let mut out = String::new();
 
-    out.push_str(&format!(
-        "# Rex Scope Review `{}` (round {}, scope: `{}`)\n",
-        state.id,
-        state.round,
-        state.scope.label()
-    ));
-    out.push_str(&format!("Repo: `{}`\n\n", state.repo_root));
+    out.push_str(&format!("# Rex Scope Review `{}`\n", state.id));
+    out.push_str(&format!("{}\n\n", format_review_baseline(state)));
 
     if let Some(brief) = &state.brief {
         out.push_str(&format!("Brief: {}\n\n", brief.summary.trim()));
@@ -644,6 +663,38 @@ mod tests {
         let json_open = format_agent_list_json(&state, false).unwrap();
         assert!(json_open.contains("\"T1\""));
         assert!(!json_open.contains("\"T2\""));
+    }
+
+    #[test]
+    fn dispatch_and_markdown_include_diff_baseline_and_exact_ranges_with_symbols() {
+        let mut t1 = sample_thread(1, ThreadIntent::Fix, ThreadStatus::Sent, "Fix range.");
+        t1.anchor.start_line = 42;
+        t1.anchor.end_line = 47;
+        let mut t2 = sample_thread(2, ThreadIntent::Question, ThreadStatus::Sent, "Single line?");
+        t2.anchor.start_line = 12;
+        t2.anchor.end_line = 12;
+        t2.anchor.symbol_path = None;
+
+        let mut state = sample_state(vec![t1.clone(), t2.clone()]);
+        state.scope = DiffScope::Branch;
+        state.base_ref = Some("main".into());
+
+        let inline = build_dispatch_prompt(&state, &[&t1, &t2], DispatchMode::Inline);
+        assert!(inline.starts_with("Review: rev-42 | Repo: /tmp/repo | Scope: branch [ref: main] | Round: 2\n"));
+        assert!(inline.contains("src/auth.rs:42-47 (`verify_token`)"));
+        assert!(inline.contains("src/auth.rs:12\n"));
+
+        let pointer = build_dispatch_prompt(&state, &[&t1, &t2], DispatchMode::Pointer);
+        assert!(pointer.starts_with("Review: rev-42 | Repo: /tmp/repo | Scope: branch [ref: main] | Round: 2\n"));
+        assert!(pointer.contains("- T1 [fix] src/auth.rs:42-47 (`verify_token`)"));
+        assert!(pointer.contains("- T2 [question] src/auth.rs:12\n"));
+
+        state.scope = DiffScope::Commit;
+        state.commit_ref = Some("abc1234".into());
+        let md = format_agent_list_markdown(&state, &[], false);
+        assert!(md.contains("Review: rev-42 | Repo: /tmp/repo | Scope: commit [ref: abc1234] | Round: 2"));
+        assert!(md.contains("src/auth.rs:42-47 (`verify_token`)"));
+        assert!(md.contains("src/auth.rs:12\n"));
     }
 
     #[test]
