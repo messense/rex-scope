@@ -727,6 +727,13 @@ impl RexClient {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn copy_to_clipboard(text: &str) -> Result<()> {
+        TEST_CLIPBOARD.set(text.to_owned());
+        Ok(())
+    }
+
+    #[cfg(not(test))]
     pub fn copy_to_clipboard(text: &str) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
@@ -764,6 +771,12 @@ impl RexClient {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_CLIPBOARD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+#[cfg(not(test))]
 fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<()> {
     let mut child = Command::new(program)
         .args(args)

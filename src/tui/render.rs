@@ -5887,6 +5887,9 @@ mod tests {
         let output = render_to_string(&app, 70, 20);
         assert!(output.contains("Run tests"));
         assert!(output.contains("Reject empty token"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(crate::rex::TEST_CLIPBOARD.take().contains("Review note (T1): Run tests"));
+        assert_eq!(app.state.threads[0].status, ThreadStatus::Draft);
         crate::store::mark_threads_queued(&mut app.state, &[ThreadId::from_index(1)], true);
         let state: ReviewState = serde_json::from_str(&serde_json::to_string(&app.state).unwrap()).unwrap();
         let refs = [&state.threads[0]];
@@ -6338,7 +6341,8 @@ mod tests {
         assert_eq!(app.diff_cursor, cursor);
         assert!(app.selection_anchor.is_none());
         assert!(!app.gutter_dragging);
-        // Cancel without modifying the system clipboard.
+        app.handle_mouse(release_left(end.1, end.0));
+        assert_eq!(crate::rex::TEST_CLIPBOARD.take(), &text[1..]);
         app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
         assert!(app.display.drag.is_none());
         render_to_string(&app, 120, 32);
@@ -7150,6 +7154,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
         let sent_thread = app.state.threads.last().unwrap();
         assert_eq!(sent_thread.status, ThreadStatus::Sent);
+        assert!(crate::rex::TEST_CLIPBOARD.take().contains("Inline helper cleanup."));
         assert_eq!(sent_thread.anchor.start_line, 20);
         assert_eq!(sent_thread.anchor.end_line, 22);
 
