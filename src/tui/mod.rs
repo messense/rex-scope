@@ -9,6 +9,7 @@ mod guidance;
 mod history;
 mod markdown;
 mod repo_search;
+mod rounds;
 mod watch;
 
 #[cfg(test)]
@@ -694,6 +695,7 @@ pub struct App {
     pub hit_map: RefCell<UiHitMap>,
 
     pub status_message: Option<String>,
+    rounds: Option<rounds::Panel>,
     pub should_quit: bool,
     pub explicit_quit: bool,
 }
@@ -808,6 +810,7 @@ impl App {
             last_width: initial_width,
             hit_map: RefCell::new(UiHitMap::default()),
             status_message: None,
+            rounds: None,
             should_quit: false,
             explicit_quit: false,
         };
@@ -1301,6 +1304,9 @@ impl App {
             self.position_diff_cursor_at_line(line);
         } else if let Some(idx) = header {
             self.focus_hunk(idx);
+        }
+        if self.rounds.as_ref().is_some_and(|p| p.has_detail()) {
+            self.layout_round_detail(width);
         }
         self.pr.resize(width, &self.theme);
         if !self.is_rail_visible(width) && self.focus == Focus::FileRail {
@@ -2362,6 +2368,11 @@ impl App {
             return;
         }
 
+        if self.rounds.is_some() {
+            self.round_key(key.code);
+            return;
+        }
+
         if self.checkout.is_some() {
             self.checkout_key(key);
             return;
@@ -2529,6 +2540,10 @@ impl App {
                             ThreadAnchor::file(file), ThreadIntent::Fix, None,
                         ));
                     }
+                    return;
+                }
+                KeyCode::Char('R') => {
+                    self.show_round(self.state.snapshots.len().saturating_sub(1));
                     return;
                 }
                 KeyCode::Char('d') => {
@@ -2914,6 +2929,11 @@ impl App {
                 },
                 _ => {}
             }
+            return;
+        }
+
+        if self.rounds.is_some() {
+            self.round_mouse(mouse, modal_area, hit);
             return;
         }
 
@@ -6588,11 +6608,7 @@ impl App {
         }
 
         if let Ok(ref_id) = vcs::capture_snapshot(&self.repo) {
-            self.state.snapshots.push(RoundSnapshot {
-                round: self.state.round,
-                ref_id,
-                created_at: unix_now(),
-            });
+            self.record_round(ref_id, &pending_ids);
         }
         self.state.round += 1;
 
@@ -8274,10 +8290,14 @@ pub fn run_tui(
                     }
                 }
 
+                if app.rounds.as_mut().is_some_and(rounds::Panel::poll) {
+                    break;
+                }
                 if app.poll_repo_search() || app.poll_pr() {
                     break;
                 }
-                if (watcher_rx.is_some() || app.repo_search_running() || app.pr.loading())
+                if (watcher_rx.is_some() || app.repo_search_running() || app.pr.loading()
+                    || app.rounds.as_ref().is_some_and(rounds::Panel::loading))
                     && !event::poll(Duration::from_millis(120))?
                 {
                     continue;

@@ -104,6 +104,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         return;
     }
 
+    if let Some(rounds) = &app.rounds {
+        rounds.draw(frame, area, app);
+        return;
+    }
+
     let status_visible = app.composer.is_none() && app.status_message.is_some();
     let separate_status = status_visible && area.height >= 20;
     let root = Layout::default()

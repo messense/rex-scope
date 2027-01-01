@@ -921,6 +921,20 @@ fn jj_snapshot_rev(repo: &RepoContext, snap: &str) -> String {
     .unwrap_or_else(|| snap.to_string())
 }
 
+pub(crate) fn snapshot_revision(repo: &RepoContext, snap: &str) -> String {
+    match repo.vcs {
+        VcsKind::Git => snap.to_owned(),
+        VcsKind::Jj => jj_snapshot_rev(repo, snap),
+    }
+}
+
+pub(crate) fn read_revision(repo: &RepoContext, rev: &str, path: &str) -> Result<Vec<u8>> {
+    match repo.vcs {
+        VcsKind::Git => run_cmd_raw("git", &["cat-file", "blob", &format!("{rev}:{path}")], &repo.root),
+        VcsKind::Jj => run_cmd_raw("jj", &["file", "show", "-r", rev, "--", path], &repo.root),
+    }
+}
+
 /// A missing right snapshot means the editor should open the live working file.
 pub(crate) fn diff_sources(
     repo: &RepoContext,
@@ -952,23 +966,19 @@ pub(crate) fn diff_sources(
         }
         (VcsKind::Jj, DiffScope::Branch) => (target.or(repo.default_branch.as_deref()).unwrap_or("@-").into(), None),
         (VcsKind::Jj, DiffScope::LastTurn | DiffScope::Interdiff) => {
-            (snapshot.map(|op| jj_snapshot_rev(repo, op)).unwrap_or_else(|| "@-".into()), None)
+            (snapshot.map(|op| snapshot_revision(repo, op)).unwrap_or_else(|| "@-".into()), None)
         }
         (VcsKind::Jj, DiffScope::Uncommitted) => ("@-".into(), None),
-    };
-    let read = |rev: &str, path: &str| match repo.vcs {
-        VcsKind::Git => run_cmd_raw("git", &["cat-file", "blob", &format!("{rev}:{path}")], &repo.root),
-        VcsKind::Jj => run_cmd_raw("jj", &["file", "show", "-r", rev, "--", path], &repo.root),
     };
     let old = if matches!(file.status, FileStatus::Added | FileStatus::Untracked) {
         Vec::new()
     } else {
-        read(&before, old_path)?
+        read_revision(repo, &before, old_path)?
     };
     let new = if file.status == FileStatus::Deleted {
         Some(Vec::new())
     } else {
-        after.map(|rev| read(&rev, &file.path)).transpose()?
+        after.map(|rev| read_revision(repo, &rev, &file.path)).transpose()?
     };
     Ok((old, new))
 }
@@ -1667,7 +1677,7 @@ deleted file mode 100644
                 Some(DiffScope::Uncommitted),
             )
             .unwrap();
-        state.snapshots.push(RoundSnapshot { round: 1, ref_id: snap.clone(), created_at: 1 });
+        state.snapshots.push(RoundSnapshot { round: 1, ref_id: snap.clone(), created_at: 1, baseline: None });
         state.base_ref = Some("main".into());
         state.commit_ref = Some("HEAD".into());
         for scope in [

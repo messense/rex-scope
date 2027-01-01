@@ -472,6 +472,15 @@ pub struct RoundSnapshot {
     /// Git tree SHA (from temporary-index `git write-tree`) or `jj` operation ID.
     pub ref_id: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<RoundBaseline>,
+}
+
+/// Membership and review marks at dispatch survive reopened threads and later edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundBaseline {
+    pub thread_ids: Vec<ThreadId>,
+    pub reviewed_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
