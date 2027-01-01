@@ -2460,7 +2460,7 @@ fn draw_diff_row_slice(
                 }
                 let end_ln = new_start.saturating_add((*line_count as u32).saturating_sub(1));
                 let label = format!(
-                    "  ⋯ Expand {line_count} unchanged line(s) · L{new_start}–{end_ln}  Enter/e"
+                    "  ⋯ Expand {line_count} unchanged line(s) · L{new_start}–{end_ln}  e +10  Enter all"
                 );
                 let style = if selected && focused {
                     Style::default()
@@ -2739,7 +2739,7 @@ fn draw_split_diff_rows(
                     );
                     let end_ln = new_start.saturating_add((*line_count as u32).saturating_sub(1));
                     let label = format!(
-                        "  ⋯ Expand {line_count} unchanged line(s) · L{new_start}–{end_ln}  Enter/e"
+                        "  ⋯ Expand {line_count} unchanged line(s) · L{new_start}–{end_ln}  e +10  Enter all"
                     );
                     let style = if selected && focused {
                         Style::default()
@@ -5355,6 +5355,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
         ("ga  gn gN", "Agent notes · next / previous"),
         ("gq gx", "Ask / dismiss note · PgUp/PgDn scroll"),
         ("gw gW", "Next / previous Brief step"),
+        ("e Enter", "Reveal 10 lines / whole context gap"),
         ("g] g[", "Next / previous unreviewed"),
         ("gU gA", "Hide reviewed / auto-advance"),
         ("g/", "Filter paths · !exclude · Ctrl+U clear"),
@@ -6267,6 +6268,25 @@ mod tests {
         app.state.threads.clear();
         assert!(app.rail_entries().is_empty());
         assert_eq!(app.review_progress(), (2, 2, 100));
+    }
+
+    #[test]
+    fn repeated_context_expansion_stays_on_the_remaining_gap() {
+        for layout in [DiffLayout::Unified, DiffLayout::Split] {
+            let (_tmp, mut app) = sample_app_with_source_file(130);
+            app.view_mode = ViewMode::FullFileDiff;
+            app.diff_layout = layout;
+            app.focus = Focus::Main;
+            app.file_lines_cache.get_mut("src/auth.rs").unwrap().extend(vec!["line".into(); 24]);
+            app.diff_cursor = app.active_diff_row_count() - 1;
+            for count in [23, 13] {
+                app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+                assert_eq!(app.diff_cursor + 1, app.active_diff_row_count());
+                assert!(matches!(app.diff_rows().last(), Some(DiffRow::ContextGap { line_count, .. }) if *line_count == count));
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(app.diff_rows().last(), Some(DiffRow::Line { new_line: Some(49), .. })));
+        }
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {

@@ -666,7 +666,7 @@ pub struct App {
 
     pub expanded_symbols: BTreeSet<String>,
     folded_hunks: BTreeMap<String, BTreeSet<String>>,
-    pub expanded_gaps: BTreeSet<String>,
+    expanded_gaps: BTreeMap<String, usize>,
     pub expand_all_context: bool,
     pub collapsed_folders: BTreeSet<String>,
 
@@ -786,7 +786,7 @@ impl App {
             gutter_drag_prefer_left: false,
             expanded_symbols: BTreeSet::new(),
             folded_hunks: BTreeMap::new(),
-            expanded_gaps: BTreeSet::new(),
+            expanded_gaps: BTreeMap::new(),
             expand_all_context: false,
             collapsed_folders: BTreeSet::new(),
             file_lines_cache: HashMap::new(),
@@ -2124,45 +2124,57 @@ impl App {
             return;
         }
         let full_key = format!("{}::{gap_id}", file.path);
-        if self.expand_all_context || self.expanded_gaps.contains(&full_key) {
-            let is_new_file = matches!(file.status, FileStatus::Added | FileStatus::Untracked);
-            for offset in 0..line_count {
-                let new_ln = new_start + offset as u32;
-                let old_ln = if is_new_file {
-                    None
-                } else {
-                    Some(old_start + offset as u32)
-                };
-                let text = file_lines
-                    .get((new_ln.saturating_sub(1)) as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                rows.push(DiffRow::Line {
-                    hunk_idx: None,
-                    hunk_hash: file.file_sha.clone(),
-                    kind: DiffLineKind::Context,
-                    old_line: old_ln,
-                    new_line: Some(new_ln),
-                    text,
-                    emphasis: None,
-                });
-                for thread in matching_threads {
-                    if !placed_thread_ids.contains(&thread.id.as_str())
-                        && thread.anchor.kind == AnchorKind::Lines
-                            && thread.anchor.end_line == new_ln
-                    {
-                        placed_thread_ids.push(thread.id.as_str());
-                        push_thread_rows(rows, thread);
-                    }
+        let visible = if self.expand_all_context {
+            line_count
+        } else {
+            self.expanded_gaps.get(&full_key).copied().unwrap_or(0).min(line_count)
+        };
+        let remaining = line_count - visible;
+        // Reveal leading context upwards from the first patch, other gaps downwards.
+        let leading = gap_id == "before-hunk-0";
+        let start = if leading { remaining } else { 0 };
+        let gap = |offset: usize| DiffRow::ContextGap {
+            gap_id: gap_id.to_owned(),
+            new_start: new_start + offset as u32,
+            old_start: old_start + offset as u32,
+            line_count: remaining,
+        };
+        if leading && remaining > 0 {
+            rows.push(gap(0));
+        }
+        let is_new_file = matches!(file.status, FileStatus::Added | FileStatus::Untracked);
+        for offset in start..start + visible {
+            let new_ln = new_start + offset as u32;
+            let old_ln = if is_new_file {
+                None
+            } else {
+                Some(old_start + offset as u32)
+            };
+            let text = file_lines
+                .get((new_ln.saturating_sub(1)) as usize)
+                .cloned()
+                .unwrap_or_default();
+            rows.push(DiffRow::Line {
+                hunk_idx: None,
+                hunk_hash: file.file_sha.clone(),
+                kind: DiffLineKind::Context,
+                old_line: old_ln,
+                new_line: Some(new_ln),
+                text,
+                emphasis: None,
+            });
+            for thread in matching_threads {
+                if !placed_thread_ids.contains(&thread.id.as_str())
+                    && thread.anchor.kind == AnchorKind::Lines
+                        && thread.anchor.end_line == new_ln
+                {
+                    placed_thread_ids.push(thread.id.as_str());
+                    push_thread_rows(rows, thread);
                 }
             }
-        } else {
-            rows.push(DiffRow::ContextGap {
-                gap_id: gap_id.to_string(),
-                new_start,
-                old_start,
-                line_count,
-            });
+        }
+        if !leading && remaining > 0 {
+            rows.push(gap(visible));
         }
     }
 
@@ -2742,7 +2754,7 @@ impl App {
                 self.toggle_diff_layout();
             }
             KeyCode::Char('e') => {
-                self.expand_gap_at_cursor();
+                self.expand_gap_at_cursor(10);
             }
             KeyCode::Char('E') => {
                 self.expand_all_context = !self.expand_all_context;
@@ -3279,7 +3291,7 @@ impl App {
                 self.focus = Focus::Main;
                 self.clear_selection();
                 self.diff_cursor = row_idx;
-                self.expand_gap(&gap_id);
+                self.expand_gap(&gap_id, usize::MAX);
             }
             ClickTarget::DiffLineSelect { row_idx } => {
                 self.focus = Focus::Main;
@@ -4939,7 +4951,7 @@ impl App {
                 _ => None,
             })
         {
-            self.expanded_gaps.insert(format!("{file_path}::{gap_id}"));
+            self.expanded_gaps.insert(format!("{file_path}::{gap_id}"), usize::MAX);
         }
 
         self.position_diff_cursor_at_line(target_line);
@@ -4987,16 +4999,30 @@ impl App {
         }
     }
 
-    fn expand_gap(&mut self, gap_id: &str) {
+    fn expand_gap(&mut self, gap_id: &str, amount: usize) {
         let Some(file_path) = self.active_file().map(|f| f.path.clone()) else {
             return;
         };
         let key = format!("{file_path}::{gap_id}");
-        self.expanded_gaps.insert(key);
+        let visible = self.expanded_gaps.entry(key).or_default();
+        *visible = visible.saturating_add(amount);
+        if amount != usize::MAX && gap_id != "before-hunk-0" {
+            let remaining = if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
+                self.split_diff_rows().iter().position(|row| matches!(row,
+                    SplitRow::Full(DiffRow::ContextGap { gap_id: id, .. }) if id == gap_id))
+            } else {
+                self.diff_rows().iter().position(|row| matches!(row,
+                    DiffRow::ContextGap { gap_id: id, .. } if id == gap_id))
+            };
+            if let Some(row) = remaining {
+                self.diff_cursor = row;
+            }
+        }
+        self.clear_selection();
         self.clamp_diff_cursor();
     }
 
-    fn expand_gap_at_cursor(&mut self) {
+    fn expand_gap_at_cursor(&mut self, amount: usize) {
         if !matches!(self.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff) {
             return;
         }
@@ -5012,7 +5038,7 @@ impl App {
             }
         };
         if let Some(id) = gap_id {
-            self.expand_gap(&id);
+            self.expand_gap(&id, amount);
             self.status_message = Some("Expanded unchanged context lines.".into());
         }
     }
@@ -5861,7 +5887,7 @@ impl App {
                 }
                 ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
                     if !self.fold_at_cursor(Fold::Toggle) {
-                        self.expand_gap_at_cursor();
+                        self.expand_gap_at_cursor(usize::MAX);
                     }
                 }
             },
