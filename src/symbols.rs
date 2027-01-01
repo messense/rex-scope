@@ -1,0 +1,1154 @@
+use crate::model::{DiffHunk, DiffLineKind, FileImportance, SymbolChange, SymbolNode};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::Path;
+use tree_sitter::{Language, Node, Parser};
+
+const LOCKFILES: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "uv.lock",
+    "poetry.lock",
+];
+
+const CORE_DIRS: &[&str] = &["src", "lib", "cmd", "pkg", "app"];
+const MUTED_DIRS: &[&str] = &["dist", "build"];
+const CONFIG_EXTS: &[&str] = &["toml", "json", "yaml", "yml", "md"];
+
+/// Classifies a repository-relative file path into `(FileImportance, muted)`.
+pub fn classify_file(path: &str) -> (FileImportance, bool) {
+    let normalized = path.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    let filename = segments.last().copied().unwrap_or("");
+    let dir_segments = if segments.len() > 1 {
+        &segments[..segments.len() - 1]
+    } else {
+        &[]
+    };
+
+    if is_muted(filename, dir_segments) {
+        return (FileImportance::Muted, true);
+    }
+    if is_test_file(filename, dir_segments) {
+        return (FileImportance::Tests, false);
+    }
+    if is_config_file(filename) {
+        return (FileImportance::Config, false);
+    }
+    if dir_segments.iter().any(|seg| CORE_DIRS.contains(seg)) {
+        return (FileImportance::Core, false);
+    }
+    (FileImportance::Source, false)
+}
+
+fn is_muted(filename: &str, dir_segments: &[&str]) -> bool {
+    if LOCKFILES.contains(&filename) {
+        return true;
+    }
+    if filename.ends_with(".snap")
+        || filename.contains(".generated.")
+        || filename.ends_with(".pb.go")
+        || filename.ends_with(".min.js")
+    {
+        return true;
+    }
+    dir_segments.iter().any(|seg| MUTED_DIRS.contains(seg))
+}
+
+fn is_test_file(filename: &str, dir_segments: &[&str]) -> bool {
+    if dir_segments
+        .iter()
+        .any(|seg| *seg == "tests" || *seg == "__tests__")
+    {
+        return true;
+    }
+    if let Some((stem, _ext)) = filename.rsplit_once('.')
+        && (stem.ends_with("_test") || stem.ends_with(".test") || stem.ends_with(".spec"))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_config_file(filename: &str) -> bool {
+    Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| CONFIG_EXTS.iter().any(|c| c.eq_ignore_ascii_case(ext)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LangKind {
+    Rust,
+    TypeScript,
+    Tsx,
+    JavaScript,
+    Python,
+    Go,
+    Markdown,
+}
+
+fn detect_lang(path: &str) -> Option<LangKind> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some(LangKind::Rust),
+        "ts" | "mts" | "cts" => Some(LangKind::TypeScript),
+        "tsx" => Some(LangKind::Tsx),
+        "js" | "jsx" | "mjs" | "cjs" => Some(LangKind::JavaScript),
+        "py" => Some(LangKind::Python),
+        "go" => Some(LangKind::Go),
+        "md" | "markdown" => Some(LangKind::Markdown),
+        _ => None,
+    }
+}
+
+fn ts_language(kind: LangKind) -> Option<Language> {
+    match kind {
+        LangKind::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+        LangKind::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        LangKind::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        LangKind::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
+        LangKind::Python => Some(tree_sitter_python::LANGUAGE.into()),
+        LangKind::Go => Some(tree_sitter_go::LANGUAGE.into()),
+        LangKind::Markdown => None,
+    }
+}
+
+#[derive(Debug)]
+struct RawSymbol {
+    id: String,
+    kind: String,
+    name: String,
+    signature: String,
+    start_line: u32,
+    end_line: u32,
+    depth: usize,
+}
+
+/// Extracts a Tree-sitter (or Markdown heading) symbol tree from `content` and maps
+/// diff `hunks` onto each symbol to compute `change`, `added`, `deleted`, and `span_hash`.
+pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<SymbolNode> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let Some(lang_kind) = detect_lang(path) else {
+        return Vec::new();
+    };
+
+    let lines: Vec<&str> = content.lines().collect();
+    let mut raw_symbols = match lang_kind {
+        LangKind::Markdown => extract_markdown_symbols(&lines),
+        other => {
+            let Some(language) = ts_language(other) else {
+                return Vec::new();
+            };
+            let mut parser = Parser::new();
+            if parser.set_language(&language).is_err() {
+                return Vec::new();
+            }
+            let Some(tree) = parser.parse(content, None) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            collect_ts_symbols(other, tree.root_node(), content.as_bytes(), &lines, None, 0, &mut out);
+            out
+        }
+    };
+
+    disambiguate_ids(&mut raw_symbols);
+
+    let pure_deletion_diff =
+        !hunks.is_empty() && hunks.iter().all(|h| h.new_count == 0 && h.old_count > 0);
+
+    raw_symbols
+        .into_iter()
+        .map(|sym| {
+            let (added, deleted) = count_hunk_overlap(sym.start_line, sym.end_line, hunks, pure_deletion_diff);
+            let span_len = sym.end_line.saturating_sub(sym.start_line) as usize + 1;
+            let change = if added == 0 && deleted == 0 {
+                SymbolChange::Unchanged
+            } else if pure_deletion_diff && deleted >= span_len && added == 0 {
+                SymbolChange::Removed
+            } else if added >= span_len && deleted == 0 {
+                SymbolChange::Added
+            } else {
+                SymbolChange::Changed
+            };
+            let span_hash = compute_span_hash(&lines, sym.start_line, sym.end_line);
+            SymbolNode {
+                id: sym.id,
+                kind: sym.kind,
+                name: sym.name,
+                signature: sym.signature,
+                start_line: sym.start_line,
+                end_line: sym.end_line,
+                depth: sym.depth,
+                change,
+                added,
+                deleted,
+                span_hash,
+            }
+        })
+        .collect()
+}
+
+fn disambiguate_ids(symbols: &mut [RawSymbol]) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for sym in symbols.iter_mut() {
+        let count = counts.entry(sym.id.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            sym.id = format!("{}#{}", sym.id, *count);
+        }
+    }
+}
+
+fn compute_span_hash(lines: &[&str], start_line: u32, end_line: u32) -> String {
+    let start_idx = start_line.saturating_sub(1) as usize;
+    let end_idx = (end_line as usize).min(lines.len());
+    let mut hasher = Sha256::new();
+    if start_idx < end_idx {
+        for (i, line) in lines[start_idx..end_idx].iter().enumerate() {
+            if i > 0 {
+                hasher.update(b"\n");
+            }
+            hasher.update(line.as_bytes());
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn count_hunk_overlap(
+    start_line: u32,
+    end_line: u32,
+    hunks: &[DiffHunk],
+    pure_deletion_diff: bool,
+) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+
+    for hunk in hunks {
+        if pure_deletion_diff {
+            for line in &hunk.lines {
+                if line.kind == DiffLineKind::Delete
+                    && let Some(old_ln) = line.old_line
+                    && old_ln >= start_line
+                    && old_ln <= end_line
+                {
+                    deleted += 1;
+                }
+            }
+            continue;
+        }
+
+        let mut cursor = hunk.new_start;
+        for (idx, line) in hunk.lines.iter().enumerate() {
+            match line.kind {
+                DiffLineKind::Context => {
+                    if let Some(nl) = line.new_line {
+                        cursor = nl + 1;
+                    }
+                }
+                DiffLineKind::Add => {
+                    if let Some(nl) = line.new_line {
+                        if nl >= start_line && nl <= end_line {
+                            added += 1;
+                        }
+                        cursor = nl + 1;
+                    }
+                }
+                DiffLineKind::Delete => {
+                    let strictly_inside = cursor > start_line && cursor <= end_line;
+                    let replaces_start = cursor == start_line
+                        && hunk.lines[idx + 1..]
+                            .iter()
+                            .find(|next| next.kind != DiffLineKind::Delete)
+                            .is_some_and(|next| {
+                                next.kind == DiffLineKind::Add
+                                    && next
+                                        .new_line
+                                        .is_some_and(|nl| nl >= start_line && nl <= end_line)
+                            });
+                    if strictly_inside || replaces_start {
+                        deleted += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (added, deleted)
+}
+
+fn node_text<'a>(node: Node<'a>, src: &'a [u8]) -> &'a str {
+    node.utf8_text(src).unwrap_or("").trim()
+}
+
+fn line_signature(lines: &[&str], start_line: u32) -> String {
+    let raw = lines
+        .get(start_line.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("")
+        .trim();
+    let sig = raw.trim_end_matches('{').trim();
+    if sig.chars().count() > 120 {
+        sig.chars().take(120).collect()
+    } else {
+        sig.to_string()
+    }
+}
+
+fn qualified_id(parent: Option<&str>, name: &str) -> String {
+    match parent {
+        Some(p) if !p.is_empty() => format!("{p}::{name}"),
+        _ => name.to_string(),
+    }
+}
+
+fn collect_ts_symbols(
+    lang: LangKind,
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    parent: Option<&str>,
+    depth: usize,
+    out: &mut Vec<RawSymbol>,
+) {
+    match lang {
+        LangKind::Rust => collect_rust(node, src, lines, parent, depth, out),
+        LangKind::TypeScript | LangKind::Tsx | LangKind::JavaScript => {
+            collect_js_ts(node, src, lines, parent, depth, out);
+        }
+        LangKind::Python => collect_python(node, src, lines, parent, depth, out),
+        LangKind::Go => collect_go(node, src, lines, parent, depth, out),
+        LangKind::Markdown => {}
+    }
+}
+
+fn collect_rust(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    parent: Option<&str>,
+    depth: usize,
+    out: &mut Vec<RawSymbol>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        let start_line = child.start_position().row as u32 + 1;
+        let end_line = child.end_position().row as u32 + 1;
+        match child.kind() {
+            "struct_item" | "enum_item" | "trait_item" | "type_item" => {
+                let kind = match child.kind() {
+                    "struct_item" => "struct",
+                    "enum_item" => "enum",
+                    "trait_item" => "trait",
+                    "type_item" => "type",
+                    _ => unreachable!(),
+                };
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let id = qualified_id(parent, &name);
+                    out.push(RawSymbol {
+                        id: id.clone(),
+                        kind: kind.to_string(),
+                        name,
+                        signature: line_signature(lines, start_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                    if child.kind() == "trait_item"
+                        && let Some(body) = child.child_by_field_name("body")
+                    {
+                        collect_rust(body, src, lines, Some(&id), depth + 1, out);
+                    }
+                }
+            }
+            "impl_item" => {
+                let ty_name = child
+                    .child_by_field_name("type")
+                    .map(|n| node_text(n, src))
+                    .unwrap_or("unknown");
+                let name = if let Some(trait_node) = child.child_by_field_name("trait") {
+                    format!("{} for {}", node_text(trait_node, src), ty_name)
+                } else {
+                    ty_name.to_string()
+                };
+                let impl_label = format!("impl {name}");
+                let id = qualified_id(parent, &impl_label);
+                out.push(RawSymbol {
+                    id: id.clone(),
+                    kind: "impl".to_string(),
+                    name,
+                    signature: line_signature(lines, start_line),
+                    start_line,
+                    end_line,
+                    depth,
+                });
+                if let Some(body) = child.child_by_field_name("body") {
+                    collect_rust(body, src, lines, Some(&id), depth + 1, out);
+                }
+            }
+            "function_item" | "function_signature_item" => {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let id = qualified_id(parent, &name);
+                    out.push(RawSymbol {
+                        id,
+                        kind: "fn".to_string(),
+                        name,
+                        signature: line_signature(lines, start_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                }
+            }
+            "mod_item" => {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let id = qualified_id(parent, &name);
+                    out.push(RawSymbol {
+                        id: id.clone(),
+                        kind: "mod".to_string(),
+                        name,
+                        signature: line_signature(lines, start_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                    if let Some(body) = child.child_by_field_name("body") {
+                        collect_rust(body, src, lines, Some(&id), depth + 1, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_js_ts(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    parent: Option<&str>,
+    depth: usize,
+    out: &mut Vec<RawSymbol>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        let start_line = child.start_position().row as u32 + 1;
+        let end_line = child.end_position().row as u32 + 1;
+        match child.kind() {
+            "export_statement" => {
+                collect_js_ts(child, src, lines, parent, depth, out);
+            }
+            "class_declaration" | "abstract_class_declaration" => {
+                let name = child
+                    .child_by_field_name("name")
+                    .map(|n| node_text(n, src).to_string())
+                    .unwrap_or_else(|| "<anonymous>".to_string());
+                let id = qualified_id(parent, &name);
+                out.push(RawSymbol {
+                    id: id.clone(),
+                    kind: "class".to_string(),
+                    name,
+                    signature: line_signature(lines, start_line),
+                    start_line,
+                    end_line,
+                    depth,
+                });
+                if let Some(body) = child.child_by_field_name("body") {
+                    collect_js_ts(body, src, lines, Some(&id), depth + 1, out);
+                }
+            }
+            "interface_declaration" => {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let id = qualified_id(parent, &name);
+                    out.push(RawSymbol {
+                        id,
+                        kind: "interface".to_string(),
+                        name,
+                        signature: line_signature(lines, start_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                }
+            }
+            "type_alias_declaration" => {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let id = qualified_id(parent, &name);
+                    out.push(RawSymbol {
+                        id,
+                        kind: "type_alias".to_string(),
+                        name,
+                        signature: line_signature(lines, start_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                }
+            }
+            "function_declaration" | "generator_function_declaration" => {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let id = qualified_id(parent, &name);
+                    out.push(RawSymbol {
+                        id,
+                        kind: "function".to_string(),
+                        name,
+                        signature: line_signature(lines, start_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                }
+            }
+            "method_definition" | "method_signature" => {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let id = qualified_id(parent, &name);
+                    out.push(RawSymbol {
+                        id,
+                        kind: "method".to_string(),
+                        name,
+                        signature: line_signature(lines, start_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                }
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                let mut decl_cursor = child.walk();
+                for decl in child.children(&mut decl_cursor) {
+                    if decl.kind() == "variable_declarator"
+                        && let Some(value) = decl.child_by_field_name("value")
+                        && matches!(
+                            value.kind(),
+                            "arrow_function" | "function_expression" | "function"
+                        )
+                        && let Some(name_node) = decl.child_by_field_name("name")
+                    {
+                        let name = node_text(name_node, src).to_string();
+                        let id = qualified_id(parent, &name);
+                        let decl_start = child.start_position().row as u32 + 1;
+                        let decl_end = decl.end_position().row as u32 + 1;
+                        out.push(RawSymbol {
+                            id,
+                            kind: "function".to_string(),
+                            name,
+                            signature: line_signature(lines, decl_start),
+                            start_line: decl_start,
+                            end_line: decl_end,
+                            depth,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_python(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    parent: Option<&str>,
+    depth: usize,
+    out: &mut Vec<RawSymbol>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        let (target, start_line, end_line) = if child.kind() == "decorated_definition" {
+            let Some(def) = child.child_by_field_name("definition") else {
+                continue;
+            };
+            (
+                def,
+                child.start_position().row as u32 + 1,
+                child.end_position().row as u32 + 1,
+            )
+        } else {
+            (
+                child,
+                child.start_position().row as u32 + 1,
+                child.end_position().row as u32 + 1,
+            )
+        };
+
+        match target.kind() {
+            "class_definition" => {
+                if let Some(name_node) = target.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let id = qualified_id(parent, &name);
+                    let sig_line = target.start_position().row as u32 + 1;
+                    out.push(RawSymbol {
+                        id: id.clone(),
+                        kind: "class".to_string(),
+                        name,
+                        signature: line_signature(lines, sig_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                    if let Some(body) = target.child_by_field_name("body") {
+                        collect_python(body, src, lines, Some(&id), depth + 1, out);
+                    }
+                }
+            }
+            "function_definition" => {
+                if let Some(name_node) = target.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let id = qualified_id(parent, &name);
+                    let sig_line = target.start_position().row as u32 + 1;
+                    out.push(RawSymbol {
+                        id: id.clone(),
+                        kind: "def".to_string(),
+                        name,
+                        signature: line_signature(lines, sig_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                    if let Some(body) = target.child_by_field_name("body") {
+                        collect_python(body, src, lines, Some(&id), depth + 1, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn go_receiver_type(method_node: Node<'_>, src: &[u8]) -> Option<String> {
+    let params = method_node.child_by_field_name("receiver")?;
+    let mut cursor = params.walk();
+    for child in params.children(&mut cursor) {
+        if child.kind() == "parameter_declaration"
+            && let Some(ty) = child.child_by_field_name("type")
+        {
+            let raw = node_text(ty, src);
+            let stripped = raw.trim_start_matches('*').trim();
+            if !stripped.is_empty() {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn collect_go(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    parent: Option<&str>,
+    depth: usize,
+    out: &mut Vec<RawSymbol>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        let start_line = child.start_position().row as u32 + 1;
+        let end_line = child.end_position().row as u32 + 1;
+        match child.kind() {
+            "type_declaration" => {
+                let mut spec_cursor = child.walk();
+                for spec in child.children(&mut spec_cursor) {
+                    if matches!(spec.kind(), "type_spec" | "type_alias")
+                        && let Some(name_node) = spec.child_by_field_name("name")
+                    {
+                        let name = node_text(name_node, src).to_string();
+                        let id = qualified_id(parent, &name);
+                        let spec_start = spec.start_position().row as u32 + 1;
+                        let spec_end = spec.end_position().row as u32 + 1;
+                        out.push(RawSymbol {
+                            id,
+                            kind: "type".to_string(),
+                            name,
+                            signature: line_signature(lines, spec_start),
+                            start_line: spec_start,
+                            end_line: spec_end,
+                            depth,
+                        });
+                    }
+                }
+            }
+            "function_declaration" => {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let id = qualified_id(parent, &name);
+                    out.push(RawSymbol {
+                        id,
+                        kind: "func".to_string(),
+                        name,
+                        signature: line_signature(lines, start_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                }
+            }
+            "method_declaration" => {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let recv = go_receiver_type(child, src);
+                    let id = match (&recv, parent) {
+                        (Some(r), Some(p)) => format!("{p}::{r}::{name}"),
+                        (Some(r), None) => format!("{r}::{name}"),
+                        (None, p) => qualified_id(p, &name),
+                    };
+                    out.push(RawSymbol {
+                        id,
+                        kind: "method".to_string(),
+                        name,
+                        signature: line_signature(lines, start_line),
+                        start_line,
+                        end_line,
+                        depth,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_markdown_symbols(lines: &[&str]) -> Vec<RawSymbol> {
+    let mut out: Vec<RawSymbol> = Vec::new();
+    // Stack of (heading_level, index_in_out, heading_name)
+    let mut stack: Vec<(usize, usize, String)> = Vec::new();
+    let mut in_fence: Option<char> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx as u32 + 1;
+        let trimmed = line.trim_start();
+
+        if let Some(fence_ch) = in_fence {
+            if trimmed.starts_with(&fence_ch.to_string().repeat(3)) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = Some('`');
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some('~');
+            continue;
+        }
+
+        let leading_spaces = line.len() - trimmed.len();
+        if leading_spaces > 3 || !trimmed.starts_with('#') {
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+        if !(1..=6).contains(&hashes) {
+            continue;
+        }
+        let after_hashes = &trimmed[hashes..];
+        if !after_hashes.is_empty() && !after_hashes.starts_with(' ') && !after_hashes.starts_with('\t') {
+            continue;
+        }
+        let name = after_hashes
+            .trim()
+            .trim_end_matches('#')
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+
+        while let Some(&(prev_level, prev_idx, _)) = stack.last() {
+            if prev_level >= hashes {
+                out[prev_idx].end_line = line_no.saturating_sub(1).max(out[prev_idx].start_line);
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+
+        let parent_id = stack.last().map(|(_, prev_idx, _)| out[*prev_idx].id.as_str());
+        let id = qualified_id(parent_id, &name);
+        let depth = hashes.saturating_sub(1);
+
+        let sym_idx = out.len();
+        out.push(RawSymbol {
+            id,
+            kind: format!("h{hashes}"),
+            name: name.clone(),
+            signature: trimmed.to_string(),
+            start_line: line_no,
+            end_line: lines.len() as u32,
+            depth,
+        });
+        stack.push((hashes, sym_idx, name));
+    }
+
+    let total_lines = lines.len() as u32;
+    for (_, idx, _) in stack {
+        out[idx].end_line = total_lines.max(out[idx].start_line);
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::DiffLine;
+
+    fn make_hunk(new_start: u32, new_count: u32, lines: Vec<DiffLine>) -> DiffHunk {
+        DiffHunk {
+            header: format!("@@ -1,1 +{new_start},{new_count} @@"),
+            old_start: 1,
+            old_count: 1,
+            new_start,
+            new_count,
+            hash: "h".into(),
+            lines,
+        }
+    }
+
+    #[test]
+    fn classify_file_categories() {
+        assert_eq!(classify_file("Cargo.lock"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("package-lock.json"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("pnpm-lock.yaml"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("yarn.lock"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("uv.lock"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("poetry.lock"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("tests/snap/foo.snap"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("src/api.generated.ts"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("proto/service.pb.go"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("dist/app.js"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("build/output.rs"), (FileImportance::Muted, true));
+        assert_eq!(classify_file("assets/vendor.min.js"), (FileImportance::Muted, true));
+
+        assert_eq!(classify_file("tests/integration.rs"), (FileImportance::Tests, false));
+        assert_eq!(classify_file("src/parser_test.go"), (FileImportance::Tests, false));
+        assert_eq!(classify_file("src/app.test.tsx"), (FileImportance::Tests, false));
+        assert_eq!(classify_file("web/button.spec.ts"), (FileImportance::Tests, false));
+
+        assert_eq!(classify_file("Cargo.toml"), (FileImportance::Config, false));
+        assert_eq!(classify_file("tsconfig.json"), (FileImportance::Config, false));
+        assert_eq!(classify_file(".github/ci.yaml"), (FileImportance::Config, false));
+        assert_eq!(classify_file("README.md"), (FileImportance::Config, false));
+
+        assert_eq!(classify_file("src/store.rs"), (FileImportance::Core, false));
+        assert_eq!(classify_file("crates/core/src/lib.rs"), (FileImportance::Core, false));
+        assert_eq!(classify_file("cmd/server/main.go"), (FileImportance::Core, false));
+        assert_eq!(classify_file("pkg/auth/jwt.go"), (FileImportance::Core, false));
+        assert_eq!(classify_file("app/page.tsx"), (FileImportance::Core, false));
+
+        assert_eq!(classify_file("scripts/release.py"), (FileImportance::Source, false));
+        assert_eq!(classify_file("main.rs"), (FileImportance::Source, false));
+    }
+
+    #[test]
+    fn extract_rust_symbols_with_nesting_and_hunk_mapping() {
+        let src = r#"pub struct Engine {
+    count: usize,
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        Self { count: 0 }
+    }
+
+    pub fn tick(&mut self) {
+        self.count += 1;
+    }
+}
+
+pub fn helper() -> usize {
+    42
+}
+"#;
+        // Line 11 is `self.count += 1;` (changed), lines 15..=17 are `helper` (added)
+        let hunks = vec![
+            make_hunk(
+                10,
+                3,
+                vec![
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        old_line: Some(10),
+                        new_line: Some(10),
+                        text: "    pub fn tick(&mut self) {".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Delete,
+                        old_line: Some(11),
+                        new_line: None,
+                        text: "        self.count += 2;".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        old_line: None,
+                        new_line: Some(11),
+                        text: "        self.count += 1;".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        old_line: Some(12),
+                        new_line: Some(12),
+                        text: "    }".into(),
+                    },
+                ],
+            ),
+            make_hunk(
+                15,
+                3,
+                vec![
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        old_line: None,
+                        new_line: Some(15),
+                        text: "pub fn helper() -> usize {".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        old_line: None,
+                        new_line: Some(16),
+                        text: "    42".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        old_line: None,
+                        new_line: Some(17),
+                        text: "}".into(),
+                    },
+                ],
+            ),
+        ];
+
+        let syms = extract_symbols("src/engine.rs", src, &hunks);
+        assert_eq!(syms.len(), 5);
+
+        assert_eq!(syms[0].kind, "struct");
+        assert_eq!(syms[0].name, "Engine");
+        assert_eq!(syms[0].depth, 0);
+        assert_eq!(syms[0].change, SymbolChange::Unchanged);
+
+        assert_eq!(syms[1].kind, "impl");
+        assert_eq!(syms[1].name, "Engine");
+        assert_eq!(syms[1].depth, 0);
+        assert_eq!(syms[1].change, SymbolChange::Changed);
+
+        assert_eq!(syms[2].kind, "fn");
+        assert_eq!(syms[2].name, "new");
+        assert_eq!(syms[2].depth, 1);
+        assert_eq!(syms[2].id, "impl Engine::new");
+        assert_eq!(syms[2].change, SymbolChange::Unchanged);
+
+        assert_eq!(syms[3].kind, "fn");
+        assert_eq!(syms[3].name, "tick");
+        assert_eq!(syms[3].depth, 1);
+        assert_eq!(syms[3].change, SymbolChange::Changed);
+        assert_eq!(syms[3].added, 1);
+        assert_eq!(syms[3].deleted, 1);
+        assert_eq!(syms[3].span_hash.len(), 64);
+
+        assert_eq!(syms[4].kind, "fn");
+        assert_eq!(syms[4].name, "helper");
+        assert_eq!(syms[4].depth, 0);
+        assert_eq!(syms[4].change, SymbolChange::Added);
+        assert_eq!(syms[4].added, 3);
+    }
+
+    #[test]
+    fn extract_typescript_symbols() {
+        let src = r#"export interface Config {
+  port: number;
+}
+
+export type Mode = "fast" | "safe";
+
+export class Server {
+  start(): void {
+    console.log("hi");
+  }
+}
+
+export const formatUrl = (host: string) => {
+  return `https://${host}`;
+};
+
+function boot() {
+  return new Server();
+}
+"#;
+        let syms = extract_symbols("src/server.ts", src, &[]);
+        let summary: Vec<(&str, &str, usize)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str(), s.depth))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("interface", "Config", 0),
+                ("type_alias", "Mode", 0),
+                ("class", "Server", 0),
+                ("method", "start", 1),
+                ("function", "formatUrl", 0),
+                ("function", "boot", 0),
+            ]
+        );
+        assert_eq!(syms[3].id, "Server::start");
+    }
+
+    #[test]
+    fn extract_python_symbols() {
+        let src = r#"class Worker:
+    def run(self):
+        return 1
+
+def top_level(x):
+    return x + 1
+"#;
+        let syms = extract_symbols("worker.py", src, &[]);
+        let summary: Vec<(&str, &str, usize)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str(), s.depth))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("class", "Worker", 0),
+                ("def", "run", 1),
+                ("def", "top_level", 0),
+            ]
+        );
+        assert_eq!(syms[1].id, "Worker::run");
+    }
+
+    #[test]
+    fn extract_go_symbols() {
+        let src = r#"package server
+
+type Server struct {
+	Addr string
+}
+
+func New(addr string) *Server {
+	return &Server{Addr: addr}
+}
+
+func (s *Server) Start() error {
+	return nil
+}
+"#;
+        let syms = extract_symbols("cmd/server.go", src, &[]);
+        let summary: Vec<(&str, &str, &str)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str(), s.id.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("type", "Server", "Server"),
+                ("func", "New", "New"),
+                ("method", "Start", "Server::Start"),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_markdown_headings_ignores_fences() {
+        let src = r#"# Architecture
+
+Intro text.
+
+## Core Engine
+
+```bash
+# not a heading
+```
+
+### Symbols
+
+Details here.
+
+## UI Layer
+
+Done.
+"#;
+        let syms = extract_symbols("DESIGN.md", src, &[]);
+        let summary: Vec<(&str, &str, usize, u32, u32)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str(), s.depth, s.start_line, s.end_line))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("h1", "Architecture", 0, 1, 17),
+                ("h2", "Core Engine", 1, 5, 14),
+                ("h3", "Symbols", 2, 11, 14),
+                ("h2", "UI Layer", 1, 15, 17),
+            ]
+        );
+        assert_eq!(syms[2].id, "Architecture::Core Engine::Symbols");
+    }
+
+    #[test]
+    fn extract_rust_enum_trait_mod_type_and_removed_symbol() {
+        let src = r#"pub type Alias = u64;
+
+pub enum State {
+    Ready,
+}
+
+pub trait Runner {
+    fn run(&self);
+}
+
+mod inner {
+    pub fn nested() {}
+}
+"#;
+        let hunks = vec![DiffHunk {
+            header: "@@ -1,13 +0,0 @@".into(),
+            old_start: 1,
+            old_count: 13,
+            new_start: 0,
+            new_count: 0,
+            hash: "del".into(),
+            lines: src
+                .lines()
+                .enumerate()
+                .map(|(i, t)| DiffLine {
+                    kind: DiffLineKind::Delete,
+                    old_line: Some(i as u32 + 1),
+                    new_line: None,
+                    text: t.to_string(),
+                })
+                .collect(),
+        }];
+
+        let syms = extract_symbols("src/types.rs", src, &hunks);
+        let summary: Vec<(&str, &str, usize, SymbolChange)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str(), s.depth, s.change))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("type", "Alias", 0, SymbolChange::Removed),
+                ("enum", "State", 0, SymbolChange::Removed),
+                ("trait", "Runner", 0, SymbolChange::Removed),
+                ("fn", "run", 1, SymbolChange::Removed),
+                ("mod", "inner", 0, SymbolChange::Removed),
+                ("fn", "nested", 1, SymbolChange::Removed),
+            ]
+        );
+    }
+}
