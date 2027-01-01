@@ -5748,40 +5748,84 @@ impl App {
         let agent_block = self.resolve_agent_block();
         if let (Some(rex), Some(block_id)) = (self.rex.as_ref(), agent_block) {
             let review_block = self.review_block_id().map(str::to_string);
-            match rex.agent_status(&block_id) {
-                Ok(AgentActivity::Working | AgentActivity::Blocked) => {
-                    store::mark_threads_sent(&mut self.state, &pending_ids, true);
-                    let _ = self.store.save(&self.state);
-                    if let Some(ref rev_blk) = review_block {
-                        let _ =
-                            rex.ensure_watcher_running(&block_id, rev_blk, &self.state.repo_root);
-                    }
-                    self.status_message = Some(format!(
-                        "Agent busy — queued {count} thread(s) until idle"
-                    ));
-                    return;
+            let agent_busy = matches!(
+                rex.agent_status(&block_id),
+                Ok(AgentActivity::Working | AgentActivity::Blocked)
+            );
+            let has_draft = !agent_busy && rex.has_unsent_input_draft(&block_id);
+
+            if agent_busy || has_draft {
+                store::mark_threads_queued(&mut self.state, &pending_ids, submit);
+                let _ = self.store.save(&self.state);
+                if let Some(ref rev_blk) = review_block {
+                    let _ = rex.ensure_watcher_running(&block_id, rev_blk, &self.state.repo_root);
                 }
-                _ => {
-                    if let Err(e) = rex.send_to_block(&block_id, &prompt, submit) {
-                        self.status_message = Some(format!("Failed to send to Rex pane: {e}"));
-                        return;
-                    }
-                    store::mark_threads_sent(&mut self.state, &pending_ids, false);
-                    let _ = self.store.save(&self.state);
-                    if let Some(ref rev_blk) = review_block {
-                        let _ =
-                            rex.ensure_watcher_running(&block_id, rev_blk, &self.state.repo_root);
-                    }
-                    self.status_message = Some(if submit {
-                        format!("Sent & submitted {count} thread(s) to agent ({block_id}).")
-                    } else {
-                        format!(
-                            "Pasted {count} thread(s) to agent ({block_id}) — press Shift+S to auto-submit."
-                        )
-                    });
-                    return;
-                }
+                self.status_message = Some(if has_draft {
+                    format!(
+                        "Agent input box has an unsent draft — queued {count} thread(s) until clear."
+                    )
+                } else {
+                    format!("Agent busy — queued {count} thread(s) until idle")
+                });
+                return;
             }
+
+            // Atomically claim the threads under store lock before sending so a background
+            // watcher cannot race and duplicate-send the same thread(s).
+            let claimed_ids: Vec<ThreadId> = match self.store.mutate(self.state.id.as_str(), |st| {
+                let mut claimed = Vec::new();
+                for t in &mut st.threads {
+                    if pending_ids.contains(&t.id)
+                        && (t.status.is_pending_send() || t.status == ThreadStatus::Queued)
+                    {
+                        t.status = ThreadStatus::Sent;
+                        t.auto_submit = false;
+                        claimed.push(t.id.clone());
+                    }
+                }
+                st.round = self.state.round;
+                st.snapshots = self.state.snapshots.clone();
+                Ok(claimed)
+            }) {
+                Ok(ids) => ids,
+                Err(_) => pending_ids.clone(),
+            };
+
+            if claimed_ids.is_empty() {
+                self.status_message =
+                    Some("Thread(s) already dispatched by background watcher.".into());
+                return;
+            }
+
+            let claimed_refs: Vec<&ReviewThread> = self
+                .state
+                .threads
+                .iter()
+                .filter(|t| claimed_ids.contains(&t.id))
+                .collect();
+            let claimed_prompt =
+                agent::build_dispatch_prompt(&self.state, &claimed_refs, DispatchMode::Auto);
+            let claimed_count = claimed_ids.len();
+
+            if let Err(e) = rex.send_to_block(&block_id, &claimed_prompt, submit) {
+                store::mark_threads_queued(&mut self.state, &claimed_ids, submit);
+                let _ = self.store.save(&self.state);
+                self.status_message = Some(format!("Failed to send to Rex pane (queued): {e}"));
+                return;
+            }
+            store::mark_threads_sent(&mut self.state, &claimed_ids, false);
+            let _ = self.store.save(&self.state);
+            if let Some(ref rev_blk) = review_block {
+                let _ = rex.ensure_watcher_running(&block_id, rev_blk, &self.state.repo_root);
+            }
+            self.status_message = Some(if submit {
+                format!("Sent & submitted {claimed_count} thread(s) to agent ({block_id}).")
+            } else {
+                format!(
+                    "Pasted {claimed_count} thread(s) to agent ({block_id}) — press Shift+S to auto-submit."
+                )
+            });
+            return;
         }
 
         match RexClient::copy_to_clipboard(&prompt) {

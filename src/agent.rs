@@ -521,6 +521,7 @@ mod tests {
             body: body.into(),
             suggestion: None,
             drift: None,
+            auto_submit: false,
             round: 1,
             created_at: 1_700_000_000,
             replies: vec![],

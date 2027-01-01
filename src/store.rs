@@ -354,6 +354,7 @@ pub fn add_thread(
         body,
         suggestion,
         drift: None,
+        auto_submit: false,
         round: state.round,
         created_at: now,
         replies: Vec::new(),
@@ -436,6 +437,68 @@ pub fn mark_threads_sent(state: &mut ReviewState, ids: &[ThreadId], queued: bool
     for thread in &mut state.threads {
         if ids.contains(&thread.id) {
             thread.status = target;
+            if !queued {
+                thread.auto_submit = false;
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        state.updated_at = unix_now();
+    }
+}
+
+pub fn mark_threads_queued(state: &mut ReviewState, ids: &[ThreadId], auto_submit: bool) {
+    let mut changed = false;
+    for thread in &mut state.threads {
+        if ids.contains(&thread.id) {
+            thread.status = ThreadStatus::Queued;
+            thread.auto_submit = auto_submit;
+            changed = true;
+        }
+    }
+    if changed {
+        state.updated_at = unix_now();
+    }
+}
+
+/// Atomically claims matching `Queued` threads by transitioning them to `Sent`,
+/// returning snapshots of the claimed threads (with their original `auto_submit` flags).
+/// Call inside `Store::mutate` so concurrent flushers cannot double-send the same thread.
+pub fn claim_queued_threads(
+    state: &mut ReviewState,
+    only_ids: Option<&[ThreadId]>,
+) -> Vec<ReviewThread> {
+    let mut claimed = Vec::new();
+    for thread in &mut state.threads {
+        if thread.status != ThreadStatus::Queued {
+            continue;
+        }
+        if let Some(filter) = only_ids
+            && !filter.contains(&thread.id)
+        {
+            continue;
+        }
+        claimed.push(thread.clone());
+        thread.status = ThreadStatus::Sent;
+        thread.auto_submit = false;
+    }
+    if !claimed.is_empty() {
+        state.updated_at = unix_now();
+    }
+    claimed
+}
+
+/// Restores previously claimed threads back to `Queued` (preserving `auto_submit`) if
+/// delivery to the Rex agent pane failed.
+pub fn restore_claimed_threads_to_queued(state: &mut ReviewState, claimed: &[ReviewThread]) {
+    let mut changed = false;
+    for orig in claimed {
+        if let Some(thread) = state.threads.iter_mut().find(|t| t.id == orig.id)
+            && thread.status == ThreadStatus::Sent
+        {
+            thread.status = ThreadStatus::Queued;
+            thread.auto_submit = orig.auto_submit;
             changed = true;
         }
     }
@@ -967,6 +1030,7 @@ mod tests {
             body: "simplify".into(),
             suggestion: Some("new2\nnew3a\nnew3b".into()),
             drift: None,
+            auto_submit: false,
             round: 1,
             created_at: 0,
             replies: Vec::new(),
@@ -1067,5 +1131,73 @@ mod tests {
             .threads
             .iter()
             .any(|t| t.anchor.start_line == 20 && t.drift == Some(LineDrift::ChangedNearby)));
+    }
+
+    #[test]
+    fn queued_auto_submit_claim_is_atomic_and_restorable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::with_root(tmp.path().to_path_buf());
+        let mut state = store
+            .load_or_create("/tmp/repo-claim", VcsKind::Git, DiffScope::Uncommitted)
+            .unwrap();
+
+        let anchor = ThreadAnchor {
+            file: "src/lib.rs".into(),
+            symbol_path: Some("foo".into()),
+            start_line: 10,
+            end_line: 12,
+            hunk_hash: "h1".into(),
+            snippet: "fn foo() {}".into(),
+            file_sha: Some("sha1".into()),
+        };
+        let t_explain = add_thread(
+            &mut state,
+            anchor.clone(),
+            ThreadIntent::Explain,
+            "Explain this code.".into(),
+            None,
+        );
+        let t_paste = add_thread(
+            &mut state,
+            anchor,
+            ThreadIntent::Fix,
+            "Manual paste draft.".into(),
+            None,
+        );
+        mark_threads_queued(&mut state, std::slice::from_ref(&t_explain), true);
+        mark_threads_queued(&mut state, std::slice::from_ref(&t_paste), false);
+        store.save(&state).unwrap();
+
+        assert!(state.threads[0].wants_auto_submit());
+        assert!(!state.threads[1].wants_auto_submit());
+
+        // First claim captures t_explain; second claim sees nothing (no duplicate send).
+        let first = store
+            .mutate(state.id.as_str(), |st| {
+                Ok(claim_queued_threads(st, Some(std::slice::from_ref(&t_explain))))
+            })
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, t_explain);
+        assert!(first[0].auto_submit);
+
+        let second = store
+            .mutate(state.id.as_str(), |st| {
+                Ok(claim_queued_threads(st, Some(std::slice::from_ref(&t_explain))))
+            })
+            .unwrap();
+        assert!(second.is_empty(), "concurrent claim must not duplicate-claim");
+
+        // Rollback on transient send failure restores Queued + auto_submit.
+        store
+            .mutate(state.id.as_str(), |st| {
+                restore_claimed_threads_to_queued(st, &first);
+                Ok(())
+            })
+            .unwrap();
+        let reloaded = store.load_by_id(state.id.as_str()).unwrap();
+        let restored = reloaded.threads.iter().find(|t| t.id == t_explain).unwrap();
+        assert_eq!(restored.status, ThreadStatus::Queued);
+        assert!(restored.auto_submit);
     }
 }

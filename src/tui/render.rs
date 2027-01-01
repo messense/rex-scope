@@ -15,11 +15,12 @@ use crate::vcs::{BranchInfo, CommitInfo};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 fn opt_bg(color: Color) -> Option<Color> {
     (color != Color::Reset).then_some(color)
@@ -1354,13 +1355,17 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     };
 
     let visible_height = tree_area.height as usize;
+    let total_w = tree_area.width as usize;
     let scroll_budget = if range_info.is_some() {
         visible_height.saturating_sub(1).max(1)
     } else {
         visible_height.max(1)
     };
-    let scroll = compute_scroll(cursor, rows.len(), scroll_budget);
-    let total_w = tree_area.width as usize;
+    let row_heights: Vec<usize> = rows
+        .iter()
+        .map(|r| symbol_tree_row_visual_height(r, total_w))
+        .collect();
+    let scroll = compute_visual_scroll(cursor, &row_heights, scroll_budget);
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
@@ -1379,10 +1384,12 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
             break;
         }
 
+        let remaining_h = visible_height.saturating_sub(screen_row);
         let row_y = tree_area.y.saturating_add(screen_row as u16);
         let row_rect = Rect::new(tree_area.x, row_y, tree_area.width, 1);
         let selected = row_idx == cursor;
         let in_range = range_info.is_some_and(|(lo, hi, _, _)| row_idx >= lo && row_idx <= hi);
+        let mut item_h: usize = 1;
 
         match row {
             SymbolTreeRow::SymbolHeader { sym_idx, expanded } => {
@@ -1647,24 +1654,29 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 );
             }
             SymbolTreeRow::ThreadBody { text, .. } => {
-                app.hit_map
-                    .borrow_mut()
-                    .push(row_rect, ClickTarget::SymbolThreadRow { row_idx });
-                let line = render_thread_body_line(t, text, "    ");
+                let mut lines = render_thread_body_lines(t, text, "    ", total_w);
+                lines.truncate(remaining_h.max(1));
+                item_h = lines.len().max(1);
+                app.hit_map.borrow_mut().push(
+                    Rect::new(tree_area.x, row_y, tree_area.width, item_h as u16),
+                    ClickTarget::SymbolThreadRow { row_idx },
+                );
                 items.push(
-                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                    ListItem::new(Text::from(lines))
+                        .style(thread_row_selection_style(t, selected, focused)),
                 );
             }
             SymbolTreeRow::ThreadSuggestion { text, .. } => {
-                app.hit_map
-                    .borrow_mut()
-                    .push(row_rect, ClickTarget::SymbolThreadRow { row_idx });
-                let line = Line::from(vec![
-                    Span::styled("    │ +suggest: ", Style::default().fg(t.added_fg)),
-                    Span::styled(text.clone(), Style::default().fg(t.added_fg)),
-                ]);
+                let mut lines = render_thread_suggestion_lines(t, text, "    ", total_w);
+                lines.truncate(remaining_h.max(1));
+                item_h = lines.len().max(1);
+                app.hit_map.borrow_mut().push(
+                    Rect::new(tree_area.x, row_y, tree_area.width, item_h as u16),
+                    ClickTarget::SymbolThreadRow { row_idx },
+                );
                 items.push(
-                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                    ListItem::new(Text::from(lines))
+                        .style(thread_row_selection_style(t, selected, focused)),
                 );
             }
             SymbolTreeRow::ThreadReply {
@@ -1673,12 +1685,17 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 text,
                 ..
             } => {
-                app.hit_map
-                    .borrow_mut()
-                    .push(row_rect, ClickTarget::SymbolThreadRow { row_idx });
-                let line = render_thread_reply_line(t, *author, *round, text, "    ");
+                let mut lines =
+                    render_thread_reply_lines(t, *author, *round, text, "    ", total_w);
+                lines.truncate(remaining_h.max(1));
+                item_h = lines.len().max(1);
+                app.hit_map.borrow_mut().push(
+                    Rect::new(tree_area.x, row_y, tree_area.width, item_h as u16),
+                    ClickTarget::SymbolThreadRow { row_idx },
+                );
                 items.push(
-                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                    ListItem::new(Text::from(lines))
+                        .style(thread_row_selection_style(t, selected, focused)),
                 );
             }
             SymbolTreeRow::UnchangedToggle {
@@ -1717,7 +1734,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
             }
         }
 
-        screen_row += 1;
+        screen_row += item_h;
 
         if let Some((_, hi, start_ln, end_ln)) = range_info
             && row_idx == hi
@@ -1806,15 +1823,19 @@ fn draw_diff_row_slice(
     } else {
         None
     };
+    let total_w = area.width as usize;
     let scroll_budget = if range_info.is_some() {
         visible_height.saturating_sub(1).max(1)
     } else {
-        visible_height
+        visible_height.max(1)
     };
-    let scroll = cursor.map_or(0, |c| compute_scroll(c, rows.len(), scroll_budget));
+    let row_heights: Vec<usize> = rows
+        .iter()
+        .map(|r| diff_row_visual_height(r, total_w))
+        .collect();
+    let scroll = cursor.map_or(0, |c| compute_visual_scroll(c, &row_heights, scroll_budget));
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
     let active_thread_id = cursor.and_then(|c| rows.get(c).and_then(|r| r.thread_id()));
-    let total_w = area.width as usize;
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
@@ -1832,10 +1853,12 @@ fn draw_diff_row_slice(
             break;
         }
 
+        let remaining_h = visible_height.saturating_sub(screen_row);
         let row_y = area.y.saturating_add(screen_row as u16);
         let row_rect = Rect::new(area.x, row_y, area.width, 1);
         let selected = cursor == Some(row_idx);
         let in_range = range_info.is_some_and(|(lo, hi, _, _)| row_idx >= lo && row_idx <= hi);
+        let mut item_h: usize = 1;
 
         match row {
             DiffRow::HunkHeader { text, .. } => {
@@ -1948,28 +1971,33 @@ fn draw_diff_row_slice(
                 );
             }
             DiffRow::ThreadBody { text, .. } => {
+                let mut lines = render_thread_body_lines(t, text, "  ", total_w);
+                lines.truncate(remaining_h.max(1));
+                item_h = lines.len().max(1);
                 if record_hits {
-                    app.hit_map
-                        .borrow_mut()
-                        .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
+                    app.hit_map.borrow_mut().push(
+                        Rect::new(area.x, row_y, area.width, item_h as u16),
+                        ClickTarget::DiffThreadRow { row_idx },
+                    );
                 }
-                let line = render_thread_body_line(t, text, "  ");
                 items.push(
-                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                    ListItem::new(Text::from(lines))
+                        .style(thread_row_selection_style(t, selected, focused)),
                 );
             }
             DiffRow::ThreadSuggestion { text, .. } => {
+                let mut lines = render_thread_suggestion_lines(t, text, "  ", total_w);
+                lines.truncate(remaining_h.max(1));
+                item_h = lines.len().max(1);
                 if record_hits {
-                    app.hit_map
-                        .borrow_mut()
-                        .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
+                    app.hit_map.borrow_mut().push(
+                        Rect::new(area.x, row_y, area.width, item_h as u16),
+                        ClickTarget::DiffThreadRow { row_idx },
+                    );
                 }
-                let line = Line::from(vec![
-                    Span::styled("  │ +suggest: ", Style::default().fg(t.added_fg)),
-                    Span::styled(text.clone(), Style::default().fg(t.added_fg)),
-                ]);
                 items.push(
-                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                    ListItem::new(Text::from(lines))
+                        .style(thread_row_selection_style(t, selected, focused)),
                 );
             }
             DiffRow::ThreadReply {
@@ -1978,14 +2006,18 @@ fn draw_diff_row_slice(
                 text,
                 ..
             } => {
+                let mut lines = render_thread_reply_lines(t, *author, *round, text, "  ", total_w);
+                lines.truncate(remaining_h.max(1));
+                item_h = lines.len().max(1);
                 if record_hits {
-                    app.hit_map
-                        .borrow_mut()
-                        .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
+                    app.hit_map.borrow_mut().push(
+                        Rect::new(area.x, row_y, area.width, item_h as u16),
+                        ClickTarget::DiffThreadRow { row_idx },
+                    );
                 }
-                let line = render_thread_reply_line(t, *author, *round, text, "  ");
                 items.push(
-                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                    ListItem::new(Text::from(lines))
+                        .style(thread_row_selection_style(t, selected, focused)),
                 );
             }
             DiffRow::EmptyNotice(msg) => {
@@ -1996,7 +2028,7 @@ fn draw_diff_row_slice(
             }
         }
 
-        screen_row += 1;
+        screen_row += item_h;
 
         if let Some((_, hi, start_ln, end_ln)) = range_info
             && row_idx == hi
@@ -2039,19 +2071,26 @@ fn draw_split_diff_rows(
     let t = &app.theme;
     let visible_height = area.height as usize;
     let range_info = active_multiline_range(app);
-    let scroll_budget = if range_info.is_some() {
-        visible_height.saturating_sub(1).max(1)
-    } else {
-        visible_height
-    };
-    let scroll = compute_scroll(cursor, rows.len(), scroll_budget);
-    let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
-    let active_thread_id = rows.get(cursor).and_then(|r| r.thread_id());
-
     let sep_w: usize = 3; // " │ "
     let total_w = area.width as usize;
     let left_w = total_w.saturating_sub(sep_w) / 2;
     let right_w = total_w.saturating_sub(sep_w + left_w);
+
+    let scroll_budget = if range_info.is_some() {
+        visible_height.saturating_sub(1).max(1)
+    } else {
+        visible_height.max(1)
+    };
+    let row_heights: Vec<usize> = rows
+        .iter()
+        .map(|r| match r {
+            SplitRow::Full(inner) => diff_row_visual_height(inner, total_w),
+            SplitRow::Pair { .. } => 1,
+        })
+        .collect();
+    let scroll = compute_visual_scroll(cursor, &row_heights, scroll_budget);
+    let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
+    let active_thread_id = rows.get(cursor).and_then(|r| r.thread_id());
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
@@ -2069,10 +2108,12 @@ fn draw_split_diff_rows(
             break;
         }
 
+        let remaining_h = visible_height.saturating_sub(screen_row);
         let row_y = area.y.saturating_add(screen_row as u16);
         let row_rect = Rect::new(area.x, row_y, area.width, 1);
         let selected = row_idx == cursor;
         let in_range = range_info.is_some_and(|(lo, hi, _, _)| row_idx >= lo && row_idx <= hi);
+        let mut item_h: usize = 1;
 
         match row {
             SplitRow::Full(inner_row) => match inner_row {
@@ -2134,24 +2175,29 @@ fn draw_split_diff_rows(
                     );
                 }
                 DiffRow::ThreadBody { text, .. } => {
-                    app.hit_map
-                        .borrow_mut()
-                        .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
-                    let line = render_thread_body_line(t, text, "  ");
+                    let mut lines = render_thread_body_lines(t, text, "  ", total_w);
+                    lines.truncate(remaining_h.max(1));
+                    item_h = lines.len().max(1);
+                    app.hit_map.borrow_mut().push(
+                        Rect::new(area.x, row_y, area.width, item_h as u16),
+                        ClickTarget::DiffThreadRow { row_idx },
+                    );
                     items.push(
-                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                        ListItem::new(Text::from(lines))
+                            .style(thread_row_selection_style(t, selected, focused)),
                     );
                 }
                 DiffRow::ThreadSuggestion { text, .. } => {
-                    app.hit_map
-                        .borrow_mut()
-                        .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
-                    let line = Line::from(vec![
-                        Span::styled("  │ +suggest: ", Style::default().fg(t.added_fg)),
-                        Span::styled(text.clone(), Style::default().fg(t.added_fg)),
-                    ]);
+                    let mut lines = render_thread_suggestion_lines(t, text, "  ", total_w);
+                    lines.truncate(remaining_h.max(1));
+                    item_h = lines.len().max(1);
+                    app.hit_map.borrow_mut().push(
+                        Rect::new(area.x, row_y, area.width, item_h as u16),
+                        ClickTarget::DiffThreadRow { row_idx },
+                    );
                     items.push(
-                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                        ListItem::new(Text::from(lines))
+                            .style(thread_row_selection_style(t, selected, focused)),
                     );
                 }
                 DiffRow::ThreadReply {
@@ -2160,12 +2206,17 @@ fn draw_split_diff_rows(
                     text,
                     ..
                 } => {
-                    app.hit_map
-                        .borrow_mut()
-                        .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
-                    let line = render_thread_reply_line(t, *author, *round, text, "  ");
+                    let mut lines =
+                        render_thread_reply_lines(t, *author, *round, text, "  ", total_w);
+                    lines.truncate(remaining_h.max(1));
+                    item_h = lines.len().max(1);
+                    app.hit_map.borrow_mut().push(
+                        Rect::new(area.x, row_y, area.width, item_h as u16),
+                        ClickTarget::DiffThreadRow { row_idx },
+                    );
                     items.push(
-                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                        ListItem::new(Text::from(lines))
+                            .style(thread_row_selection_style(t, selected, focused)),
                     );
                 }
                 DiffRow::EmptyNotice(msg) => {
@@ -2248,7 +2299,7 @@ fn draw_split_diff_rows(
             }
         }
 
-        screen_row += 1;
+        screen_row += item_h;
 
         if let Some((_, hi, start_ln, end_ln)) = range_info
             && row_idx == hi
@@ -2671,41 +2722,324 @@ fn render_thread_header_line(
     Line::from(spans)
 }
 
-fn render_thread_body_line(t: &Theme, text: &str, indent: &str) -> Line<'static> {
-    if text.starts_with("Thinking…") {
-        Line::from(vec![
-            Span::styled(format!("{indent}│ "), Style::default().fg(t.accent)),
-            Span::styled(
-                format!("◌ {text}"),
-                Style::default()
-                    .fg(t.accent)
-                    .add_modifier(Modifier::ITALIC),
-            ),
-        ])
+/// Wraps `text` (preserving explicit `\n` breaks) using Unicode display widths (`unicode-width`),
+/// preferring word boundaries when possible and safely breaking long unbroken/CJK segments.
+pub(crate) fn wrap_display_text(
+    text: &str,
+    first_line_width: usize,
+    cont_line_width: usize,
+) -> Vec<String> {
+    let first_w = first_line_width.max(8);
+    let cont_w = cont_line_width.max(8);
+    let mut out: Vec<String> = Vec::new();
+    let mut is_first = true;
+
+    let raw_paragraphs: Vec<&str> = if text.is_empty() {
+        vec![""]
     } else {
-        Line::from(vec![
-            Span::styled(format!("{indent}│ "), Style::default().fg(t.thread_fg)),
-            Span::styled(text.to_string(), Style::default().fg(t.text)),
-        ])
+        text.split('\n').collect()
+    };
+
+    for para in raw_paragraphs {
+        let trimmed_para = para.trim_end_matches('\r');
+        if trimmed_para.is_empty() {
+            out.push(String::new());
+            is_first = false;
+            continue;
+        }
+
+        let mut cur = String::new();
+        let mut cur_w: usize = 0;
+        let mut limit = if is_first { first_w } else { cont_w };
+
+        // Track last breakable whitespace position in `cur`.
+        let mut last_ws_byte: Option<usize> = None;
+
+        for ch in trimmed_para.chars() {
+            let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cur_w + ch_w > limit && !cur.is_empty() {
+                if let Some(ws_pos) = last_ws_byte {
+                    let head = cur[..ws_pos].trim_end().to_string();
+                    let tail = cur[ws_pos..].trim_start().to_string();
+                    out.push(head);
+                    limit = cont_w;
+                    cur = tail;
+                    cur_w = UnicodeWidthStr::width(cur.as_str());
+                    last_ws_byte = None;
+                    if ch.is_whitespace() && cur.is_empty() {
+                        continue;
+                    }
+                    if cur_w + ch_w > limit && !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                    }
+                } else {
+                    out.push(std::mem::take(&mut cur));
+                    limit = cont_w;
+                    cur_w = 0;
+                    if ch.is_whitespace() {
+                        continue;
+                    }
+                }
+            }
+
+            if ch.is_whitespace() {
+                last_ws_byte = Some(cur.len());
+            }
+            cur.push(ch);
+            cur_w += ch_w;
+        }
+
+        out.push(cur);
+        is_first = false;
     }
+
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
 }
 
-fn render_thread_reply_line(
+fn render_thread_body_lines(
+    t: &Theme,
+    text: &str,
+    indent: &str,
+    total_w: usize,
+) -> Vec<Line<'static>> {
+    let is_thinking = text.starts_with("Thinking…");
+    let bar_prefix = format!("{indent}│ ");
+    let bar_w = UnicodeWidthStr::width(bar_prefix.as_str());
+    let first_lead = if is_thinking { 2 } else { 0 };
+    let first_w = total_w.saturating_sub(bar_w + first_lead + 1).max(12);
+    let cont_w = total_w.saturating_sub(bar_w + 1).max(12);
+    let wrapped = wrap_display_text(text, first_w, cont_w);
+
+    let (bar_style, text_style) = if is_thinking {
+        (
+            Style::default().fg(t.accent),
+            Style::default()
+                .fg(t.accent)
+                .add_modifier(Modifier::ITALIC),
+        )
+    } else {
+        (
+            Style::default().fg(t.thread_fg),
+            Style::default().fg(t.text),
+        )
+    };
+
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(i, segment)| {
+            let content = if i == 0 && is_thinking {
+                format!("◌ {segment}")
+            } else {
+                segment
+            };
+            Line::from(vec![
+                Span::styled(bar_prefix.clone(), bar_style),
+                Span::styled(content, text_style),
+            ])
+        })
+        .collect()
+}
+
+fn render_thread_suggestion_lines(
+    t: &Theme,
+    text: &str,
+    indent: &str,
+    total_w: usize,
+) -> Vec<Line<'static>> {
+    let first_prefix = format!("{indent}│ +suggest: ");
+    let cont_prefix = format!("{indent}│           ");
+    let first_w = total_w
+        .saturating_sub(UnicodeWidthStr::width(first_prefix.as_str()) + 1)
+        .max(12);
+    let cont_w = total_w
+        .saturating_sub(UnicodeWidthStr::width(cont_prefix.as_str()) + 1)
+        .max(12);
+    let wrapped = wrap_display_text(text, first_w, cont_w);
+    let style = Style::default().fg(t.added_fg);
+
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(i, segment)| {
+            let prefix = if i == 0 {
+                first_prefix.clone()
+            } else {
+                cont_prefix.clone()
+            };
+            Line::from(vec![
+                Span::styled(prefix, style),
+                Span::styled(segment, style),
+            ])
+        })
+        .collect()
+}
+
+fn render_thread_reply_lines(
     t: &Theme,
     author: ReplyAuthor,
     round: u32,
     text: &str,
     indent: &str,
-) -> Line<'static> {
+    total_w: usize,
+) -> Vec<Line<'static>> {
     let (who, who_style) = match author {
         ReplyAuthor::Agent => ("agent", Style::default().fg(t.accent)),
         ReplyAuthor::Human => ("human", Style::default().fg(t.changed_fg)),
     };
-    Line::from(vec![
-        Span::styled(format!("{indent}└─ "), Style::default().fg(t.thread_fg)),
-        Span::styled(format!("[{who} R{round}] "), who_style),
-        Span::styled(text.to_string(), Style::default().fg(t.text)),
-    ])
+    let branch_prefix = format!("{indent}└─ ");
+    let tag = format!("[{who} R{round}] ");
+    let cont_prefix = format!("{indent}   ");
+    let first_prefix_w =
+        UnicodeWidthStr::width(branch_prefix.as_str()) + UnicodeWidthStr::width(tag.as_str());
+    let cont_prefix_w = UnicodeWidthStr::width(cont_prefix.as_str());
+    let first_w = total_w.saturating_sub(first_prefix_w + 1).max(12);
+    let cont_w = total_w.saturating_sub(cont_prefix_w + 1).max(12);
+    let wrapped = wrap_display_text(text, first_w, cont_w);
+
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(i, segment)| {
+            if i == 0 {
+                Line::from(vec![
+                    Span::styled(branch_prefix.clone(), Style::default().fg(t.thread_fg)),
+                    Span::styled(tag.clone(), who_style),
+                    Span::styled(segment, Style::default().fg(t.text)),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(cont_prefix.clone(), Style::default().fg(t.thread_fg)),
+                    Span::styled(segment, Style::default().fg(t.text)),
+                ])
+            }
+        })
+        .collect()
+}
+
+fn symbol_tree_row_visual_height(row: &SymbolTreeRow, total_w: usize) -> usize {
+    match row {
+        SymbolTreeRow::ThreadBody { text, .. } => {
+            let is_thinking = text.starts_with("Thinking…");
+            let bar_w = UnicodeWidthStr::width("    │ ");
+            let first_w = total_w
+                .saturating_sub(bar_w + if is_thinking { 2 } else { 0 } + 1)
+                .max(12);
+            let cont_w = total_w.saturating_sub(bar_w + 1).max(12);
+            wrap_display_text(text, first_w, cont_w).len().max(1)
+        }
+        SymbolTreeRow::ThreadSuggestion { text, .. } => {
+            let first_w = total_w
+                .saturating_sub(UnicodeWidthStr::width("    │ +suggest: ") + 1)
+                .max(12);
+            let cont_w = total_w
+                .saturating_sub(UnicodeWidthStr::width("    │           ") + 1)
+                .max(12);
+            wrap_display_text(text, first_w, cont_w).len().max(1)
+        }
+        SymbolTreeRow::ThreadReply {
+            author,
+            round,
+            text,
+            ..
+        } => {
+            let who = match author {
+                ReplyAuthor::Agent => "agent",
+                ReplyAuthor::Human => "human",
+            };
+            let first_prefix_w = UnicodeWidthStr::width("    └─ ")
+                + UnicodeWidthStr::width(format!("[{who} R{round}] ").as_str());
+            let cont_prefix_w = UnicodeWidthStr::width("       ");
+            let first_w = total_w.saturating_sub(first_prefix_w + 1).max(12);
+            let cont_w = total_w.saturating_sub(cont_prefix_w + 1).max(12);
+            wrap_display_text(text, first_w, cont_w).len().max(1)
+        }
+        _ => 1,
+    }
+}
+
+fn diff_row_visual_height(row: &DiffRow, total_w: usize) -> usize {
+    match row {
+        DiffRow::ThreadBody { text, .. } => {
+            let is_thinking = text.starts_with("Thinking…");
+            let bar_w = UnicodeWidthStr::width("  │ ");
+            let first_w = total_w
+                .saturating_sub(bar_w + if is_thinking { 2 } else { 0 } + 1)
+                .max(12);
+            let cont_w = total_w.saturating_sub(bar_w + 1).max(12);
+            wrap_display_text(text, first_w, cont_w).len().max(1)
+        }
+        DiffRow::ThreadSuggestion { text, .. } => {
+            let first_w = total_w
+                .saturating_sub(UnicodeWidthStr::width("  │ +suggest: ") + 1)
+                .max(12);
+            let cont_w = total_w
+                .saturating_sub(UnicodeWidthStr::width("  │           ") + 1)
+                .max(12);
+            wrap_display_text(text, first_w, cont_w).len().max(1)
+        }
+        DiffRow::ThreadReply {
+            author,
+            round,
+            text,
+            ..
+        } => {
+            let who = match author {
+                ReplyAuthor::Agent => "agent",
+                ReplyAuthor::Human => "human",
+            };
+            let first_prefix_w = UnicodeWidthStr::width("  └─ ")
+                + UnicodeWidthStr::width(format!("[{who} R{round}] ").as_str());
+            let cont_prefix_w = UnicodeWidthStr::width("     ");
+            let first_w = total_w.saturating_sub(first_prefix_w + 1).max(12);
+            let cont_w = total_w.saturating_sub(cont_prefix_w + 1).max(12);
+            wrap_display_text(text, first_w, cont_w).len().max(1)
+        }
+        _ => 1,
+    }
+}
+
+/// Computes the top row index so that `selected` (with variable-height wrapped rows) stays
+/// fully visible inside `visible_height`.
+fn compute_visual_scroll(selected: usize, row_heights: &[usize], visible_height: usize) -> usize {
+    if row_heights.is_empty() || visible_height == 0 {
+        return 0;
+    }
+    let total_h: usize = row_heights.iter().copied().sum();
+    if total_h <= visible_height {
+        return 0;
+    }
+
+    let sel = selected.min(row_heights.len() - 1);
+    let sel_h = row_heights[sel].max(1);
+    let half_budget = visible_height.saturating_sub(sel_h) / 2;
+
+    let mut start = sel;
+    let mut used_above = 0usize;
+    while start > 0 {
+        let prev_h = row_heights[start - 1].max(1);
+        if used_above + prev_h > half_budget {
+            break;
+        }
+        start -= 1;
+        used_above += prev_h;
+    }
+
+    let mut tail_h: usize = row_heights[start..].iter().copied().sum();
+    while start > 0 {
+        let prev_h = row_heights[start - 1].max(1);
+        if tail_h + prev_h > visible_height {
+            break;
+        }
+        start -= 1;
+        tail_h += prev_h;
+    }
+
+    start
 }
 
 fn thread_row_selection_style(t: &Theme, selected: bool, focused: bool) -> Style {
@@ -3426,8 +3760,19 @@ fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: 
         inner
     };
 
-    let visible_height = list_area.height as usize;
     let clamped = selected.min(app.state.threads.len().saturating_sub(1));
+    let (rows_area, detail_area) = if list_area.height >= 9 {
+        let detail_h = (list_area.height / 2).clamp(4, 8);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(detail_h)])
+            .split(list_area);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (list_area, None)
+    };
+
+    let visible_height = rows_area.height as usize;
     let scroll = compute_scroll(clamped, app.state.threads.len(), visible_height);
 
     let mut items = Vec::new();
@@ -3440,9 +3785,9 @@ fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: 
         .take(visible_height)
         .enumerate()
     {
-        let row_y = list_area.y.saturating_add(vis_idx as u16);
+        let row_y = rows_area.y.saturating_add(vis_idx as u16);
         app.hit_map.borrow_mut().push(
-            Rect::new(list_area.x, row_y, list_area.width, 1),
+            Rect::new(rows_area.x, row_y, rows_area.width, 1),
             ClickTarget::OverlayItem(idx),
         );
 
@@ -3483,7 +3828,34 @@ fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: 
         items.push(ListItem::new(Line::from(spans)).style(list_selection_style(t, idx == clamped, true)));
     }
 
-    frame.render_widget(List::new(items), list_area);
+    frame.render_widget(List::new(items), rows_area);
+
+    if let (Some(d_area), Some(sel_thread)) = (detail_area, app.state.threads.get(clamped)) {
+        let mut detail_lines: Vec<Line<'static>> = Vec::new();
+        let detail_w = d_area.width.saturating_sub(2) as usize;
+        detail_lines.extend(render_thread_body_lines(t, &sel_thread.body, "", detail_w));
+        if let Some(last_reply) = sel_thread.replies.last() {
+            detail_lines.extend(render_thread_reply_lines(
+                t,
+                last_reply.author,
+                last_reply.round,
+                &last_reply.body,
+                "",
+                detail_w,
+            ));
+        }
+        let detail_block = Block::default()
+            .title(format!(" {} Details ", sel_thread.id))
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(t.border_inactive))
+            .style(modal_block_style(t));
+        frame.render_widget(
+            Paragraph::new(detail_lines)
+                .block(detail_block)
+                .wrap(Wrap { trim: false }),
+            d_area,
+        );
+    }
 }
 
 enum ContentDisplayRow<'a> {
@@ -4445,6 +4817,7 @@ mod tests {
                 body: "Reject empty token explicitly.".into(),
                 suggestion: None,
                 drift: None,
+                auto_submit: false,
                 round: 1,
                 created_at: 1_700_000_000,
                 replies: vec![ThreadReply {
@@ -5387,6 +5760,7 @@ mod tests {
             body: "Explain this code concisely without editing files.".into(),
             suggestion: None,
             drift: None,
+            auto_submit: false,
             round: 2,
             created_at: 1_700_000_100,
             replies: vec![ThreadReply {
@@ -6418,5 +6792,95 @@ while True:
         );
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn long_multiline_and_unicode_replies_wrap_fully_with_accurate_scroll_and_hit_testing() {
+        // 1. Unicode display width wrapping (CJK wide chars = 2 cols each + explicit newlines).
+        let wrapped = wrap_display_text(
+            "第一行优先读取本进程的REX_BLOCK，防止多实例互相覆盖。\nSecond paragraph explains fallback behavior cleanly end_marker_99.",
+            24,
+            24,
+        );
+        assert!(wrapped.len() >= 4, "expected multi-line wrapped output: {wrapped:?}");
+        for line in &wrapped {
+            assert!(
+                UnicodeWidthStr::width(line.as_str()) <= 24,
+                "wrapped line exceeded 24 display cols: {line:?}"
+            );
+        }
+        assert!(wrapped.iter().any(|l| l.contains("end_marker_99.")));
+
+        // 2. Long multi-line Explain reply renders completely in Unified (wide & narrow),
+        //    Split, expanded SymbolTree, and Threads drawer, and keeps hit rects aligned below it.
+        let (_tmp, mut app) = sample_app(130);
+        let long_reply = "Resolves the Rex block ID for this review pane by preferring the live process REX_BLOCK (self.rex.current_block) before falling back to persisted review_block_id.\n中文补充：多实例并发时隔离各自标题，末尾标记 tail_sentinel_ok。";
+        app.state.threads[0].intent = ThreadIntent::Explain;
+        app.state.threads[0].status = ThreadStatus::Explained;
+        app.state.threads[0].replies.push(crate::model::ThreadReply {
+            author: ReplyAuthor::Agent,
+            body: long_reply.into(),
+            round: 2,
+            created_at: 100,
+            file_sha: None,
+        });
+
+        // Unified FullDiff at wide (130 cols) AND narrow (78 cols) both show the entire reply!
+        app.view_mode = ViewMode::FullFileDiff;
+        app.focus = Focus::Main;
+        let wide_unified = render_to_string(&app, 130, 34);
+        assert!(wide_unified.contains("Resolves the Rex block ID"), "\n{wide_unified}");
+        assert!(
+            wide_unified.replace(' ', "").contains("中文补充"),
+            "CJK paragraph must render cleanly:\n{wide_unified}"
+        );
+        assert!(
+            wide_unified.contains("tail_sentinel_ok"),
+            "end of long reply must not be truncated in wide Unified diff:\n{wide_unified}"
+        );
+
+        app.on_resize(78);
+        let narrow_unified = render_to_string(&app, 78, 34);
+        assert!(narrow_unified.contains("Resolves the Rex block ID"), "\n{narrow_unified}");
+        assert!(
+            narrow_unified.contains("tail_sentinel_ok"),
+            "end of long reply must not be truncated in narrow 78-col Unified diff:\n{narrow_unified}"
+        );
+
+        // Split FullDiff at wide (140 cols) also shows the full wrapped reply!
+        app.on_resize(140);
+        app.diff_layout = DiffLayout::Split;
+        let wide_split = render_to_string(&app, 140, 34);
+        assert!(
+            wide_split.contains("tail_sentinel_ok"),
+            "end of long reply must not be truncated in Split diff:\n{wide_split}"
+        );
+
+        // Expanded SymbolTree shows full wrapped reply AND click on code line below hits accurately!
+        app.diff_layout = DiffLayout::Unified;
+        app.view_mode = ViewMode::SymbolTree;
+        let key = format!("{}::{}", app.diffs[0].path, app.diffs[0].symbols[0].id);
+        app.expanded_symbols.insert(key);
+        let sym_screen = render_to_string(&app, 120, 36);
+        assert!(sym_screen.contains("tail_sentinel_ok"), "\n{sym_screen}");
+
+        let rows = app.symbol_tree_rows();
+        let reply_idx = rows
+            .iter()
+            .rposition(|r| matches!(r, SymbolTreeRow::ThreadReply { .. }))
+            .unwrap();
+        let reply_rect = find_hit_rect(&app, |t| {
+            matches!(t, ClickTarget::SymbolThreadRow { row_idx } if *row_idx == reply_idx)
+        });
+        assert!(
+            reply_rect.height >= 2,
+            "wrapped ThreadReply hit rect must cover all visual rows, got {reply_rect:?}"
+        );
+
+        // Threads drawer (`d`) shows full reply in detail preview!
+        app.overlay = Overlay::Threads { selected: 0 };
+        let drawer = render_to_string(&app, 110, 26);
+        assert!(drawer.contains("T1 Details"), "\n{drawer}");
+        assert!(drawer.contains("tail_sentinel_ok"), "\n{drawer}");
     }
 }

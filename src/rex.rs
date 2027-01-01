@@ -474,6 +474,14 @@ impl RexClient {
         Ok(tail_lines(&raw, max_lines))
     }
 
+    /// Inspects the bottom lines of an agent pane to detect if the user already has
+    /// unsent draft text sitting in the agent's input prompt.
+    pub fn has_unsent_input_draft(&self, block_id: &str) -> bool {
+        self.capture_block(block_id, 14)
+            .map(|tail| pane_has_unsent_draft(&tail))
+            .unwrap_or(false)
+    }
+
     pub fn sync_viewer(&self, viewer_block_id: &str, abs_path: &str) -> Result<()> {
         let mut item = serde_json::Map::new();
         item.insert("kind".to_string(), Value::String("file".to_string()));
@@ -1142,6 +1150,129 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn is_horizontal_divider_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.chars().count() < 8 {
+        return false;
+    }
+    trimmed.chars().all(|c| {
+        matches!(
+            c,
+            '─' | '━' | '═' | '-' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘'
+        )
+    })
+}
+
+fn strip_input_prompt_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let inner = trimmed
+        .strip_prefix('│')
+        .or_else(|| trimmed.strip_prefix('┃'))
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+
+    for sigil in ['>', '❯', '›'] {
+        if let Some(rest) = inner.strip_prefix(sigil)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn is_placeholder_input_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let placeholders = [
+        "type a message",
+        "type your message",
+        "ask anything",
+        "send a message",
+        "enter a message",
+        "enter your",
+        "try \"",
+        "press ? for",
+        "what would you like",
+        "type /",
+        "add a follow-up",
+        "message claude",
+        "message codex",
+        "message gemini",
+        "ask a question",
+        "write a prompt",
+    ];
+    placeholders.iter().any(|p| lower.starts_with(p))
+}
+
+/// Detects whether the bottom input prompt of a captured Rex coding-agent pane already contains
+/// unsent user-typed draft text (so auto-submit does not concatenate onto and submit the draft).
+pub fn pane_has_unsent_draft(captured_tail: &str) -> bool {
+    let lines: Vec<&str> = captured_tail.lines().collect();
+    if lines.is_empty() {
+        return false;
+    }
+
+    let start_idx = lines.len().saturating_sub(12);
+    let tail = &lines[start_idx..];
+
+    let divider_positions: Vec<usize> = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| is_horizontal_divider_line(l).then_some(i))
+        .collect();
+
+    let inspect_prompt_line = |line: &str| -> Option<bool> {
+        let rest = strip_input_prompt_prefix(line)?;
+        let cleaned = rest
+            .trim()
+            .trim_end_matches(['│', '┃'])
+            .trim()
+            .trim_matches(['▏', '█', '▎', '▌', '▊', '▓', '▒', '░'])
+            .trim();
+        if cleaned.is_empty() || is_placeholder_input_text(cleaned) {
+            Some(false)
+        } else {
+            Some(true)
+        }
+    };
+
+    if divider_positions.len() >= 2 {
+        let last_div = *divider_positions.last().unwrap();
+        let prev_div = divider_positions[divider_positions.len() - 2];
+        if last_div > prev_div + 1 {
+            let box_lines = &tail[prev_div + 1..last_div];
+            let mut found_prompt = false;
+            for bl in box_lines {
+                if let Some(has_text) = inspect_prompt_line(bl) {
+                    found_prompt = true;
+                    if has_text {
+                        return true;
+                    }
+                }
+            }
+            if found_prompt {
+                if box_lines.len() > 1 {
+                    for bl in &box_lines[1..] {
+                        let cleaned = bl.trim().trim_matches(['│', '┃', '▏', '█']).trim();
+                        if !cleaned.is_empty() && !is_placeholder_input_text(cleaned) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
+    for line in tail.iter().rev().take(6) {
+        if let Some(has_text) = inspect_prompt_line(line) {
+            return has_text;
+        }
+    }
+
+    false
+}
+
 fn tail_lines(text: &str, max_lines: usize) -> String {
     if max_lines == 0 {
         return String::new();
@@ -1378,5 +1509,41 @@ mod tests {
         );
         assert_eq!(parse_terminal_title(r#""Plain title""#), Some("Plain title".into()));
         assert_eq!(parse_terminal_title(r#"{"title":"   "}"#), None);
+    }
+
+    #[test]
+    fn pane_has_unsent_draft_distinguishes_empty_placeholder_and_real_drafts() {
+        let agy_empty = "\
+● Ran command
+──────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────
+  auto · Gemini Neon · high";
+        assert!(!pane_has_unsent_draft(agy_empty));
+
+        let agy_placeholder = "\
+──────────────────────────────────────────────────
+> Type a message...
+──────────────────────────────────────────────────";
+        assert!(!pane_has_unsent_draft(agy_placeholder));
+
+        let agy_draft = "\
+──────────────────────────────────────────────────
+> 请继续补齐 Amp 文章中的功能
+──────────────────────────────────────────────────";
+        assert!(pane_has_unsent_draft(agy_draft));
+
+        let claude_draft = "\
+──────────────────────────────
+❯ refactor the retry logic
+──────────────────────────────";
+        assert!(pane_has_unsent_draft(claude_draft));
+
+        let claude_empty_with_quote_above = "\
+> quoted line in assistant output
+──────────────────────────────
+❯ ▏
+──────────────────────────────";
+        assert!(!pane_has_unsent_draft(claude_empty_with_quote_above));
     }
 }

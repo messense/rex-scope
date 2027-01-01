@@ -4,7 +4,7 @@ use rex_scope::agent::{self, DispatchMode};
 use rex_scope::install::{self, InstallOptions};
 use rex_scope::model::{
     BriefAnnotation, BriefStep, DiffScope, FileDiff, ReviewBrief, ReviewSalience, ReviewState,
-    ReviewThread, SymbolChange, ThreadId, ThreadStatus, review_key,
+    ReviewThread, SymbolChange, ThreadStatus, review_key,
 };
 use rex_scope::rex::{self, AgentActivity, AgentPane};
 use rex_scope::store::{self, Store};
@@ -711,13 +711,8 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
             submit,
         } => {
             let (_repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
-            let queued_ids: Vec<ThreadId> = state
-                .threads
-                .iter()
-                .filter(|t| t.status == ThreadStatus::Queued)
-                .map(|t| t.id.clone())
-                .collect();
-            if queued_ids.is_empty() {
+            let has_queued = state.threads.iter().any(|t| t.status == ThreadStatus::Queued);
+            if !has_queued {
                 return Ok(());
             }
 
@@ -732,26 +727,87 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                 rex_client.agent_status(&block_id),
                 Ok(AgentActivity::Working | AgentActivity::Blocked)
             ) {
-                println!("Agent {block_id} is still busy; keeping {} thread(s) queued.", queued_ids.len());
+                let n = state
+                    .threads
+                    .iter()
+                    .filter(|t| t.status == ThreadStatus::Queued)
+                    .count();
+                println!("Agent {block_id} is still busy; keeping {n} thread(s) queued.");
                 return Ok(());
             }
 
-            let queued_refs: Vec<&ReviewThread> = state
-                .threads
-                .iter()
-                .filter(|t| queued_ids.contains(&t.id))
-                .collect();
-            let prompt = agent::build_dispatch_prompt(&state, &queued_refs, DispatchMode::Auto);
-            rex_client.send_to_block(&block_id, &prompt, submit)?;
+            let has_draft = rex_client.has_unsent_input_draft(&block_id);
+            let mut auto_ids = Vec::new();
+            let mut paste_ids = Vec::new();
+            for t in &state.threads {
+                if t.status != ThreadStatus::Queued {
+                    continue;
+                }
+                if submit || t.wants_auto_submit() {
+                    auto_ids.push(t.id.clone());
+                } else {
+                    paste_ids.push(t.id.clone());
+                }
+            }
 
-            store.mutate(state.id.as_str(), |st| {
-                store::mark_threads_sent(st, &queued_ids, false);
-                Ok(())
-            })?;
-            println!(
-                "Flushed {} queued thread(s) to agent block {block_id}.",
-                queued_ids.len()
-            );
+            let mut total_flushed = 0usize;
+
+            // Group 1: Auto-submit threads (Explain, Send Now, Shift+S, or explicit --submit).
+            // Refuse to paste/submit if the user already has an unsent draft in the input box.
+            if !auto_ids.is_empty() {
+                if has_draft {
+                    println!(
+                        "Agent {block_id} input box has an unsent draft; keeping {} auto-submit thread(s) queued.",
+                        auto_ids.len()
+                    );
+                } else {
+                    // Atomically claim queued threads under lock BEFORE sending so concurrent
+                    // watchers or UI actions can never duplicate-send the same thread.
+                    let (claimed_state, claimed) = store.mutate(state.id.as_str(), |st| {
+                        let claimed = store::claim_queued_threads(st, Some(&auto_ids));
+                        Ok((st.clone(), claimed))
+                    })?;
+                    if !claimed.is_empty() {
+                        let refs: Vec<&ReviewThread> = claimed.iter().collect();
+                        let prompt =
+                            agent::build_dispatch_prompt(&claimed_state, &refs, DispatchMode::Auto);
+                        if let Err(err) = rex_client.send_to_block(&block_id, &prompt, true) {
+                            let _ = store.mutate(state.id.as_str(), |st| {
+                                store::restore_claimed_threads_to_queued(st, &claimed);
+                                Ok(())
+                            });
+                            return Err(err);
+                        }
+                        total_flushed += claimed.len();
+                    }
+                }
+            }
+
+            // Group 2: Paste-only queued threads (`s` without Shift). Also avoid clobbering
+            // an existing draft in the agent's input box.
+            if !paste_ids.is_empty() && !has_draft {
+                let (claimed_state, claimed) = store.mutate(state.id.as_str(), |st| {
+                    let claimed = store::claim_queued_threads(st, Some(&paste_ids));
+                    Ok((st.clone(), claimed))
+                })?;
+                if !claimed.is_empty() {
+                    let refs: Vec<&ReviewThread> = claimed.iter().collect();
+                    let prompt =
+                        agent::build_dispatch_prompt(&claimed_state, &refs, DispatchMode::Auto);
+                    if let Err(err) = rex_client.send_to_block(&block_id, &prompt, false) {
+                        let _ = store.mutate(state.id.as_str(), |st| {
+                            store::restore_claimed_threads_to_queued(st, &claimed);
+                            Ok(())
+                        });
+                        return Err(err);
+                    }
+                    total_flushed += claimed.len();
+                }
+            }
+
+            if total_flushed > 0 {
+                println!("Flushed {total_flushed} queued thread(s) to agent block {block_id}.");
+            }
             Ok(())
         }
         AgentCommands::Harvest {

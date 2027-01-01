@@ -245,10 +245,20 @@ pub struct ReviewThread {
     pub suggestion: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift: Option<LineDrift>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_submit: bool,
     pub round: u32,
     pub created_at: u64,
     #[serde(default)]
     pub replies: Vec<ThreadReply>,
+}
+
+impl ReviewThread {
+    /// Returns true if this thread should be auto-submitted (Enter pressed) when flushed
+    /// from the queue once the target agent becomes idle.
+    pub fn wants_auto_submit(&self) -> bool {
+        self.auto_submit || self.intent == ThreadIntent::Explain
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

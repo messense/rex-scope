@@ -53,6 +53,8 @@ rex.on("terminal.program_status_changed", function(ctx, ev)
   last_state[block_id] = state
 
   if (state == "idle" or state == "done") and prev ~= state then
+    -- flush-queued honors each thread's auto_submit intent (Explain / Send Now auto-submits),
+    -- refuses to clobber an unsent user draft in the input box, and uses atomic lock claiming.
     run_scope_cmd({ "agent", "flush-queued", "--block", block_id })
     run_scope_cmd({ "agent", "harvest", "--block", block_id })
   end
