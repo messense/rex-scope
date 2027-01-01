@@ -31,6 +31,7 @@ use crate::theme::{self, Theme};
 use crate::vcs::{self, BranchInfo, CommitInfo, RepoContext};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -8108,6 +8109,7 @@ pub fn run_tui(
     let mut terminal = Terminal::new(backend).context("failed to initialize ratatui terminal")?;
 
     let mut last_osc7501 = String::new();
+    let mut composer_cursor = false;
     let mut last_resume_file: Option<Option<String>> = None;
     let mut last_outer_title = String::new();
     let mut last_tab_title = String::new();
@@ -8162,6 +8164,15 @@ pub fn run_tui(
                 last_resume_file = Some(cur_file);
             }
 
+            if app.composer.is_some() != composer_cursor {
+                composer_cursor = app.composer.is_some();
+                let style = if composer_cursor {
+                    SetCursorStyle::BlinkingBar
+                } else {
+                    SetCursorStyle::DefaultUserShape
+                };
+                execute!(terminal.backend_mut(), style)?;
+            }
             terminal.draw(|frame| {
                 render::draw(frame, &app);
             })?;
@@ -8235,6 +8246,9 @@ pub fn run_tui(
         Ok(())
     })();
 
+    if composer_cursor {
+        let _ = execute!(terminal.backend_mut(), SetCursorStyle::DefaultUserShape);
+    }
     app.raw_mode_active = false;
     let _ = disable_raw_mode();
     let _ = execute!(

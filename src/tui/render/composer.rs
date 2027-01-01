@@ -4,6 +4,7 @@ use crate::model::AnchorKind;
 pub(super) struct InlineComposer {
     lines: Vec<Line<'static>>,
     height: u16,
+    cursor: Option<(u16, u16)>,
     pub(super) whole_file: bool,
 }
 
@@ -13,7 +14,8 @@ impl InlineComposer {
         let width = usize::from(area.width.saturating_sub(3));
         let max_height = (area.height / 2).max(3).min(area.height.saturating_sub(1));
         let mut fields = Vec::new();
-        let mut cursor = 0;
+        let mut cursor_row = 0;
+        let mut cursor_col = 0;
         let mut append = |field, label: &'static str, text: &str, placeholder: &'static str| {
             let active = comp.active_field == field;
             let label_style = Style::default().fg(if active {
@@ -21,30 +23,29 @@ impl InlineComposer {
             } else {
                 theme.text_muted
             });
-            let first = width.saturating_sub(label.width());
-            let mut value = text.to_owned();
-            if active {
-                value.push('▏');
-            }
-            for (i, part) in wrap_display_text(&value, first, width)
-                .into_iter()
-                .enumerate()
-            {
-                let mut line = Line::default();
-                if i == 0 {
-                    line.push_span(Span::styled(label, label_style));
+            // Wrap by terminal cells so indentation and trailing spaces stay editable.
+            for (i, part) in text.split('\n').enumerate() {
+                let mut spans = Vec::new();
+                if i == 0 && !label.is_empty() {
+                    spans.push(Span::styled(label, label_style));
                 }
-                line.push_span(part);
-                if text.is_empty() {
-                    line.push_span(Span::styled(
-                        placeholder,
-                        Style::default().fg(theme.text_muted),
-                    ));
-                }
-                fields.push(line);
+                spans.push(Span::raw(part.to_owned()));
+                let (rows, _) = wrap_spans(spans, width.max(1), usize::MAX, 0);
+                fields.extend(rows.into_iter().map(Line::from));
             }
             if active {
-                cursor = fields.len().saturating_sub(1);
+                cursor_col = fields.last().unwrap().width();
+                if cursor_col >= width && width > 0 {
+                    fields.push(Line::default());
+                    cursor_col = 0;
+                }
+                cursor_row = fields.len() - 1;
+            }
+            if text.is_empty() {
+                fields.last_mut().unwrap().push_span(Span::styled(
+                    placeholder,
+                    Style::default().fg(theme.text_muted),
+                ));
             }
         };
         let prompt = match comp.intent() {
@@ -61,12 +62,14 @@ impl InlineComposer {
                 "Replacement text…",
             );
         }
+        let min_rows = 4.min(usize::from(max_height.saturating_sub(2)));
+        fields.resize_with(fields.len().max(min_rows), Line::default);
         let visible = usize::from(max_height.saturating_sub(2).max(1)).min(fields.len());
         let max_scroll = fields.len() - visible;
         app.hit_map.borrow_mut().composer_max_scroll = max_scroll;
         let scroll = comp
             .scroll
-            .unwrap_or_else(|| (cursor + 1).saturating_sub(visible))
+            .unwrap_or_else(|| (cursor_row + 1).saturating_sub(visible))
             .min(max_scroll);
         let mut lines = Vec::new();
         if max_height >= 3 {
@@ -79,6 +82,12 @@ impl InlineComposer {
             }
             lines.push(heading);
         }
+        let cursor = (scroll..scroll + visible).contains(&cursor_row).then(|| {
+            (
+                cursor_col as u16,
+                (lines.len() + cursor_row - scroll) as u16,
+            )
+        });
         lines.extend(fields.into_iter().skip(scroll).take(visible));
         let height = max_height.min(lines.len() as u16 + 1);
         let whole_file = matches!(&comp.mode,
@@ -86,6 +95,7 @@ impl InlineComposer {
         Self {
             lines,
             height,
+            cursor,
             whole_file,
         }
     }
@@ -102,6 +112,12 @@ impl InlineComposer {
             .padding(Padding::horizontal(1))
             .style(modal_block_style(t));
         let inner = block.inner(area);
+        if let Some((x, y)) = self.cursor
+            && x < inner.width
+            && y < inner.height
+        {
+            frame.set_cursor_position((inner.x + x, inner.y + y));
+        }
         if inner.height > 1 {
             let footer = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
             let mut x = footer.x;
