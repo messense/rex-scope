@@ -192,3 +192,52 @@ fn invalid_arguments_leave_no_review() {
         serde_json::json!([])
     );
 }
+
+#[test]
+fn git_range_pins_both_endpoints_and_omits_later_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    for name in ["first.rs", "second.rs"] {
+        fs::write(repo.join(name), "fn changed() {}\n").unwrap();
+        git(&repo, &["add", name]);
+        git(&repo, &["commit", "-m", name]);
+    }
+    for invalid in [
+        "HEAD..",
+        "..HEAD",
+        "HEAD...HEAD",
+        "HEAD..--help",
+        "missing..HEAD",
+    ] {
+        assert!(
+            !run(&repo, &["review", "create", "--commit", invalid])
+                .status
+                .success()
+        );
+    }
+    let review = json(
+        &repo,
+        &["review", "create", "--commit", "HEAD~2..HEAD", "--json"],
+    );
+    let range = review["commit_ref"].as_str().unwrap();
+    let (a, b) = range.split_once("..").unwrap();
+    for sha in [a, b] {
+        assert!(matches!(sha.len(), 40 | 64) && sha.bytes().all(|ch| ch.is_ascii_hexdigit()));
+    }
+    assert_ne!(a, b);
+    fs::write(repo.join("third.rs"), "fn later() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "later"]);
+    fs::write(repo.join("fourth.rs"), "fn dirty() {}\n").unwrap();
+    let status = json(
+        &repo,
+        &[
+            "status",
+            "--review",
+            review["id"].as_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(status["files_changed"], 2);
+}

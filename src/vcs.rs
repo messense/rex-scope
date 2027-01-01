@@ -106,6 +106,19 @@ pub fn checkout_branch(repo: &RepoContext) -> Result<String> {
     Ok(raw.trim().to_owned())
 }
 
+/// Pin both trees of a Git comparison, preserving the caller's direction.
+pub fn resolve_review_commit(repo: &RepoContext, reference: &str) -> Result<String> {
+    if repo.vcs == VcsKind::Git && let Some((base, head)) = reference.split_once("..") {
+        if base.is_empty() || head.is_empty() || head.starts_with('.') || head.contains("..") {
+            bail!("expected two Git revisions separated by '..'");
+        }
+        let base = resolve_commit(repo, base)?;
+        let head = resolve_commit(repo, head)?;
+        return Ok(format!("{base}..{head}"));
+    }
+    resolve_commit(repo, reference)
+}
+
 pub fn resolve_commit(repo: &RepoContext, reference: &str) -> Result<String> {
     if reference.trim().is_empty() || reference.starts_with('-') {
         bail!("invalid revision: {reference:?}");
@@ -1022,19 +1035,12 @@ fn load_git_diffs(
                 return Ok(Vec::new());
             }
             let target = base_ref.unwrap_or("HEAD");
-            let raw = run_cmd_capture(
-                "git",
-                &[
-                    "show",
-                    "--format=",
-                    "--find-renames",
-                    "--no-color",
-                    "-U3",
-                    target,
-                ],
-                &repo.root,
-                &[],
-            )?;
+            let args: &[&str] = if target.contains("..") {
+                &["diff", "--find-renames", "--no-color", "-U3", "--end-of-options", target, "--"]
+            } else {
+                &["show", "--format=", "--find-renames", "--no-color", "-U3", "--end-of-options", target, "--"]
+            };
+            let raw = run_cmd_capture("git", args, &repo.root, &[])?;
             Ok(parse_unified_diff(&raw))
         }
         DiffScope::LastTurn | DiffScope::Interdiff => {

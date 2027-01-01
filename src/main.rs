@@ -165,7 +165,7 @@ enum ReviewCommands {
         /// Compare against a branch or revision (implies --scope branch)
         #[arg(long, conflicts_with = "commit")]
         base: Option<String>,
-        /// Pin a revision (implies --scope commit)
+        /// Pin a revision or compare Git trees A..B (implies --scope commit)
         #[arg(long)]
         commit: Option<String>,
         #[arg(long)]
@@ -719,7 +719,7 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
                     rex_scope::model::VcsKind::Git => "HEAD",
                     rex_scope::model::VcsKind::Jj => "@",
                 };
-                state.commit_ref = Some(vcs::resolve_commit(
+                state.commit_ref = Some(vcs::resolve_review_commit(
                     &repo,
                     commit.as_deref().unwrap_or(head),
                 )?);
