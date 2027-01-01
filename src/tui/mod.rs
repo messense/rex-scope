@@ -607,6 +607,7 @@ pub struct App {
     pub pending_paste_submit: Option<PendingPasteSubmit>,
     recoverable: Option<ComposerState>,
     goto_line: Option<String>,
+    diff_snapshots: Vec<tempfile::TempDir>,
     pub pending_editor_launch: Option<EditorLaunchRequest>,
     pub theme: Theme,
     pub raw_mode_active: bool,
@@ -715,6 +716,7 @@ impl App {
             pending_paste_submit: None,
             recoverable: None,
             goto_line: None,
+            diff_snapshots: Vec::new(),
             pending_editor_launch: None,
             theme: Theme::ansi_fallback(),
             raw_mode_active: false,
@@ -2667,6 +2669,7 @@ impl App {
             KeyCode::Char('s') => self.dispatch_pending_threads(false),
             KeyCode::Char('S') => self.dispatch_pending_threads(true),
             KeyCode::Char('o') => self.sync_viewer_active_file(),
+            KeyCode::Char('D') => self.open_external_diff(),
             KeyCode::Char('O') => self.request_open_in_editor(),
             KeyCode::Char('r') => self.reload_all(true),
             _ => {}
@@ -6577,6 +6580,20 @@ impl App {
         };
         let abs = self.repo.root.join(&file.path);
         let _ = rex.sync_viewer(viewer_id, &abs.to_string_lossy());
+    }
+
+    fn open_external_diff(&mut self) {
+        let Some(file) = self.active_file() else { return };
+        let result = std::env::var("REX_SCOPE_DIFF_EDITOR")
+            .or_else(|_| editor::read_editor_env())
+            .and_then(|command| editor::diff::prepare(&self.repo, &self.state, file, &command));
+        match result {
+            Ok((request, files)) => {
+                self.diff_snapshots.push(files);
+                self.pending_editor_launch = Some(request);
+            }
+            Err(err) => self.status_message = Some(format!("Cannot open diff: {err}")),
+        }
     }
 
     pub fn request_open_in_editor(&mut self) {

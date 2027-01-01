@@ -1,3 +1,5 @@
+pub(crate) mod diff;
+
 use crate::model::{DiffScope, FileDiff, FileStatus};
 use anyhow::{Result, bail};
 use std::env;

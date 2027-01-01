@@ -62,7 +62,6 @@ tree-sitter-yaml = { version = "0.8.0", optional = true }
 tree-sitter-zig = { version = "2.0.0", optional = true }
 unicode-width = "0.2"
 
-[dev-dependencies]
 tempfile = "3"
 
 [profile.dist]

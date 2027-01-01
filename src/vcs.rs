@@ -863,6 +863,96 @@ fn hash_file(mut file: impl Read) -> io::Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+fn git_branch_base(repo: &RepoContext, base_ref: Option<&str>) -> String {
+    let target = base_ref
+        .or(repo.default_branch.as_deref())
+        .unwrap_or("HEAD");
+    if git_has_head(&repo.root) {
+        run_cmd_capture("git", &["merge-base", target, "HEAD"], &repo.root, &[])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| target.to_string())
+    } else {
+        target.to_string()
+    }
+}
+
+fn jj_snapshot_rev(repo: &RepoContext, snap: &str) -> String {
+    // Resolve `@`'s commit ID at the captured operation ID when `snap` is an op ID.
+    run_cmd_capture(
+        "jj",
+        &[
+            "--at-op",
+            snap,
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            "commit_id",
+        ],
+        &repo.root,
+        &[],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| snap.to_string())
+}
+
+/// A missing right snapshot means the editor should open the live working file.
+pub(crate) fn diff_sources(
+    repo: &RepoContext,
+    state: &ReviewState,
+    file: &FileDiff,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let target = match state.scope {
+        DiffScope::Commit | DiffScope::Branch => state.active_ref(),
+        _ => None,
+    };
+    let old_path = file.old_path.as_deref().unwrap_or(&file.path);
+    let snapshot = state.latest_snapshot().map(|s| s.ref_id.as_str());
+    let (before, after) = match (repo.vcs, state.scope) {
+        (VcsKind::Git, DiffScope::Commit | DiffScope::LastCommit) => {
+            let rev = target.unwrap_or("HEAD");
+            match rev.split_once("..") {
+                Some((a, b)) => (a.to_owned(), Some(b.to_owned())),
+                None => (format!("{rev}^"), Some(rev.to_owned())),
+            }
+        }
+        (VcsKind::Git, DiffScope::Branch) => (git_branch_base(repo, target), None),
+        (VcsKind::Git, DiffScope::LastTurn | DiffScope::Interdiff) => {
+            (snapshot.unwrap_or("HEAD").to_owned(), None)
+        }
+        (VcsKind::Git, DiffScope::Uncommitted) => ("HEAD".into(), None),
+        (VcsKind::Jj, DiffScope::Commit | DiffScope::LastCommit) => {
+            let rev = target.unwrap_or(if state.scope == DiffScope::Commit { "@" } else { "@-" });
+            (format!("({rev})-"), Some(rev.to_owned()))
+        }
+        (VcsKind::Jj, DiffScope::Branch) => (target.or(repo.default_branch.as_deref()).unwrap_or("@-").into(), None),
+        (VcsKind::Jj, DiffScope::LastTurn | DiffScope::Interdiff) => {
+            (snapshot.map(|op| jj_snapshot_rev(repo, op)).unwrap_or_else(|| "@-".into()), None)
+        }
+        (VcsKind::Jj, DiffScope::Uncommitted) => ("@-".into(), None),
+    };
+    let read = |rev: &str, path: &str| match repo.vcs {
+        VcsKind::Git => run_cmd_raw("git", &["cat-file", "blob", &format!("{rev}:{path}")], &repo.root),
+        VcsKind::Jj => run_cmd_raw("jj", &["file", "show", "-r", rev, "--", path], &repo.root),
+    };
+    let old = if matches!(file.status, FileStatus::Added | FileStatus::Untracked) {
+        Vec::new()
+    } else {
+        read(&before, old_path)?
+    };
+    let new = if file.status == FileStatus::Deleted {
+        Some(Vec::new())
+    } else {
+        after.map(|rev| read(&rev, &file.path)).transpose()?
+    };
+    Ok((old, new))
+}
+
 fn load_git_diffs(
     repo: &RepoContext,
     scope: DiffScope,
@@ -891,18 +981,7 @@ fn load_git_diffs(
             Ok(diffs)
         }
         DiffScope::Branch => {
-            let target = base_ref
-                .or(repo.default_branch.as_deref())
-                .unwrap_or("HEAD");
-            let compare_ref = if git_has_head(&repo.root) {
-                run_cmd_capture("git", &["merge-base", target, "HEAD"], &repo.root, &[])
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| target.to_string())
-            } else {
-                target.to_string()
-            };
+            let compare_ref = git_branch_base(repo, base_ref);
             let raw = run_cmd_capture(
                 "git",
                 &[
@@ -1097,27 +1176,7 @@ fn load_jj_diffs(
                     load_jj_diffs(repo, DiffScope::Uncommitted, base_ref, None)
                 };
             };
-            // Resolve `@`'s commit ID at the captured operation ID when `snap` is an op ID.
-            let from_rev = run_cmd_capture(
-                "jj",
-                &[
-                    "--at-op",
-                    snap,
-                    "log",
-                    "--no-graph",
-                    "-r",
-                    "@",
-                    "-T",
-                    "commit_id",
-                ],
-                &repo.root,
-                &[],
-            )
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| snap.to_string());
-
+            let from_rev = jj_snapshot_rev(repo, snap);
             run_cmd_capture(
                 "jj",
                 &["diff", "--git", "--from", &from_rev, "--to", "@"],
@@ -1537,6 +1596,35 @@ deleted file mode 100644
         assert_eq!(files[3].path, "dead.rs");
         assert_eq!(files[3].status, FileStatus::Deleted);
         assert_eq!(files[3].deleted, 2);
+    }
+
+    #[test]
+    fn external_diff_separates_history_from_working_changes() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        let path = root.join("a b.rs");
+        fs::write(&path, "old").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "base"]);
+        fs::write(&path, "committed").unwrap();
+        git(root, &["commit", "-am", "second"]);
+        fs::write(&path, "working").unwrap();
+        let repo = detect_repo(root).unwrap();
+        let storage = TempDir::new().unwrap();
+        let mut state = crate::store::Store::with_root(storage.path().into())
+            .load_or_create(&root.to_string_lossy(), VcsKind::Git, None, Some(DiffScope::LastCommit))
+            .unwrap();
+        let file = &load_diffs(&repo, state.scope, None, None).unwrap()[0];
+        let (req, _files) = crate::editor::diff::prepare(&repo, &state, file, "code").unwrap();
+        assert_eq!(req.args[0], "--diff");
+        assert_eq!(fs::read_to_string(&req.args[1]).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&req.args[2]).unwrap(), "committed");
+        state.scope = DiffScope::Uncommitted;
+        let (req, _files) = crate::editor::diff::prepare(&repo, &state, file, "nvim").unwrap();
+        assert_eq!(req.args[0], "-d");
+        assert_eq!(fs::read_to_string(&req.args[1]).unwrap(), "committed");
+        assert_eq!(req.abs_path, path.canonicalize().unwrap());
     }
 
     #[test]
