@@ -1,21 +1,23 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
-- Add inline agent notes, a patch-free review outline and grouped walkthroughs.
+- Curate draft batches in Preview, scope `rex-scope agent list --threads` to selected threads, and validate queued delivery.
+- Expose thread and agent note controls in Rex Actions (`Open Threads`, `Toggle Inline Threads`, `Toggle Agent Notes`), add `gt` to toggle test files in Changes, and adapt wrapping and split layouts to narrow panes.
+- Add inline agent notes, a patch-free review outline, and grouped walkthroughs.
 - Compare request snapshots with the checkout and inspect changes alongside thread replies.
-- Navigate unreviewed symbols, hide reviewed files, filter paths, expand context incrementally and revisit jumps.
+- Navigate unreviewed symbols, hide reviewed files, filter paths, expand context incrementally, and revisit jumps.
 - Look up GitHub pull requests by number or URL. Read historical Git symbols and context from the selected revision.
-- Fold individual hunks with Enter or click their headers. Use Z or click the file title to fold or expand the file.
-- Write comments inline below the selected code. Use Backspace or Left Arrow to go back while navigating.
-- Explore All Files, search the worktree, preview Markdown and switch Git worktrees or initialized submodules.
-- Compare Git commit ranges, open an external diff, wrap code, resize the rail and jump to lines or hunks.
-- Comment on files and hunks, manage drafts, preview a batch, add a note and copy a review.
-- Read the current branch’s GitHub.com or Enterprise Server PR through `gh`, including checks and comments.
-- Keep unit tests off the system clipboard. Treat bracketed pastes as text and require an actual drag to copy code.
-- Manage named reviews with `rex-scope review`. Create, list, inspect, rename, complete, archive, reopen or delete a review by ID.
+- Fold individual hunks with `Enter` or click their headers. Use `Z` or click the file title to fold or expand the file.
+- Write comments inline below the selected code. Use `Backspace` or `Left` to go back while navigating.
+- Explore All Files, search the worktree, preview Markdown, and switch Git worktrees or initialized submodules.
+- Compare Git commit ranges, open an external diff, wrap code, resize the rail, and jump to lines or hunks.
+- Comment on files and hunks, manage drafts, preview a batch, add a note, and copy a review.
+- Read the current branch's GitHub.com or Enterprise Server PR through `gh`, including checks and comments.
+- Manage named reviews with `rex-scope review`. Create, list, inspect, rename, complete, archive, reopen, or delete a review by ID.
 - Resume active reviews by branch and scope, or use `view --no-persist` for an in-memory review.
-- Run `status`, `agent list` and `agent status` without creating a review. These commands now fail when no review matches.
+- Run `status`, `agent list`, and `agent status` without creating a review. These commands now fail when no review matches.
+- Keep unit tests off the system clipboard. Treat bracketed pastes as text and require an actual drag to copy code.
 
 ## 1.0.2
 
