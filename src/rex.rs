@@ -987,7 +987,7 @@ fn classify_program_status(records: &[ProgramStatusRecord]) -> AgentActivity {
         "blocked" => AgentActivity::Blocked,
         "done" => AgentActivity::Done,
         "error" => AgentActivity::Error,
-        _ => AgentActivity::Idle,
+        _ => AgentActivity::Unknown,
     };
 
     if records
@@ -1405,6 +1405,9 @@ mod tests {
     #[test]
     fn classifies_program_status_by_priority_and_timestamp() {
         assert_eq!(classify_program_status(&[]), AgentActivity::Unknown);
+        assert_eq!(classify_program_status(&[ProgramStatusRecord {
+            state: "unsupported".into(), ..Default::default()
+        }]), AgentActivity::Unknown);
 
         let working = vec![
             ProgramStatusRecord {

@@ -376,7 +376,7 @@ impl ReviewThread {
     /// Returns true if this thread should be auto-submitted (Enter pressed) when flushed
     /// from the queue once the target agent becomes idle.
     pub fn wants_auto_submit(&self) -> bool {
-        self.auto_submit || self.intent == ThreadIntent::Explain
+        self.auto_submit
     }
 }
 

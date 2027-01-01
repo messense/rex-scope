@@ -60,8 +60,8 @@ pub fn build_dispatch_prompt(
 
     if resolved_mode == DispatchMode::Pointer {
         out.push_str(&format!(
-            "Run `rex-scope agent list --review {}` to inspect all anchored threads, code snippets, and history.\n\n",
-            state.id
+            "Run `rex-scope agent list --review {} --threads {}` to inspect only these threads and their history.\n\n",
+            state.id, threads.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join(",")
         ));
 
         if !read_only.is_empty() {

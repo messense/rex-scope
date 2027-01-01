@@ -246,6 +246,9 @@ enum AgentCommands {
         json: bool,
         #[arg(long)]
         all: bool,
+        /// Restrict output to the comma-separated thread IDs in this batch
+        #[arg(long, value_delimiter = ',')]
+        threads: Vec<String>,
     },
     /// Mark a thread as in_progress
     Start {
@@ -910,14 +913,30 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
             review,
             json,
             all,
+            threads,
         } => {
-            let (repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
+            let (repo, mut state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
+            if !threads.is_empty() {
+                let ids: std::collections::HashSet<_> =
+                    threads.iter().map(String::as_str).collect();
+                state.threads.retain(|t| ids.contains(t.id.as_str()));
+                if state.threads.len() != ids.len() {
+                    bail!("Unknown thread in batch");
+                }
+            }
             if json {
                 println!("{}", agent::format_agent_list_json(&state, all)?);
             } else {
                 let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
-                let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)
-                    .unwrap_or_default();
+                let diffs = if state.threads.iter().any(|t| {
+                    t.anchor.kind != rex_scope::model::AnchorKind::File
+                        && t.anchor.snippet.trim().is_empty()
+                }) {
+                    vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 print!("{}", agent::format_agent_list_markdown(&state, &diffs, all));
             }
             Ok(())
@@ -960,9 +979,12 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                 bail!("rex CLI not found in PATH or REX_BIN_DIR");
             };
 
-            if matches!(
-                rex_client.agent_status(&block_id),
-                Ok(AgentActivity::Working | AgentActivity::Blocked)
+            if state.rex.agent_block_id.as_ref() != Some(&block_id) {
+                bail!("Queued review belongs to another agent");
+            }
+            if !matches!(
+                rex_client.agent_status(&block_id)?,
+                AgentActivity::Idle | AgentActivity::Done
             ) {
                 let n = state
                     .threads
@@ -973,7 +995,7 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                 return Ok(());
             }
 
-            let has_draft = rex_client.has_unsent_input_draft(&block_id);
+            let has_draft = rex::pane_has_unsent_draft(&rex_client.capture_block(&block_id, 60)?);
             let mut auto_ids = Vec::new();
             let mut paste_ids = Vec::new();
             for t in &state.threads {
@@ -1001,6 +1023,10 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                     // Atomically claim queued threads under lock BEFORE sending so concurrent
                     // watchers or UI actions can never duplicate-send the same thread.
                     let (claimed_state, claimed) = store.mutate(state.id.as_str(), |st| {
+                        anyhow::ensure!(
+                            st.rex.agent_block_id.as_ref() == Some(&block_id),
+                            "Agent changed"
+                        );
                         let claimed = store::claim_queued_threads(st, Some(&auto_ids));
                         Ok((st.clone(), claimed))
                     })?;
@@ -1022,8 +1048,12 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
 
             // Group 2: Paste-only queued threads (`s` without Shift). Also avoid clobbering
             // an existing draft in the agent's input box.
-            if !paste_ids.is_empty() && !has_draft {
+            if !paste_ids.is_empty() && !has_draft && total_flushed == 0 {
                 let (claimed_state, claimed) = store.mutate(state.id.as_str(), |st| {
+                    anyhow::ensure!(
+                        st.rex.agent_block_id.as_ref() == Some(&block_id),
+                        "Agent changed"
+                    );
                     let claimed = store::claim_queued_threads(st, Some(&paste_ids));
                     Ok((st.clone(), claimed))
                 })?;
