@@ -27,12 +27,12 @@ local function run_scope_cmd(subargs)
   end
 end
 
-rex.on("terminal.program_status_changed", function(ev)
+rex.on("terminal.program_status_changed", function(ctx, ev)
   if type(ev) ~= "table" then
     return
   end
 
-  local block_id = ev.block_id or ev.block or target_agent
+  local block_id = (type(ctx) == "table" and ctx.block_id) or ev.block_id or ev.block or target_agent
   if not block_id or block_id == "" then
     return
   end
@@ -58,12 +58,12 @@ rex.on("terminal.program_status_changed", function(ev)
   end
 end)
 
-rex.on("block_closed", function(ev)
+rex.on("block_closed", function(ctx, ev)
   if type(ev) ~= "table" then
     return
   end
 
-  local closed_id = ev.block_id or ev.id
+  local closed_id = (type(ctx) == "table" and ctx.block_id) or ev.block_id or ev.id
   if not closed_id then
     return
   end

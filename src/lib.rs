@@ -5,4 +5,5 @@ pub mod protocol;
 pub mod rex;
 pub mod store;
 pub mod symbols;
+pub mod tui;
 pub mod vcs;

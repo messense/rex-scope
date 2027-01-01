@@ -230,7 +230,7 @@ pub fn format_agent_list_markdown(
             );
         }
 
-        out.push_str("\n");
+        out.push('\n');
         out.push_str(thread.body.trim());
         out.push_str("\n\n");
 

@@ -350,16 +350,12 @@ function M.setup(opts)
       local existing = find_viewer_block()
       if existing and existing.block_id then
         if type(path) == "string" and path ~= "" then
-          pcall(rex.call, "block.method", {
-            session_id = (ctx and ctx.session_id) or rex.session_id,
+          pcall(rex.block.call, "com.superlogical.viewer", "open", {
             block_id = existing.block_id,
-            method = "open",
-            params = {
-              items = {
-                { kind = "file", path = path },
-              },
-              index = 0,
+            items = {
+              { kind = "file", path = path },
             },
+            index = 0,
           })
         end
         rex.session.focus_block({ block_id = existing.block_id })

@@ -1,5 +1,1044 @@
-pub mod model;
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use rex_scope::agent::{self, DispatchMode};
+use rex_scope::install::{self, InstallOptions};
+use rex_scope::model::{
+    BriefStep, DiffScope, FileDiff, ReviewBrief, ReviewState, ReviewThread, SymbolChange,
+    ThreadId, ThreadStatus, review_key,
+};
+use rex_scope::rex::{self, AgentActivity, AgentPane};
+use rex_scope::store::{self, Store};
+use rex_scope::tui::{self, LaunchOptions};
+use rex_scope::vcs::{self, RepoContext};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-fn main() {
-    println!("rex-scope scaffold");
+#[derive(Debug, Parser)]
+#[command(
+    name = "rex-scope",
+    version,
+    about = "Symbol-first, agent-paired code review for Rex"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Launch the interactive Ratatui review TUI (default when no subcommand is given)
+    View(ViewArgs),
+    /// List changed files and changed symbols for Rex Quick Open
+    Pick(PickArgs),
+    /// Agent workflow helpers (list, start, flush-queued, harvest, status)
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommands,
+    },
+    /// Post a structured agent reply to a review thread
+    Reply(ReplyArgs),
+    /// Attach or update the Agent Review Brief walkthrough banner
+    Brief(BriefArgs),
+    /// Print review progress, thread counts, and linked agent status
+    Status(StatusArgs),
+    /// Install Rex Lua plugin, watcher script, init.lua block, and agent skill
+    Install(InstallArgs),
+    /// Uninstall Rex Lua plugin, watcher script, init.lua block, and agent skill
+    Uninstall,
+    /// Manage the agent skill definition
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommands,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ScopeArg {
+    Uncommitted,
+    Branch,
+    #[value(name = "last-turn")]
+    LastTurn,
+    Interdiff,
+}
+
+impl From<ScopeArg> for DiffScope {
+    fn from(value: ScopeArg) -> Self {
+        match value {
+            ScopeArg::Uncommitted => DiffScope::Uncommitted,
+            ScopeArg::Branch => DiffScope::Branch,
+            ScopeArg::LastTurn => DiffScope::LastTurn,
+            ScopeArg::Interdiff => DiffScope::Interdiff,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AgentReplyStatusArg {
+    #[value(name = "in_progress")]
+    InProgress,
+    #[value(name = "addressed")]
+    Addressed,
+    #[value(name = "explained")]
+    Explained,
+    #[value(name = "needs_human")]
+    NeedsHuman,
+}
+
+impl From<AgentReplyStatusArg> for ThreadStatus {
+    fn from(value: AgentReplyStatusArg) -> Self {
+        match value {
+            AgentReplyStatusArg::InProgress => ThreadStatus::InProgress,
+            AgentReplyStatusArg::Addressed => ThreadStatus::Addressed,
+            AgentReplyStatusArg::Explained => ThreadStatus::Explained,
+            AgentReplyStatusArg::NeedsHuman => ThreadStatus::NeedsHuman,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PlacementArg {
+    Right,
+    Down,
+    Layer,
+    Tab,
+}
+
+impl PlacementArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Down => "down",
+            Self::Layer => "layer",
+            Self::Tab => "tab",
+        }
+    }
+}
+
+#[derive(Debug, Default, Args)]
+struct ViewArgs {
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long)]
+    agent_block: Option<String>,
+    #[arg(long)]
+    file: Option<String>,
+    #[arg(long)]
+    symbol: Option<String>,
+    #[arg(long)]
+    review: Option<String>,
+    #[arg(long, value_enum)]
+    scope: Option<ScopeArg>,
+}
+
+#[derive(Debug, Args)]
+struct PickArgs {
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommands {
+    /// List open review threads in markdown or JSON
+    List {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        review: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Mark a thread as in_progress
+    Start {
+        thread_id: String,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        review: Option<String>,
+    },
+    /// Flush queued threads to the linked agent block once idle
+    #[command(name = "flush-queued")]
+    FlushQueued {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        review: Option<String>,
+        #[arg(long)]
+        block: Option<String>,
+        #[arg(long)]
+        submit: bool,
+    },
+    /// Harvest sandbox-fallback `[T1 addressed] ...` replies from the agent pane
+    Harvest {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        review: Option<String>,
+        #[arg(long)]
+        block: Option<String>,
+    },
+    /// Show linked agent pane activity and open agent thread counts
+    Status {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        review: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ReplyArgs {
+    thread_id: String,
+    #[arg(long, value_enum)]
+    status: AgentReplyStatusArg,
+    #[arg(short = 'm', long = "message")]
+    message: String,
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long)]
+    review: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct BriefArgs {
+    #[arg(long)]
+    summary: String,
+    #[arg(long = "step")]
+    steps: Vec<String>,
+    #[arg(long = "risk")]
+    risks: Vec<String>,
+    #[arg(long = "check")]
+    checks: Vec<String>,
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long)]
+    review: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct StatusArgs {
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long)]
+    review: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct InstallArgs {
+    #[arg(long, default_value = "shift+cmd+r")]
+    key: String,
+    #[arg(long, value_enum, default_value_t = PlacementArg::Right)]
+    placement: PlacementArg,
+    #[arg(long)]
+    binary: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillCommands {
+    /// Install the rex-scope agent skill SKILL.md
+    Setup {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn resolve_cwd(cwd: Option<&Path>) -> Result<PathBuf> {
+    match cwd {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => env::current_dir().context("failed to determine current directory"),
+    }
+}
+
+fn load_review_context(
+    store: &Store,
+    cwd: Option<&Path>,
+    review_id: Option<&str>,
+) -> Result<(RepoContext, ReviewState)> {
+    if let Some(id) = review_id {
+        let state = store.load_by_id(id)?;
+        let repo_path = cwd.unwrap_or_else(|| Path::new(&state.repo_root));
+        let repo = vcs::detect_repo(repo_path).unwrap_or_else(|_| RepoContext {
+            root: PathBuf::from(&state.repo_root),
+            vcs: state.vcs,
+            default_branch: None,
+        });
+        return Ok((repo, state));
+    }
+
+    let dir = resolve_cwd(cwd)?;
+    let repo = vcs::detect_repo(&dir)?;
+    let repo_root = repo.root.to_string_lossy().into_owned();
+    let state = store.load_or_create(&repo_root, repo.vcs, DiffScope::Uncommitted)?;
+    Ok((repo, state))
+}
+
+fn default_rex_config_dir() -> Result<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("rex"));
+    }
+    if let Some(home) = env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home).join(".config").join("rex"));
+    }
+    bail!("neither XDG_CONFIG_HOME nor HOME is set");
+}
+
+fn default_skill_dir() -> Result<PathBuf> {
+    if let Some(home) = env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home).join(".agents").join("skills"));
+    }
+    bail!("HOME is not set");
+}
+
+#[derive(Debug, Serialize)]
+struct PickItem {
+    id: String,
+    kind: String,
+    file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol: Option<String>,
+    title: String,
+    subtitle: String,
+    added: usize,
+    deleted: usize,
+    detail: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PickOutput {
+    items: Vec<PickItem>,
+}
+
+fn build_pick_items(diffs: &[FileDiff]) -> Vec<PickItem> {
+    let mut items = Vec::new();
+    for file in diffs {
+        if file.muted {
+            continue;
+        }
+        items.push(PickItem {
+            id: format!("file:{}", file.path),
+            kind: "file".to_string(),
+            file: file.path.clone(),
+            symbol: None,
+            title: file.path.clone(),
+            subtitle: format!("{} · {} changed symbols", file.status.code(), file.changed_symbol_count()),
+            added: file.added,
+            deleted: file.deleted,
+            detail: format!("+{} -{}", file.added, file.deleted),
+        });
+
+        for sym in &file.symbols {
+            if sym.change == SymbolChange::Unchanged {
+                continue;
+            }
+            items.push(PickItem {
+                id: format!("sym:{}::{}", file.path, sym.id),
+                kind: "symbol".to_string(),
+                file: file.path.clone(),
+                symbol: Some(sym.id.clone()),
+                title: format!("{} {}", sym.kind, sym.name),
+                subtitle: format!("{}:{}", file.path, sym.start_line),
+                added: sym.added,
+                deleted: sym.deleted,
+                detail: format!("+{} -{} ({})", sym.added, sym.deleted, sym.change.label()),
+            });
+        }
+    }
+    items
+}
+
+fn parse_brief_step(raw: &str) -> BriefStep {
+    let mut parts = raw.splitn(3, ':');
+    let file = parts.next().unwrap_or("").trim().to_string();
+    match (parts.next(), parts.next()) {
+        (Some(sym), Some(note)) => {
+            let sym_clean = sym.trim();
+            BriefStep {
+                file,
+                symbol: if sym_clean.is_empty() {
+                    None
+                } else {
+                    Some(sym_clean.to_string())
+                },
+                note: note.trim().to_string(),
+            }
+        }
+        (Some(note), None) => BriefStep {
+            file,
+            symbol: None,
+            note: note.trim().to_string(),
+        },
+        (None, _) => BriefStep {
+            file,
+            symbol: None,
+            note: String::new(),
+        },
+    }
+}
+
+fn file_sha_for_thread(repo_root: &Path, state: &ReviewState, thread_id: &str) -> Option<String> {
+    let thread = state.threads.iter().find(|t| t.id.as_str() == thread_id)?;
+    let bytes = fs::read(repo_root.join(&thread.anchor.file)).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(hex::encode(hasher.finalize()))
+}
+
+#[derive(Debug, Serialize)]
+struct ThreadCounts {
+    total: usize,
+    draft: usize,
+    queued: usize,
+    sent: usize,
+    in_progress: usize,
+    addressed: usize,
+    explained: usize,
+    needs_human: usize,
+    resolved: usize,
+    reopened: usize,
+}
+
+fn count_threads(threads: &[ReviewThread]) -> ThreadCounts {
+    let mut c = ThreadCounts {
+        total: threads.len(),
+        draft: 0,
+        queued: 0,
+        sent: 0,
+        in_progress: 0,
+        addressed: 0,
+        explained: 0,
+        needs_human: 0,
+        resolved: 0,
+        reopened: 0,
+    };
+    for t in threads {
+        match t.status {
+            ThreadStatus::Draft => c.draft += 1,
+            ThreadStatus::Queued => c.queued += 1,
+            ThreadStatus::Sent => c.sent += 1,
+            ThreadStatus::InProgress => c.in_progress += 1,
+            ThreadStatus::Addressed => c.addressed += 1,
+            ThreadStatus::Explained => c.explained += 1,
+            ThreadStatus::NeedsHuman => c.needs_human += 1,
+            ThreadStatus::Resolved => c.resolved += 1,
+            ThreadStatus::Reopened => c.reopened += 1,
+        }
+    }
+    c
+}
+
+fn compute_review_progress(state: &ReviewState, diffs: &[FileDiff]) -> (usize, usize, u8) {
+    let mut total = 0usize;
+    let mut reviewed = 0usize;
+    for file in diffs {
+        if file.muted {
+            continue;
+        }
+        let changed: Vec<_> = file
+            .symbols
+            .iter()
+            .filter(|s| s.change != SymbolChange::Unchanged)
+            .collect();
+        if !changed.is_empty() {
+            for sym in changed {
+                total += 1;
+                if state.is_reviewed(&review_key(&file.path, Some(&sym.id)), &sym.span_hash) {
+                    reviewed += 1;
+                }
+            }
+        } else {
+            total += 1;
+            if state.is_reviewed(&review_key(&file.path, None), &file.file_sha) {
+                reviewed += 1;
+            }
+        }
+    }
+    let pct = (reviewed * 100)
+        .checked_div(total)
+        .map_or(100, |v| v.min(100) as u8);
+    (reviewed, total, pct)
+}
+
+#[derive(Debug, Serialize)]
+struct StatusReport<'a> {
+    review_id: &'a str,
+    repo_root: &'a str,
+    vcs: String,
+    scope: &'a str,
+    round: u32,
+    files_changed: usize,
+    symbols_changed: usize,
+    reviewed_items: usize,
+    total_items: usize,
+    progress_percent: u8,
+    agent_block_id: Option<&'a str>,
+    has_brief: bool,
+    threads: ThreadCounts,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentStatusReport<'a> {
+    review_id: &'a str,
+    linked_block_id: Option<&'a str>,
+    linked_activity: AgentActivity,
+    detected_panes: Vec<AgentPane>,
+    threads: ThreadCounts,
+}
+
+fn cmd_view(args: ViewArgs) -> Result<()> {
+    let store = Store::new()?;
+    let (repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
+    let launch = LaunchOptions {
+        file: args.file,
+        symbol: args.symbol,
+        agent_block: args.agent_block,
+        scope: args.scope.map(DiffScope::from),
+    };
+    tui::run_tui(repo, store, state, launch)
+}
+
+fn cmd_pick(args: PickArgs) -> Result<()> {
+    let dir = resolve_cwd(args.cwd.as_deref())?;
+    let repo = vcs::detect_repo(&dir)?;
+    let store = Store::new()?;
+    let repo_root = repo.root.to_string_lossy().into_owned();
+    let active = store.list_for_repo(&repo_root)?.into_iter().next();
+    let (scope, base_ref, snap) = match &active {
+        Some(st) => (
+            st.scope,
+            st.base_ref.as_deref(),
+            st.latest_snapshot().map(|s| s.ref_id.as_str()),
+        ),
+        None => (DiffScope::Uncommitted, None, None),
+    };
+
+    let diffs = vcs::load_diffs(&repo, scope, base_ref, snap)?;
+    let items = build_pick_items(&diffs);
+
+    if args.json {
+        let out = serde_json::to_string_pretty(&PickOutput { items })?;
+        println!("{out}");
+    } else if items.is_empty() {
+        println!("No changed files in {} scope.", scope.label());
+    } else {
+        for item in items {
+            println!(
+                "[{}] {} ({}) {}",
+                item.kind, item.title, item.subtitle, item.detail
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_agent(cmd: AgentCommands) -> Result<()> {
+    let store = Store::new()?;
+    match cmd {
+        AgentCommands::List {
+            cwd,
+            review,
+            json,
+            all,
+        } => {
+            let (repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
+            if json {
+                println!("{}", agent::format_agent_list_json(&state, all)?);
+            } else {
+                let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
+                let diffs = vcs::load_diffs(&repo, state.scope, state.base_ref.as_deref(), snap)
+                    .unwrap_or_default();
+                print!("{}", agent::format_agent_list_markdown(&state, &diffs, all));
+            }
+            Ok(())
+        }
+        AgentCommands::Start {
+            thread_id,
+            cwd,
+            review,
+        } => {
+            let (repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
+            let file_sha = file_sha_for_thread(&repo.root, &state, &thread_id);
+            store.mutate(state.id.as_str(), |st| {
+                store::apply_agent_reply(
+                    st,
+                    &thread_id,
+                    ThreadStatus::InProgress,
+                    "Started working on thread.".to_string(),
+                    file_sha,
+                )
+            })?;
+            println!("Marked {thread_id} as in_progress (review {}).", state.id);
+            Ok(())
+        }
+        AgentCommands::FlushQueued {
+            cwd,
+            review,
+            block,
+            submit,
+        } => {
+            let (_repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
+            let queued_ids: Vec<ThreadId> = state
+                .threads
+                .iter()
+                .filter(|t| t.status == ThreadStatus::Queued)
+                .map(|t| t.id.clone())
+                .collect();
+            if queued_ids.is_empty() {
+                return Ok(());
+            }
+
+            let Some(block_id) = block.or_else(|| state.rex.agent_block_id.clone()) else {
+                bail!("no agent block specified (pass --block or link an agent block)");
+            };
+            let Some(rex_client) = rex::detect() else {
+                bail!("rex CLI not found in PATH or REX_BIN_DIR");
+            };
+
+            if matches!(
+                rex_client.agent_status(&block_id),
+                Ok(AgentActivity::Working | AgentActivity::Blocked)
+            ) {
+                println!("Agent {block_id} is still busy; keeping {} thread(s) queued.", queued_ids.len());
+                return Ok(());
+            }
+
+            let queued_refs: Vec<&ReviewThread> = state
+                .threads
+                .iter()
+                .filter(|t| queued_ids.contains(&t.id))
+                .collect();
+            let prompt = agent::build_dispatch_prompt(&state, &queued_refs, DispatchMode::Auto);
+            rex_client.send_to_block(&block_id, &prompt, submit)?;
+
+            store.mutate(state.id.as_str(), |st| {
+                store::mark_threads_sent(st, &queued_ids, false);
+                Ok(())
+            })?;
+            println!(
+                "Flushed {} queued thread(s) to agent block {block_id}.",
+                queued_ids.len()
+            );
+            Ok(())
+        }
+        AgentCommands::Harvest {
+            cwd,
+            review,
+            block,
+        } => {
+            let (repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
+            let Some(block_id) = block.or_else(|| state.rex.agent_block_id.clone()) else {
+                bail!("no agent block specified (pass --block or link an agent block)");
+            };
+            let Some(rex_client) = rex::detect() else {
+                bail!("rex CLI not found in PATH or REX_BIN_DIR");
+            };
+
+            let captured = rex_client.capture_block(&block_id, 250)?;
+            let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
+            let diffs = vcs::load_diffs(&repo, state.scope, state.base_ref.as_deref(), snap)
+                .unwrap_or_default();
+
+            let applied = store.mutate(state.id.as_str(), |st| {
+                let count = tui::apply_harvested_replies(st, &diffs, &captured);
+                store::recompute_drift(st, &diffs);
+                Ok(count)
+            })?;
+            println!("Harvested {applied} reply(ies) from block {block_id}.");
+            Ok(())
+        }
+        AgentCommands::Status { cwd, review, json } => {
+            let (_repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
+            let rex_client = rex::detect();
+            let linked_id = state.rex.agent_block_id.as_deref();
+            let linked_activity = match (&rex_client, linked_id) {
+                (Some(client), Some(id)) => client.agent_status(id).unwrap_or(AgentActivity::Unknown),
+                _ => AgentActivity::Unknown,
+            };
+            let detected_panes = rex_client
+                .as_ref()
+                .and_then(|c| c.list_agent_panes().ok())
+                .unwrap_or_default();
+            let threads = count_threads(&state.threads);
+
+            if json {
+                let report = AgentStatusReport {
+                    review_id: state.id.as_str(),
+                    linked_block_id: linked_id,
+                    linked_activity,
+                    detected_panes,
+                    threads,
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Review {}: linked agent = {} ({})",
+                    state.id,
+                    linked_id.unwrap_or("none"),
+                    linked_activity.label()
+                );
+                println!(
+                    "Threads: {} total ({} draft, {} queued, {} sent, {} in_progress, {} addressed, {} explained, {} needs_human, {} resolved)",
+                    threads.total,
+                    threads.draft,
+                    threads.queued,
+                    threads.sent,
+                    threads.in_progress,
+                    threads.addressed,
+                    threads.explained,
+                    threads.needs_human,
+                    threads.resolved
+                );
+                if !detected_panes.is_empty() {
+                    println!("Detected Rex agent panes:");
+                    for pane in detected_panes {
+                        println!(
+                            "  - {} [{}] ({}) {}",
+                            pane.block_id,
+                            pane.program,
+                            pane.status.label(),
+                            pane.cwd.as_deref().unwrap_or("")
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_reply(args: ReplyArgs) -> Result<()> {
+    let store = Store::new()?;
+    let (repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
+    let status = ThreadStatus::from(args.status);
+    let file_sha = file_sha_for_thread(&repo.root, &state, &args.thread_id);
+
+    store.mutate(state.id.as_str(), |st| {
+        store::apply_agent_reply(st, &args.thread_id, status, args.message, file_sha)
+    })?;
+    println!(
+        "Updated {} -> {} (review {}).",
+        args.thread_id,
+        status.label(),
+        state.id
+    );
+    Ok(())
+}
+
+fn cmd_brief(args: BriefArgs) -> Result<()> {
+    let store = Store::new()?;
+    let (_repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
+    let brief = ReviewBrief {
+        summary: args.summary,
+        steps: args.steps.iter().map(|s| parse_brief_step(s)).collect(),
+        risks: args.risks,
+        checks_run: args.checks,
+        updated_at: unix_now(),
+    };
+    let step_count = brief.steps.len();
+    store.mutate(state.id.as_str(), |st| {
+        st.brief = Some(brief);
+        Ok(())
+    })?;
+    println!(
+        "Saved Agent Review Brief for {} ({step_count} walkthrough step(s)).",
+        state.id
+    );
+    Ok(())
+}
+
+fn cmd_status(args: StatusArgs) -> Result<()> {
+    let store = Store::new()?;
+    let (repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
+    let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
+    let diffs = vcs::load_diffs(&repo, state.scope, state.base_ref.as_deref(), snap)?;
+
+    let files_changed = diffs.iter().filter(|d| !d.muted).count();
+    let symbols_changed: usize = diffs
+        .iter()
+        .filter(|d| !d.muted)
+        .map(FileDiff::changed_symbol_count)
+        .sum();
+    let (reviewed_items, total_items, progress_percent) = compute_review_progress(&state, &diffs);
+    let threads = count_threads(&state.threads);
+
+    if args.json {
+        let report = StatusReport {
+            review_id: state.id.as_str(),
+            repo_root: &state.repo_root,
+            vcs: state.vcs.to_string(),
+            scope: state.scope.label(),
+            round: state.round,
+            files_changed,
+            symbols_changed,
+            reviewed_items,
+            total_items,
+            progress_percent,
+            agent_block_id: state.rex.agent_block_id.as_deref(),
+            has_brief: state.brief.is_some(),
+            threads,
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Review {} ({} · scope: {} · round {})",
+            state.id,
+            state.vcs,
+            state.scope.label(),
+            state.round
+        );
+        println!("Repo: {}", state.repo_root);
+        println!(
+            "Diff: {files_changed} file(s), {symbols_changed} changed symbol(s) · Reviewed: {reviewed_items}/{total_items} ({progress_percent}%)"
+        );
+        println!(
+            "Threads: {} total (draft={}, queued={}, sent={}, in_progress={}, addressed={}, explained={}, needs_human={}, resolved={}, reopened={})",
+            threads.total,
+            threads.draft,
+            threads.queued,
+            threads.sent,
+            threads.in_progress,
+            threads.addressed,
+            threads.explained,
+            threads.needs_human,
+            threads.resolved,
+            threads.reopened
+        );
+    }
+    Ok(())
+}
+
+fn cmd_install(args: InstallArgs) -> Result<()> {
+    let binary_path = match args.binary {
+        Some(path) => path,
+        None => env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "rex-scope".to_string()),
+    };
+    let opts = InstallOptions {
+        rex_config_dir: default_rex_config_dir()?,
+        skill_dir: default_skill_dir()?,
+        binary_path,
+        key: args.key,
+        placement: args.placement.as_str().to_string(),
+        dry_run: args.dry_run,
+    };
+    for line in install::install_rex(&opts)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn cmd_uninstall() -> Result<()> {
+    let rex_dir = default_rex_config_dir()?;
+    let skill_dir = default_skill_dir()?;
+    let lines = install::uninstall_rex(&rex_dir, &skill_dir)?;
+    if lines.is_empty() {
+        println!("Nothing to uninstall.");
+    } else {
+        for line in lines {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_skill(cmd: SkillCommands) -> Result<()> {
+    match cmd {
+        SkillCommands::Setup { dir } => {
+            let target_dir = match dir {
+                Some(p) => p,
+                None => default_skill_dir()?,
+            };
+            let installed = install::install_skill_only(&target_dir)?;
+            println!("Installed rex-scope skill to {}", installed.display());
+            Ok(())
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        None => cmd_view(ViewArgs::default()),
+        Some(Commands::View(args)) => cmd_view(args),
+        Some(Commands::Pick(args)) => cmd_pick(args),
+        Some(Commands::Agent { command }) => cmd_agent(command),
+        Some(Commands::Reply(args)) => cmd_reply(args),
+        Some(Commands::Brief(args)) => cmd_brief(args),
+        Some(Commands::Status(args)) => cmd_status(args),
+        Some(Commands::Install(args)) => cmd_install(args),
+        Some(Commands::Uninstall) => cmd_uninstall(),
+        Some(Commands::Skill { command }) => cmd_skill(command),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use rex_scope::model::{FileImportance, FileStatus, SymbolNode};
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_all_required_subcommands() {
+        let view = Cli::try_parse_from([
+            "rex-scope",
+            "view",
+            "--cwd",
+            "/tmp/repo",
+            "--agent-block",
+            "blk-1",
+            "--file",
+            "src/lib.rs",
+            "--symbol",
+            "foo",
+            "--review",
+            "rev_1234",
+            "--scope",
+            "interdiff",
+        ])
+        .unwrap();
+        assert!(matches!(view.command, Some(Commands::View(_))));
+
+        let pick = Cli::try_parse_from(["rex-scope", "pick", "--cwd", "/tmp", "--json"]).unwrap();
+        assert!(matches!(pick.command, Some(Commands::Pick(_))));
+
+        let agent_flush = Cli::try_parse_from([
+            "rex-scope",
+            "agent",
+            "flush-queued",
+            "--block",
+            "blk-1",
+            "--submit",
+        ])
+        .unwrap();
+        assert!(matches!(
+            agent_flush.command,
+            Some(Commands::Agent {
+                command: AgentCommands::FlushQueued { submit: true, .. }
+            })
+        ));
+
+        let reply = Cli::try_parse_from([
+            "rex-scope",
+            "reply",
+            "T1",
+            "--status",
+            "addressed",
+            "-m",
+            "Fixed it",
+        ])
+        .unwrap();
+        assert!(matches!(reply.command, Some(Commands::Reply(_))));
+
+        // Agent must not be able to pass `--status resolved`
+        assert!(
+            Cli::try_parse_from(["rex-scope", "reply", "T1", "--status", "resolved", "-m", "nope"])
+                .is_err()
+        );
+
+        let brief = Cli::try_parse_from([
+            "rex-scope",
+            "brief",
+            "--summary",
+            "Refactored auth",
+            "--step",
+            "src/auth.rs:verify:Core change",
+            "--risk",
+            "Strict expiry",
+            "--check",
+            "cargo test",
+        ])
+        .unwrap();
+        assert!(matches!(brief.command, Some(Commands::Brief(_))));
+
+        let install = Cli::try_parse_from([
+            "rex-scope",
+            "install",
+            "--key",
+            "shift+cmd+r",
+            "--placement",
+            "layer",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(install.command, Some(Commands::Install(_))));
+
+        let skill =
+            Cli::try_parse_from(["rex-scope", "skill", "setup", "--dir", "/tmp/skills"]).unwrap();
+        assert!(matches!(skill.command, Some(Commands::Skill { .. })));
+    }
+
+    #[test]
+    fn parses_brief_steps_and_builds_pick_json_items() {
+        let s1 = parse_brief_step("src/auth.rs:verify_token:Core change");
+        assert_eq!(s1.file, "src/auth.rs");
+        assert_eq!(s1.symbol.as_deref(), Some("verify_token"));
+        assert_eq!(s1.note, "Core change");
+
+        let s2 = parse_brief_step("src/auth.rs::File-level note");
+        assert_eq!(s2.symbol, None);
+        assert_eq!(s2.note, "File-level note");
+
+        let diffs = vec![FileDiff {
+            path: "src/auth.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            importance: FileImportance::Core,
+            muted: false,
+            binary: false,
+            added: 3,
+            deleted: 1,
+            file_sha: "abc".into(),
+            hunks: vec![],
+            symbols: vec![SymbolNode {
+                id: "verify_token".into(),
+                kind: "fn".into(),
+                name: "verify_token".into(),
+                signature: "pub fn verify_token()".into(),
+                start_line: 10,
+                end_line: 20,
+                depth: 0,
+                change: SymbolChange::Changed,
+                added: 3,
+                deleted: 1,
+                span_hash: "h".into(),
+            }],
+        }];
+        let items = build_pick_items(&diffs);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, "file");
+        assert_eq!(items[1].kind, "symbol");
+        assert_eq!(items[1].symbol.as_deref(), Some("verify_token"));
+    }
 }

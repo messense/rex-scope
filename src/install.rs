@@ -94,7 +94,7 @@ pub fn uninstall_rex(rex_config_dir: &Path, skill_dir: &Path) -> Result<Vec<Stri
             .with_context(|| format!("failed to remove {}", skill_path.display()))?;
         summary.push(format!("removed {}", skill_path.display()));
     }
-    if skill_subdir.is_dir() && fs::read_dir(&skill_subdir).map_or(false, |mut d| d.next().is_none()) {
+    if skill_subdir.is_dir() && fs::read_dir(&skill_subdir).is_ok_and(|mut d| d.next().is_none()) {
         let _ = fs::remove_dir(&skill_subdir);
     }
 
