@@ -69,37 +69,37 @@ const PYTHON_CANDIDATES: &[LspServerSpec] = &[
 
 /// Returns the preferred LSP server specification for a given file path based on extension.
 ///
-/// For Python files (`.py`), checks `PATH` in priority order for `basedpyright-langserver`,
+/// For Python files (`.py`, `.pyi`), checks `PATH` in priority order for `basedpyright-langserver`,
 /// `pyright-langserver`, and `ty`, returning the first available binary (or defaulting to
 /// `basedpyright-langserver` if none are installed).
 pub fn server_spec_for_path(path: &str) -> Option<LspServerSpec> {
-    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "rs" => Some(LspServerSpec {
+    use crate::languages::{LangKind::*, detect_lang};
+    match detect_lang(path)? {
+        Rust => Some(LspServerSpec {
             name: "rust-analyzer",
             binary: "rust-analyzer",
             args: &[],
             language_id: "rust",
         }),
-        "ts" | "tsx" => Some(LspServerSpec {
+        TypeScript | Tsx => Some(LspServerSpec {
             name: "typescript-language-server",
             binary: "typescript-language-server",
             args: &["--stdio"],
             language_id: "typescript",
         }),
-        "js" | "jsx" => Some(LspServerSpec {
+        JavaScript => Some(LspServerSpec {
             name: "typescript-language-server",
             binary: "typescript-language-server",
             args: &["--stdio"],
             language_id: "javascript",
         }),
-        "go" => Some(LspServerSpec {
+        Go => Some(LspServerSpec {
             name: "gopls",
             binary: "gopls",
             args: &[],
             language_id: "go",
         }),
-        "py" => {
+        Python => {
             for candidate in PYTHON_CANDIDATES {
                 if find_on_path(candidate.binary).is_some() {
                     return Some(candidate.clone());
@@ -107,7 +107,7 @@ pub fn server_spec_for_path(path: &str) -> Option<LspServerSpec> {
             }
             Some(PYTHON_CANDIDATES[0].clone())
         }
-        "lua" => Some(LspServerSpec {
+        Lua => Some(LspServerSpec {
             name: "lua-language-server",
             binary: "lua-language-server",
             args: &[],
@@ -1022,6 +1022,10 @@ while True:
             py.binary,
             "basedpyright-langserver" | "pyright-langserver" | "ty"
         ));
+
+        for (path, language) in [("api.pyi", "python"), ("app.mts", "typescript"), ("app.cjs", "javascript")] {
+            assert_eq!(server_spec_for_path(path).unwrap().language_id, language);
+        }
 
         let lua = server_spec_for_path("lua/init.lua").unwrap();
         assert_eq!(lua.binary, "lua-language-server");

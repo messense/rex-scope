@@ -1,8 +1,12 @@
+use crate::languages::{LangKind, detect_lang, ts_language};
 use crate::model::{DiffHunk, DiffLineKind, FileImportance, SymbolChange, SymbolNode};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Node, Parser};
+
+mod config;
+mod programming;
 
 const LOCKFILES: &[&str] = &[
     "Cargo.lock",
@@ -80,43 +84,6 @@ fn is_config_file(filename: &str) -> bool {
         .is_some_and(|ext| CONFIG_EXTS.iter().any(|c| c.eq_ignore_ascii_case(ext)))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LangKind {
-    Rust,
-    TypeScript,
-    Tsx,
-    JavaScript,
-    Python,
-    Go,
-    Markdown,
-}
-
-fn detect_lang(path: &str) -> Option<LangKind> {
-    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "rs" => Some(LangKind::Rust),
-        "ts" | "mts" | "cts" => Some(LangKind::TypeScript),
-        "tsx" => Some(LangKind::Tsx),
-        "js" | "jsx" | "mjs" | "cjs" => Some(LangKind::JavaScript),
-        "py" => Some(LangKind::Python),
-        "go" => Some(LangKind::Go),
-        "md" | "markdown" => Some(LangKind::Markdown),
-        _ => None,
-    }
-}
-
-fn ts_language(kind: LangKind) -> Option<Language> {
-    match kind {
-        LangKind::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
-        LangKind::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
-        LangKind::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
-        LangKind::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
-        LangKind::Python => Some(tree_sitter_python::LANGUAGE.into()),
-        LangKind::Go => Some(tree_sitter_go::LANGUAGE.into()),
-        LangKind::Markdown => None,
-    }
-}
-
 #[derive(Debug)]
 struct RawSymbol {
     id: String,
@@ -131,7 +98,13 @@ struct RawSymbol {
 /// Extracts a Tree-sitter (or Markdown heading) symbol tree from `content` and maps
 /// diff `hunks` onto each symbol to compute `change`, `added`, `deleted`, and `span_hash`.
 pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<SymbolNode> {
-    if content.is_empty() {
+    // Avoid indexing every package in generated JSON and YAML lockfiles.
+    if content.is_empty()
+        || Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| LOCKFILES.contains(&n))
+    {
         return Vec::new();
     }
     let Some(lang_kind) = detect_lang(path) else {
@@ -163,6 +136,8 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
     let pure_deletion_diff =
         !hunks.is_empty() && hunks.iter().all(|h| h.new_count == 0 && h.old_count > 0);
 
+    // Adjacent keys in compact JSON often share a single long line.
+    let mut previous_hash: Option<(u32, String)> = None;
     raw_symbols
         .into_iter()
         .map(|sym| {
@@ -177,7 +152,16 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
             } else {
                 SymbolChange::Changed
             };
-            let span_hash = compute_span_hash(&lines, sym.start_line, sym.end_line);
+            let span_hash = match &previous_hash {
+                Some((row, hash)) if *row == sym.start_line && *row == sym.end_line => hash.clone(),
+                _ => {
+                    let hash = compute_span_hash(&lines, sym.start_line, sym.end_line);
+                    if sym.start_line == sym.end_line {
+                        previous_hash = Some((sym.start_line, hash.clone()));
+                    }
+                    hash
+                }
+            };
             SymbolNode {
                 id: sym.id,
                 kind: sym.kind,
@@ -324,7 +308,11 @@ fn collect_ts_symbols(
         }
         LangKind::Python => collect_python(node, src, lines, parent, depth, out),
         LangKind::Go => collect_go(node, src, lines, parent, depth, out),
+        LangKind::Toml | LangKind::Yaml | LangKind::Json => {
+            config::collect(lang, node, src, parent, depth, out);
+        }
         LangKind::Markdown => {}
+        _ => programming::collect(lang, node, src, lines, parent, depth, out),
     }
 }
 
@@ -1004,6 +992,12 @@ function boot() {
             ]
         );
         assert_eq!(syms[3].id, "Server::start");
+    }
+
+    #[test]
+    fn python_stub_symbols_use_the_python_grammar() {
+        let symbols = extract_symbols("api.pyi", "def run(x: int) -> int: ...", &[]);
+        assert_eq!(symbols[0].id, "run");
     }
 
     #[test]

@@ -1096,23 +1096,6 @@ fn wrap_styled_spans(
     lines.into_iter().map(Line::from).collect()
 }
 
-fn synthetic_path_for_fence_lang(lang: &str) -> &'static str {
-    match lang.trim().to_ascii_lowercase().as_str() {
-        "rs" | "rust" => "snippet.rs",
-        "ts" | "typescript" => "snippet.ts",
-        "tsx" => "snippet.tsx",
-        "js" | "javascript" => "snippet.js",
-        "py" | "python" => "snippet.py",
-        "go" | "golang" => "snippet.go",
-        "lua" => "snippet.lua",
-        "sh" | "bash" | "zsh" | "shell" => "snippet.sh",
-        "toml" => "snippet.toml",
-        "json" => "snippet.json",
-        "yaml" | "yml" => "snippet.yaml",
-        _ => "snippet.txt",
-    }
-}
-
 /// Renders multi-line Markdown (headings, bold/italic, inline code, links, lists, blockquotes,
 /// and syntax-highlighted fenced code blocks) wrapped cleanly to `total_w`.
 pub(crate) fn render_markdown_block(
@@ -1123,7 +1106,7 @@ pub(crate) fn render_markdown_block(
 ) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_fence = false;
-    let mut fence_lang = String::new();
+    let mut fence_path = String::new();
 
     for raw_line in md.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -1132,7 +1115,8 @@ pub(crate) fn render_markdown_block(
         if let Some(after_fence) = trimmed.strip_prefix("```") {
             if !in_fence {
                 in_fence = true;
-                fence_lang = after_fence.trim().to_string();
+                let fence_lang = after_fence.trim();
+                fence_path = crate::languages::fence_path(fence_lang);
                 let header = if fence_lang.is_empty() {
                     "  ┌ code".to_string()
                 } else {
@@ -1144,7 +1128,6 @@ pub(crate) fn render_markdown_block(
                 )));
             } else {
                 in_fence = false;
-                fence_lang.clear();
                 out.push(Line::from(Span::styled(
                     "  └",
                     Style::default().fg(t.text_muted),
@@ -1155,14 +1138,13 @@ pub(crate) fn render_markdown_block(
 
         if in_fence {
             let code_bg = opt_bg(t.surface_bg);
-            let fake_path = synthetic_path_for_fence_lang(&fence_lang);
             let code_budget = total_w.saturating_sub(5).max(10);
             for wrapped_code in wrap_display_text(line, code_budget, code_budget) {
                 let mut spans = vec![Span::styled(
                     "  │ ",
                     with_opt_bg(Style::default().fg(t.text_muted), code_bg),
                 )];
-                let styled = highlight::highlight_standalone_line(fake_path, &wrapped_code, None);
+                let styled = highlight::highlight_standalone_line(&fence_path, &wrapped_code, None);
                 spans.extend(styled_spans_to_ratatui(t, &styled, code_bg, None));
                 out.push(Line::from(spans));
             }

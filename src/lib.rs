@@ -2,6 +2,7 @@ pub mod agent;
 pub mod editor;
 pub mod highlight;
 pub mod install;
+mod languages;
 pub mod lsp;
 pub mod model;
 pub mod protocol;

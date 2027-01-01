@@ -24,6 +24,8 @@ Install `rex-scope` from a local checkout with Cargo:
 cargo install --path .
 ```
 
+The default build includes all 20 Tree-sitter grammars. For a smaller binary, use `cargo install --path . --no-default-features`. This disables `extra-languages` and keeps Rust, JavaScript, TypeScript, TSX, Go, Python, and Markdown heading navigation.
+
 Install the Rex Lua plugin, idle watcher, `init.lua` wiring, and agent skill, then reload Rex:
 
 ```sh
@@ -66,7 +68,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 ### Review views and diff scopes
 
 - **File rail and importance grouping.** Core source files appear ahead of tests and configuration, while lockfiles, snapshots, and generated assets stay under a muted group (`M` toggles visibility). Narrow desktop panes (`< 96` columns) collapse the file rail into a clickable `[Files z]` toggle.
-- **Tree-sitter symbols and highlighting.** Symbol extraction and syntax highlighting use Tree-sitter for Rust, TypeScript, TSX, JavaScript, Python, and Go, with heading extraction for Markdown and safe fallback highlighting for other text files.
+- **Tree-sitter symbols and highlighting.** Browse declarations in Bash, C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript, TSX, and Zig. For configuration files, navigate TOML tables and arrays of tables, YAML mapping keys, and JSON object keys. Markdown uses heading navigation. Other text files use fallback highlighting.
 - **Diff scopes.** Press `v` to open the scope menu, `B` to compare with a branch, `C` to pick a commit, or `Shift+Tab` to cycle scopes (`uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff`).
 - **Reviewed progress.** Press `Space` to toggle hunk-hashed reviewed marks on a symbol, file, or folder, or `V` to toggle the active file. Marks invalidate automatically when the underlying diff hunk changes.
 
@@ -80,7 +82,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 ### Search, LSP, Rex viewer, and `$EDITOR`
 
 - **Quick Open and content search.** Press `Ctrl+P` (or `Ctrl+O`) to open any changed or unchanged repository file or symbol. Press `/` to search content across changed files with case sensitivity (`Alt+C`) and changed-lines-only (`Alt+D`) filters, and step through matches with `}` and `{`.
-- **LSP navigation.** Press `K` for hover documentation and references, `gd` or `F12` for Go to Definition, and `Ctrl+T` or `Alt+Left` to jump back. Built-in server mappings cover `rust-analyzer` (`.rs`), `typescript-language-server` (`.ts`, `.tsx`, `.js`, `.jsx`), `gopls` (`.go`), `basedpyright-langserver` / `pyright-langserver` / `ty` (`.py`), and `lua-language-server` (`.lua`).
+- **LSP navigation.** Press `K` for hover documentation and references, `gd` or `F12` for Go to Definition, and `Ctrl+T` or `Alt+Left` to jump back. Built-in server mappings cover `rust-analyzer` (`.rs`), `typescript-language-server` (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), `gopls` (`.go`), `basedpyright-langserver` / `pyright-langserver` / `ty` (`.py`, `.pyi`), and `lua-language-server` (`.lua`).
 - **Read-only Rex viewer (`o`).** Press `o` to open or sync Rex's native `com.superlogical.viewer.file` block beside the review pane. Switching files in `rex-scope` keeps the viewer synced automatically.
 - **External editor (`O`).** Press `Shift+O` to open the active working-tree file in `$EDITOR`. `rex-scope` reads `$EDITOR` strictly (never `$VISUAL` and never a hardcoded fallback), parses quoted paths and arguments without invoking a shell, passes safe line-jump arguments for recognized editors, suspends and restores the terminal for blocking editors, refreshes automatically on async GUI saves, and refuses deleted or binary files.
 

@@ -1,6 +1,7 @@
+use crate::languages::{detect_lang, ts_language};
 use std::ops::Range;
 use std::path::Path;
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Node, Parser};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
@@ -32,7 +33,7 @@ impl FileHighlights {
         let line_count = source.lines().count().max(1);
         let mut lines = vec![Vec::new(); line_count];
 
-        if let Some(lang) = language_for_path(path) {
+        if let Some(lang) = detect_lang(path).and_then(ts_language) {
             let mut parser = Parser::new();
             if parser.set_language(&lang).is_ok()
                 && let Some(tree) = parser.parse(source, None)
@@ -52,7 +53,7 @@ impl FileHighlights {
             }
         }
 
-        // Fast lexical fallback for Lua, TOML, JSON, YAML, Markdown, Shell, etc.
+        // Fast lexical fallback for Markdown and files without a parser.
         for (idx, line) in source.lines().enumerate() {
             if idx < lines.len() {
                 lines[idx] = lex_fallback_line(path, line);
@@ -158,41 +159,8 @@ pub fn highlight_symbol_signature(path: &str, sym_kind: &str, sig: &str) -> Vec<
 }
 
 fn is_recognized_code_path(path: &str) -> bool {
-    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "rs" | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "mjs"
-            | "cjs"
-            | "py"
-            | "pyi"
-            | "go"
-            | "lua"
-            | "c"
-            | "h"
-            | "cc"
-            | "cpp"
-            | "hpp"
-            | "java"
-            | "kt"
-            | "swift"
-            | "rb"
-            | "cs"
-            | "zig"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "toml"
-            | "json"
-            | "yaml"
-            | "yml"
-            | "md"
-    )
+    detect_lang(path).is_some()
+        || Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zsh"))
 }
 
 /// Computes changed byte ranges `(old_range, new_range)` between a paired deleted and added line
@@ -253,19 +221,6 @@ pub fn inline_diff_ranges(old: &str, new: &str) -> (Option<Range<usize>>, Option
     (old_range, new_range)
 }
 
-fn language_for_path(path: &str) -> Option<Language> {
-    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
-        "ts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
-        "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
-        "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
-        "py" | "pyi" => Some(tree_sitter_python::LANGUAGE.into()),
-        "go" => Some(tree_sitter_go::LANGUAGE.into()),
-        _ => None,
-    }
-}
-
 fn classify_ts_node(node: Node<'_>, source: &str) -> TokenKind {
     let kind = node.kind();
     let parent_kind = node.parent().map(|p| p.kind()).unwrap_or("");
@@ -273,13 +228,26 @@ fn classify_ts_node(node: Node<'_>, source: &str) -> TokenKind {
     if kind.contains("comment") {
         return TokenKind::Comment;
     }
-    if kind.contains("string") || kind == "char_literal" || kind == "raw_string_literal" || kind == "escape_sequence" {
+    if matches!(
+        kind,
+        "bare_key" | "quoted_key" | "block_scalar" | "double_quote_scalar" | "single_quote_scalar"
+    ) {
+        return TokenKind::String;
+    }
+    if kind.contains("string")
+        || kind == "char_literal"
+        || kind == "raw_string_literal"
+        || kind == "escape_sequence"
+    {
         return TokenKind::String;
     }
     if kind.contains("integer")
         || kind.contains("float")
         || kind.contains("number")
-        || kind == "boolean_literal"
+        || matches!(
+            kind,
+            "boolean_literal" | "boolean" | "boolean_scalar" | "null_scalar" | "null"
+        )
         || kind == "true"
         || kind == "false"
         || kind == "none"
@@ -308,12 +276,22 @@ fn classify_ts_node(node: Node<'_>, source: &str) -> TokenKind {
         "function_item"
             | "function_declaration"
             | "function_definition"
+            | "function_declarator"
+            | "method"
+            | "singleton_method"
             | "method_definition"
             | "method_declaration"
             | "call_expression"
             | "macro_invocation"
-    ) && matches!(kind, "identifier" | "field_identifier" | "property_identifier")
-    {
+    ) && matches!(
+        kind,
+        "identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "simple_identifier"
+            | "name"
+            | "word"
+    ) {
         return TokenKind::Function;
     }
 
@@ -324,8 +302,20 @@ fn classify_ts_node(node: Node<'_>, source: &str) -> TokenKind {
         }
         if matches!(
             text,
-            "->" | "=>" | "::" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "=" | "+" | "-" | "*"
-                | "/" | "?"
+            "->" | "=>"
+                | "::"
+                | "=="
+                | "!="
+                | "<="
+                | ">="
+                | "&&"
+                | "||"
+                | "="
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "?"
         ) {
             return TokenKind::Operator;
         }
@@ -333,12 +323,7 @@ fn classify_ts_node(node: Node<'_>, source: &str) -> TokenKind {
 
     if matches!(
         kind,
-        "mutable_specifier"
-            | "self"
-            | "super"
-            | "crate"
-            | "visibility_modifier"
-            | "this"
+        "mutable_specifier" | "self" | "super" | "crate" | "visibility_modifier" | "this"
     ) {
         return TokenKind::Keyword;
     }
@@ -352,46 +337,60 @@ fn collect_leaf_tokens(
     line_starts: &[usize],
     lines: &mut [Vec<(Range<usize>, TokenKind)>],
 ) {
-    let kind_name = node.kind();
-    let is_atomic = node.child_count() == 0
-        || kind_name.contains("comment")
-        || kind_name == "string_literal"
-        || kind_name == "raw_string_literal"
-        || kind_name == "string"
-        || kind_name == "interpreted_string_literal";
-
-    if is_atomic {
-        let tok = classify_ts_node(node, source);
-        if tok == TokenKind::Plain {
-            return;
-        }
-        let start_row = node.start_position().row;
-        let end_row = node.end_position().row;
-        let start_byte = node.start_byte();
-        let end_byte = node.end_byte();
-
-        for row in start_row..=end_row {
-            if row >= lines.len() || row >= line_starts.len() {
-                break;
-            }
-            let row_start = line_starts[row];
-            let row_end = if row + 1 < line_starts.len() {
-                line_starts[row + 1].saturating_sub(1)
-            } else {
-                source.len()
-            };
-            let s = start_byte.max(row_start).saturating_sub(row_start);
-            let e = end_byte.min(row_end).saturating_sub(row_start);
-            if s < e {
-                lines[row].push((s..e, tok));
-            }
-        }
-        return;
-    }
-
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_leaf_tokens(child, source, line_starts, lines);
+    loop {
+        let node = cursor.node();
+        let kind_name = node.kind();
+        let is_atomic = node.child_count() == 0
+            || kind_name.contains("comment")
+            || matches!(
+                kind_name,
+                "quoted_key"
+                    | "block_scalar"
+                    | "double_quote_scalar"
+                    | "single_quote_scalar"
+                    | "line_string_literal"
+                    | "multi_line_string_literal"
+                    | "encapsed_string"
+                    | "raw_string"
+            )
+            || kind_name == "string_literal"
+            || kind_name == "raw_string_literal"
+            || kind_name == "string"
+            || kind_name == "interpreted_string_literal";
+
+        if !is_atomic && cursor.goto_first_child() {
+            continue;
+        }
+        let tok = classify_ts_node(node, source);
+        if tok != TokenKind::Plain {
+            let start_row = node.start_position().row;
+            let end_row = node.end_position().row;
+            let start_byte = node.start_byte();
+            let end_byte = node.end_byte();
+
+            for row in start_row..=end_row {
+                if row >= lines.len() || row >= line_starts.len() {
+                    break;
+                }
+                let row_start = line_starts[row];
+                let row_end = if row + 1 < line_starts.len() {
+                    line_starts[row + 1].saturating_sub(1)
+                } else {
+                    source.len()
+                };
+                let s = start_byte.max(row_start).saturating_sub(row_start);
+                let e = end_byte.min(row_end).saturating_sub(row_start);
+                if s < e {
+                    lines[row].push((s..e, tok));
+                }
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
     }
 }
 
@@ -428,7 +427,7 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
             || (b == b'#'
                 && matches!(
                     ext.as_str(),
-                    "py" | "toml" | "yaml" | "yml" | "sh" | "bash" | "zsh" | ""
+                    "py" | "pyi" | "rb" | "php" | "toml" | "yaml" | "yml" | "sh" | "bash" | "zsh" | ""
                 ))
         {
             out.push((i..bytes.len(), TokenKind::Comment));
@@ -604,6 +603,20 @@ fn is_common_keyword(word: &str) -> bool {
             | "func"
             | "package"
             | "interface"
+            | "namespace"
+            | "public"
+            | "private"
+            | "protected"
+            | "record"
+            | "protocol"
+            | "extension"
+            | "fun"
+            | "val"
+            | "var"
+            | "object"
+            | "module"
+            | "typedef"
+            | "template"
             | "export"
             | "default"
             | "true"
@@ -645,15 +658,19 @@ fn materialize_spans(
     cuts.dedup();
 
     let mut spans: Vec<StyledSpan> = Vec::with_capacity(cuts.len());
+    let mut remaining = tokens;
     for pair in cuts.windows(2) {
         let s = pair[0];
         let e = pair[1];
         if s >= e {
             continue;
         }
-        let kind = tokens
-            .iter()
-            .find(|(r, _)| r.start <= s && e <= r.end)
+        while remaining.first().is_some_and(|(r, _)| r.end <= s) {
+            remaining = &remaining[1..];
+        }
+        let kind = remaining
+            .first()
+            .filter(|(r, _)| r.start <= s && e <= r.end)
             .map(|(_, k)| *k)
             .unwrap_or(TokenKind::Plain);
         let emphasized = emphasis
@@ -680,6 +697,42 @@ fn materialize_spans(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "extra-languages")]
+    #[test]
+    fn language_highlights_preserve_source_and_classify_declarations_and_config() {
+        use TokenKind::*;
+        for (path, source, token, expected) in [
+            ("init.lua", "local function run() end", "run", Function),
+            ("test.h", "void run(void);", "run", Function),
+            ("test.hpp", "struct Test { void run(); };", "run", Function),
+            ("Test.java", "class Test { void run() {} }", "run", Function),
+            ("Test.cs", "class Test { void run() {} }", "run", Function),
+            ("Test.swift", "func run() {}", "run", Function),
+            ("Test.kts", "fun run() {}", "run", Function),
+            ("test.rb", "def run; end", "run", Function),
+            ("test.php", "<?php function run() {}", "run", Function),
+            (".bashrc", "run() { echo hi; }", "run", Function),
+            ("test.zig", "fn run() void {}", "run", Function),
+            ("app.toml", "title = '你好'", "'你好'", String),
+            ("app.yaml", "title: 你好", "你好", String),
+            ("app.json", r#"{"title": "你好"}"#, "\"你好\"", String),
+        ] {
+            let hl = FileHighlights::build(path, source);
+            let spans = hl.highlight_line(Some(1), source, None, path);
+            assert_eq!(
+                spans
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<std::string::String>(),
+                source
+            );
+            assert!(
+                spans.iter().any(|s| s.text == token && s.kind == expected),
+                "{path}: {spans:?}"
+            );
+        }
+    }
+
     #[test]
     fn tree_sitter_highlights_rust_keywords_types_and_strings() {
         let src = "pub fn verify(tok: &str) -> bool {\n    // check\n    tok == \"ok\"\n}\n";
@@ -702,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn lua_fallback_highlights_keywords_and_comments() {
+    fn lua_highlights_keywords_and_comments() {
         let hl = FileHighlights::build("lua/rex_scope.lua", "local x = 1 -- note\n");
         let spans = hl.highlight_line(Some(1), "local x = 1 -- note", None, "lua/rex_scope.lua");
         assert!(spans.iter().any(|s| s.text == "local" && s.kind == TokenKind::Keyword));
