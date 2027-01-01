@@ -631,6 +631,21 @@ pub fn detect_repo(start_dir: &Path) -> Result<RepoContext> {
     })
 }
 
+// Seed only the disposable index. A one-tree merge against HEAD discards
+// staged changes while retaining stat data for unchanged files. Preserve the
+// index timestamp so Git still detects same-tick writes (racy Git).
+fn seed_snapshot_index(root: &Path, temp: &Path) -> Result<()> {
+    let index = run_cmd_capture("git", &["rev-parse", "--git-path", "index"], root, &[])?;
+    let mut source = fs::File::open(root.join(index.trim_end()))?;
+    let modified = source.metadata()?.modified()?;
+    let mut copy = fs::File::create_new(temp)?;
+    io::copy(&mut source, &mut copy)?;
+    copy.set_modified(modified)?;
+    drop(copy);
+    run_cmd_capture("git", &["read-tree", "-i", "-m", "HEAD"], root, &[("GIT_INDEX_FILE", temp)])?;
+    Ok(())
+}
+
 /// Captures an immutable snapshot of the current workspace state without modifying the
 /// real `.git/index` or working tree.
 ///
@@ -644,7 +659,8 @@ pub fn capture_snapshot(repo: &RepoContext) -> Result<String> {
             let tmp_index = tmp_dir.path().join("index");
             let envs = [("GIT_INDEX_FILE", tmp_index.as_path())];
 
-            if git_has_head(&repo.root) {
+            if git_has_head(&repo.root) && seed_snapshot_index(&repo.root, &tmp_index).is_err() {
+                let _ = fs::remove_file(&tmp_index);
                 run_cmd_capture("git", &["read-tree", "HEAD"], &repo.root, &envs)?;
             }
             run_cmd_capture("git", &["add", "-A"], &repo.root, &envs)?;
@@ -1867,6 +1883,8 @@ deleted file mode 100644
         assert_eq!(repo.default_branch.as_deref(), Some("main"));
         assert_eq!(repo.root, fs::canonicalize(root).unwrap());
 
+        fs::write(root.join("src/lib.rs"), "staged version").unwrap();
+        git(root, &["add", "src/lib.rs"]);
         // Modify tracked file + add untracked file + modify muted lockfile
         fs::write(
             root.join("src/lib.rs"),
@@ -1877,8 +1895,12 @@ deleted file mode 100644
         fs::write(root.join("Cargo.lock"), "# lockfile v2\n").unwrap();
 
         let status_before = git(root, &["status", "--porcelain"]);
+        let original_index = fs::read(root.join(".git/index")).unwrap();
         let snap1 = capture_snapshot(&repo).unwrap();
         assert_eq!(snap1.len(), 40);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), original_index);
+        assert_eq!(git(root, &["show", &format!("{snap1}:src/lib.rs")]).trim(),
+                   fs::read_to_string(root.join("src/lib.rs")).unwrap().trim());
         let status_after = git(root, &["status", "--porcelain"]);
         assert_eq!(
             status_before, status_after,
