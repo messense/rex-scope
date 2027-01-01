@@ -144,7 +144,7 @@ Use `n` and `N` to select an inline comment, then `Enter` to jump to its locatio
 | Category | Keys | Action |
 | --- | --- | --- |
 | Navigation | `j` / `k`, `Up` / `Down`, `gg`, `G` | Move cursor, jump to top or bottom |
-| Hierarchy and views | `Enter` / `l`, `h`, `f`, `1`, `2`, `3` | Expand or collapse, open file diff, switch view mode |
+| Hierarchy and views | `Enter` / `l`, `h` / `←` / `Backspace`, `f`, `1`, `2`, `3` | Expand or collapse, open file diff, switch view mode |
 | Diff display | `\|`, `e`, `E`, `u`, `[` / `]`, `z`, `M` | Unified or Split, expand gap or all context, unchanged symbols, previous or next visible file in rail order, toggle rail, toggle muted files |
 | Long lines | `w`, `H` / `L`, `0` | Toggle wrap, pan or scroll within an oversized wrapped line, reset |
 | Explore | `4`, `Ctrl+G`, `Ctrl+F`, `:`, `(` / `)`, `m`, `W`, `D`, `P` | All Files, worktree search, find in file, go to line, jump hunks, Markdown, checkouts, diff editor, PR |

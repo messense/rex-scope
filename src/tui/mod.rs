@@ -2706,7 +2706,7 @@ impl App {
                 self.clear_selection();
                 self.move_cursor(-1);
             }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => {
                 self.clear_selection();
                 self.handle_left();
             }

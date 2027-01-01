@@ -176,7 +176,7 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => tree.selected = 0,
             KeyCode::End | KeyCode::Char('G') => tree.selected = last,
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.open_tree_row(),
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => {
                 if let Some(row) = tree.rows.get(tree.selected) {
                     if row.directory && !tree.closed.contains(&row.path) {
                         self.open_tree_row();

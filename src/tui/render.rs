@@ -5410,7 +5410,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from(" j/k ↑/↓      Move   gg/G: Top/Bottom"),
             Line::from(" Shift+↑/↓ J  Multi-line range (Esc clears)"),
             Line::from(" Enter l →    Expand symbol / toggle folder"),
-            Line::from(" h ←          Collapse / jump to parent"),
+            Line::from(" h ← Backspace  Collapse / jump to parent"),
             Line::from(" f 1 2 3      FileDiff / Symbols / Sym / Full"),
             Line::from(" | e E        Unified↔Split / Gap / All ctx"),
             Line::from(" H / L / 0    Pan code left / right / reset"),
@@ -5439,7 +5439,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from("  j/k / ↑/↓       Move cursor        gg / G     Top / Bottom"),
             Line::from("  Shift+↑/↓ / J   Multi-line range selection (Esc clears range)"),
             Line::from("  Enter / l / →   Expand symbol in place / toggle folder / open file"),
-            Line::from("  h / ←           Collapse symbol or folder / jump to parent"),
+            Line::from("  h ← Backspace   Collapse symbol or folder / jump to parent"),
             Line::from("  f / 1 / 2 / 3   Open in Full Diff / Symbol Tree / SymDiff / FullDiff"),
             Line::from("  | / e / E       Unified↔Split diff / Expand gap / Toggle all context"),
             Line::from("  H / L / 0       Pan code left / right / reset"),
@@ -6084,6 +6084,25 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.overlay, Overlay::None);
         assert_eq!(app.current_diff_cursor_line(), Some(11));
+    }
+
+    #[test]
+    fn backspace_collapses_code_but_edits_an_open_comment() {
+        let (_tmp, mut app) = sample_app(120);
+        app.focus = Focus::Main;
+        let press = |key| KeyEvent::new(key, KeyModifiers::NONE);
+        app.handle_key(press(KeyCode::Enter));
+        app.handle_key(press(KeyCode::Down));
+        assert!(app.is_active_symbol_expanded());
+        app.handle_key(press(KeyCode::Char('c')));
+        app.handle_key(press(KeyCode::Char('x')));
+        app.handle_key(press(KeyCode::Backspace));
+        assert!(app.composer.as_ref().unwrap().body.is_empty());
+        assert!(app.is_active_symbol_expanded());
+        app.handle_key(press(KeyCode::Esc));
+        app.handle_key(press(KeyCode::Backspace));
+        assert!(!app.is_active_symbol_expanded());
+        assert_eq!(app.symbol_row_cursor, 0);
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {
