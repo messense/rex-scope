@@ -92,6 +92,11 @@ pub(super) struct Picker {
 }
 
 impl Picker {
+    pub(super) fn paste(&mut self, line: &str) {
+        self.query.push_str(line);
+        self.selected = 0;
+    }
+
     fn matches(&self) -> Vec<&Destination> {
         let query = self.query.to_lowercase();
         self.choices

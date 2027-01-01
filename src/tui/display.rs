@@ -114,9 +114,9 @@ impl App {
                 match self.display.drag.take() {
                     Some(Drag::Rail) => {}
                     Some(Drag::Text {
-                        start, left, click, ..
+                        start, end, left, click,
                     }) => {
-                        if start == position {
+                        if start == position || start == end {
                             if let Some(target) = click {
                                 self.display.wrap_offset = 0;
                                 self.dispatch_click_target(target);

@@ -32,7 +32,7 @@ use crate::vcs::{self, BranchInfo, CommitInfo, RepoContext};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
@@ -2238,6 +2238,42 @@ impl App {
         argv
     }
 
+    fn handle_paste(&mut self, mut text: String) {
+        text = text.replace("\r\n", "\n").replace('\r', "\n");
+        text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+        if let Some(comp) = self.composer.as_mut() {
+            comp.current_buffer_mut().push_str(&text);
+            comp.scroll = None;
+        } else if let Overlay::Preview { edit: Some(note), .. } = &mut self.overlay {
+            note.push_str(&text);
+        } else {
+            let line = text.lines().next().unwrap_or_default();
+            if let Some(search) = &mut self.repo_search {
+                search.paste(line, self.repo.clone());
+            } else if let Some(picker) = &mut self.checkout {
+                picker.paste(line);
+            } else if let Some(input) = &mut self.goto_line {
+                if line.bytes().all(|c| c.is_ascii_digit()) && input.len() + line.len() <= 10 {
+                    input.push_str(line);
+                    self.status_message = Some(format!("Go to line  :{input}▏"));
+                }
+            } else {
+                match &mut self.overlay {
+                    Overlay::QuickSearch(qs) => {
+                        qs.query.push_str(line);
+                        qs.selected = 0;
+                    }
+                    Overlay::BranchPicker { filter, selected, .. }
+                    | Overlay::CommitPicker { filter, selected, .. } => {
+                        filter.push_str(line);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
@@ -2760,8 +2796,7 @@ impl App {
                         self.submit_composer(true);
                     }
                     _ if modal_area.is_some_and(|r| !rect_contains(r, col, row)) => {
-                        self.composer = None;
-                        self.status_message = Some("Cancelled comment.".into());
+                        self.handle_composer_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
                     }
                     _ => {}
                 },
@@ -2786,7 +2821,9 @@ impl App {
                 MouseEventKind::ScrollDown => self.scroll_overlay(1),
                 MouseEventKind::Down(MouseButton::Left) => match hit {
                     Some(ClickTarget::OverlayItem(idx)) => self.activate_overlay_item(idx),
-                    Some(ClickTarget::SendAllPending) => {
+                    Some(ClickTarget::SendAllPending)
+                        if matches!(self.overlay, Overlay::Threads { .. })
+                            && modal_area.is_some_and(|r| rect_contains(r, col, row)) => {
                         self.overlay = Overlay::None;
                         self.dispatch_pending_threads(true);
                     }
@@ -7862,6 +7899,7 @@ impl<'a> TerminalSuspendGuard<'a> {
         *raw_mode_active = false;
         let _ = execute!(
             terminal.backend_mut(),
+            DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen
         );
@@ -7882,7 +7920,8 @@ impl Drop for TerminalSuspendGuard<'_> {
         let _ = execute!(
             self.terminal.backend_mut(),
             EnterAlternateScreen,
-            EnableMouseCapture
+            EnableMouseCapture,
+            EnableBracketedPaste
         );
         let _ = self.terminal.hide_cursor();
         let _ = self.terminal.clear();
@@ -8005,7 +8044,7 @@ pub fn run_tui(
     app.refresh_theme(true);
 
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)
         .context("failed to enter alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).context("failed to initialize ratatui terminal")?;
@@ -8099,6 +8138,7 @@ pub fn run_tui(
                     continue;
                 }
                 match event::read()? {
+                    Event::Paste(text) => app.handle_paste(text),
                     Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                     Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
                         app.handle_mouse(mouse)
@@ -8141,6 +8181,7 @@ pub fn run_tui(
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),
+        DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen
     );

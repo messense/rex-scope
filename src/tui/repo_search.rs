@@ -101,6 +101,11 @@ fn search(
 }
 
 impl RepoSearch {
+    pub(super) fn paste(&mut self, line: &str, repo: RepoContext) {
+        self.query.push_str(line);
+        self.restart(repo);
+    }
+
     fn restart(&mut self, repo: RepoContext) {
         self.job = None;
         self.selected = 0;

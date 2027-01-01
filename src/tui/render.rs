@@ -137,6 +137,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         search.draw(frame, area, app);
     }
 
+    if app.composer.is_some() || app.overlay != Overlay::None {
+        app.hit_map.borrow_mut().regions.clear();
+    }
+
     if let Some(comp) = &app.composer {
         draw_composer_modal(frame, area, app, comp);
     }
@@ -5923,6 +5927,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pasted_review_text_never_triggers_shortcuts() {
+        let (_tmp, mut app) = sample_app(100);
+        app.state.threads[0].status = ThreadStatus::Draft;
+        app.handle_paste("yS".into());
+        app.open_preview();
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        app.handle_paste("check\r\nySend".into());
+        assert!(matches!(app.overlay, Overlay::Preview { edit: Some(ref body), .. } if body == "check\nySend"));
+        render_to_string(&app, 100, 28);
+        app.handle_mouse(click_left(1, 0));
+        assert_eq!(app.state.threads[0].status, ThreadStatus::Draft);
+        assert!(crate::rex::TEST_CLIPBOARD.take().is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.handle_paste("test\rS".into());
+        render_to_string(&app, 100, 28);
+        app.handle_mouse(click_left(1, 0));
+        app.handle_key(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE));
+        assert_eq!(app.composer.unwrap().body, "test\nS");
+    }
+
     fn render_to_string(app: &App, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -6378,6 +6403,10 @@ mod tests {
         let end = (last.area.y, last.area.right() - 1);
         assert_eq!(select(&rows, end, start, false, None), &text[1..]);
         let cursor = app.diff_cursor;
+        app.handle_mouse(click_left(start.1, start.0));
+        app.handle_mouse(release_left(start.1 + 1, start.0));
+        assert!(crate::rex::TEST_CLIPBOARD.take().is_empty());
+        app.diff_cursor = cursor;
         app.handle_mouse(click_left(start.1, start.0));
         app.handle_mouse(drag_left(end.1, end.0));
         render_to_string(&app, 120, 32);
