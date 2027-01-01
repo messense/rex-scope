@@ -3772,7 +3772,7 @@ impl App {
             }
             SearchMode::Find | SearchMode::Content => {
                 let matches =
-                    self.content_search_matches(&qs);
+                    self.content_search_matches(qs);
                 let Some(chosen) = matches.get(idx).cloned() else {
                     self.overlay = Overlay::None;
                     return;
