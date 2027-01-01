@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.2
+
+- Navigate symbols and highlight CUDA code in `.cu` and `.cuh` files.
+- Open large reviews faster across all diff scopes. The viewer processes files in parallel, reuses unchanged symbols on refresh, and defers reading files without symbol support when possible.
+- Reduce idle CPU usage by redrawing only on events. Reading files and writing Git-ignored build outputs no longer trigger full reloads.
+- Use less memory when scrolling through large additions and deletions, reviewing notebooks with embedded output, and searching with Quick Open.
+
 ## 1.0.1
 
 - Navigate symbols and highlight code in 15 more languages, including HCL, C, C++, Java, C#, Swift, Kotlin, Lua, PHP, Ruby, Bash, Zig, TOML, YAML, and JSON.
