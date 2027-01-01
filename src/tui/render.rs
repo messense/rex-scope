@@ -5918,19 +5918,44 @@ mod tests {
             let rows: Vec<_> = screen.lines().collect();
             let i = rows.iter().position(|row| row.contains("fix · L12")).unwrap_or_else(|| panic!("{screen}"));
             assert!(rows[i - 1].contains('}'), "{screen}");
-            assert!(rows[i + 1].contains("│ a") && rows[i + 2].contains("│ b▏"), "{screen}");
+            assert!(rows[i + 1].contains("│ a") && rows[i + 2].contains("│ b"), "{screen}");
         }
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.position_diff_cursor_at_line(10);
         app.handle_key(press('U'));
         assert_eq!(app.current_diff_cursor_line(), Some(12));
-        assert!(render_to_string(&app, 120, 14).contains("│ b▏"));
+        assert!(render_to_string(&app, 120, 14).contains("│ b"));
         let save = find_hit_rect(&app, |t| matches!(t, ClickTarget::ComposerAddDraft));
         app.handle_mouse(click_left(save.x + 1, save.y));
         assert!(app.composer.is_none());
         let draft = app.state.threads.last().unwrap();
         assert_eq!(draft.body, "a\nb");
         assert_eq!(draft.anchor.start_line, 12);
+    }
+
+    #[test]
+    fn composer_reserves_four_input_rows_and_positions_the_terminal_cursor() {
+        let (_tmp, mut app) = sample_app(88);
+        app.focus = Focus::Main;
+        app.view_mode = ViewMode::FullFileDiff;
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        let mut terminal = Terminal::new(TestBackend::new(88, 25)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let area = app.hit_map.borrow().overlay_modal_area.unwrap();
+        assert_eq!(area.height, 6);
+        let x = area.x + 2;
+        let y = area.y + 1;
+        terminal.backend_mut().assert_cursor_position((x, y));
+        for (text, col, row) in [
+            ("界 ".to_owned(), 3, 0),
+            ("first\n界".to_owned(), 2, 1),
+            ("x".repeat(usize::from(area.width - 3)), 0, 1),
+        ] {
+            app.composer.as_mut().unwrap().body = text;
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            terminal.backend_mut().assert_cursor_position((x + col, y + row));
+            assert_eq!(app.hit_map.borrow().overlay_modal_area, Some(area));
+        }
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {
@@ -6161,9 +6186,9 @@ mod tests {
         let code = rows.iter().position(|row| row.contains("constant_time_eq")).unwrap();
         assert_eq!(composer_screen.matches("constant_time_eq").count(), 1);
         assert!(rows[code + 1].contains("question · L11"), "{composer_screen}");
-        assert!(rows[code + 2].contains("Why this secret?▏"));
-        assert!(rows[code + 3].contains("Enter Save") && rows[code + 3].contains("Enter Send"));
-        assert!(rows[code + 4].contains("[T1]"));
+        assert!(rows[code + 2].contains("Why this secret?"));
+        assert!(rows[code + 6].contains("Enter Save") && rows[code + 6].contains("Enter Send"));
+        assert!(rows[code + 7].contains("[T1]"));
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.composer.is_none());
@@ -7192,7 +7217,7 @@ mod tests {
         let rows: Vec<_> = comp_screen.lines().collect();
         let field = rows.iter().position(|row| row.contains("fix · L10–12")).unwrap();
         assert!(rows[field - 1].contains("12"), "{comp_screen}");
-        assert!(rows[field + 1].contains("Check whole verify_token body.▏"));
+        assert!(rows[field + 1].contains("Check whole verify_token body."));
         assert!(!comp_screen.contains("[c: Comment]"));
 
         // Submit with Enter -> saved as Draft (NOT sent yet).
@@ -8580,12 +8605,12 @@ while True:
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
 
-        // Across wide (130x28), medium (100x20), and narrow (76x18), auto-scroll MUST show `END-10▏`!
+        // Across wide (130x28), medium (100x20), and narrow (76x18), auto-scroll MUST show `END-10`!
         for (w, h) in [(130u16, 28u16), (100, 20), (76, 18)] {
             let screen = render_to_string(&app, w, h);
             assert!(
-                screen.contains("END-10▏"),
-                "composer at {w}x{h} must auto-scroll to keep tail `END-10▏` visible:\n{screen}"
+                screen.contains("END-10"),
+                "composer at {w}x{h} must auto-scroll to keep tail `END-10` visible:\n{screen}"
             );
         }
 
@@ -8598,9 +8623,9 @@ while True:
         app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         let top_screen = render_to_string(&app, 100, 20);
         assert!(top_screen.contains("SEG-01"), "Home must scroll to top:\n{top_screen}");
-        assert!(!top_screen.contains("END-10▏"), "\n{top_screen}");
+        assert!(!top_screen.contains("END-10"), "\n{top_screen}");
 
-        // Scroll down via mouse wheel and End -> returns to `END-10▏`!
+        // Scroll down via mouse wheel and End -> returns to `END-10`!
         let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::ScrollDown,
@@ -8612,7 +8637,7 @@ while True:
 
         app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         let bot_screen = render_to_string(&app, 100, 20);
-        assert!(bot_screen.contains("END-10▏"), "End must snap back to tail:\n{bot_screen}");
+        assert!(bot_screen.contains("END-10"), "End must snap back to tail:\n{bot_screen}");
 
         // Esc cancels without saving or mutating review threads.
         let threads_before = app.state.threads.len();
