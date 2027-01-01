@@ -4531,6 +4531,7 @@ fn draw_quick_search_overlay(
         SearchMode::Files => {
             " Quick Open [Tab: Content  Enter/click: open  Esc: close] "
         }
+        SearchMode::Find => " Find in File [Enter: jump  Esc: close] ",
         SearchMode::Content => {
             " Search Changed Files [Tab: Files  Alt+C: Aa  Alt+D: Changed only  Enter/click: jump  Esc: close] "
         }
@@ -4558,8 +4559,8 @@ fn draw_quick_search_overlay(
     } else {
         Vec::new()
     };
-    let content_matches = if qs.mode == SearchMode::Content {
-        app.content_search_matches(&qs.query, qs.case_sensitive, qs.changed_only)
+    let content_matches = if qs.mode != SearchMode::Files {
+        app.content_search_matches(qs)
     } else {
         Vec::new()
     };
@@ -4588,7 +4589,7 @@ fn draw_quick_search_overlay(
     } else {
         Style::default().fg(t.text_muted)
     };
-    let content_style = if qs.mode == SearchMode::Content {
+    let content_style = if qs.mode != SearchMode::Files {
         chip_accent_style(t)
     } else {
         Style::default().fg(t.text_muted)
@@ -4600,13 +4601,13 @@ fn draw_quick_search_overlay(
     );
     push_tab(" ".into(), Style::default(), None);
     push_tab(
-        "[Content]".into(),
+        if qs.mode == SearchMode::Find { "[This file]" } else { "[Content]" }.into(),
         content_style,
         Some(ClickTarget::QuickSearchSetMode(SearchMode::Content)),
     );
     push_tab(" (Tab)".into(), Style::default().fg(t.text_muted), None);
 
-    if qs.mode == SearchMode::Content {
+    if qs.mode != SearchMode::Files {
         push_tab("  ".into(), Style::default(), None);
         let aa_style = if qs.case_sensitive {
             chip_primary_style(t)
@@ -4658,6 +4659,7 @@ fn draw_quick_search_overlay(
     // Row 1: Query input.
     let placeholder = match qs.mode {
         SearchMode::Files => "(type file path or symbol name)",
+        SearchMode::Find => "(type text to find in this file)",
         SearchMode::Content => "(type text to search in changed files)",
     };
     let input_line = Line::from(vec![
@@ -4733,7 +4735,7 @@ fn draw_quick_search_overlay(
             }
             frame.render_widget(List::new(items), list_area);
         }
-        SearchMode::Content => {
+        SearchMode::Content | SearchMode::Find => {
             if qs.query.trim().is_empty() {
                 frame.render_widget(
                     Paragraph::new(" Type a query to search across changed files.")
@@ -5546,6 +5548,25 @@ mod tests {
         app.file_highlights_cache.clear();
         app.ensure_active_file_cached();
         (tmp, app)
+    }
+
+    #[test]
+    fn navigate_by_line_hunk_and_file_search() {
+        let (_tmp, mut app) = sample_app(130);
+        for ch in ":11".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.current_diff_cursor_line(), Some(11));
+        app.handle_key(KeyEvent::new(KeyCode::Char('('), KeyModifiers::NONE));
+        assert!(matches!(app.diff_rows()[app.diff_cursor], DiffRow::HunkHeader { .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(render_to_string(&app, 100, 30).contains("Find in File"));
+        for ch in "constant_time".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.current_diff_cursor_line(), Some(11));
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {

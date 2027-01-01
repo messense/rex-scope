@@ -109,6 +109,7 @@ pub enum ScopeMenuItem {
 pub enum SearchMode {
     Files,
     Content,
+    Find,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -599,6 +600,7 @@ pub struct App {
     pub rex: Option<RexClient>,
     pub linked_agent_label: Option<String>,
     pub pending_paste_submit: Option<PendingPasteSubmit>,
+    goto_line: Option<String>,
     pub pending_editor_launch: Option<EditorLaunchRequest>,
     pub theme: Theme,
     pub raw_mode_active: bool,
@@ -705,6 +707,7 @@ impl App {
             rex,
             linked_agent_label: None,
             pending_paste_submit: None,
+            goto_line: None,
             pending_editor_launch: None,
             theme: Theme::ansi_fallback(),
             raw_mode_active: false,
@@ -2289,6 +2292,29 @@ impl App {
             Overlay::None => {}
         }
 
+        if let Some(mut input) = self.goto_line.take() {
+            match key.code {
+                KeyCode::Esc => { self.status_message = None; return; }
+                KeyCode::Enter => {
+                    if let Ok(line @ 1..) = input.parse::<u32>() {
+                        self.open_in_full_file_at(line);
+                        if self.current_diff_cursor_line() != Some(line) {
+                            self.status_message = Some(format!("Line {line} is outside this file."));
+                        }
+                    } else {
+                        self.status_message = Some("Enter a positive line number.".into());
+                    }
+                    return;
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() && input.len() < 10 => input.push(c),
+                KeyCode::Backspace => { input.pop(); }
+                _ => {}
+            }
+            self.status_message = Some(format!("Go to line  :{input}▏"));
+            self.goto_line = Some(input);
+            return;
+        }
+
         if self.pending_g {
             self.pending_g = false;
             match key.code {
@@ -2405,6 +2431,15 @@ impl App {
             KeyCode::Char('?') => {
                 self.overlay = Overlay::Help { scroll: 0 };
             }
+            KeyCode::Char(':') => {
+                self.goto_line = Some(String::new());
+                self.status_message = Some("Go to line  :▏".into());
+            }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_quick_search(SearchMode::Find);
+            }
+            KeyCode::Char(')') => self.jump_hunk(true),
+            KeyCode::Char('(') => self.jump_hunk(false),
             KeyCode::Char('/') => {
                 self.open_quick_search(SearchMode::Content);
             }
@@ -3091,8 +3126,8 @@ impl App {
             Overlay::QuickSearch(mut qs) => {
                 let len = match qs.mode {
                     SearchMode::Files => self.quick_file_hits(&qs.query).len(),
-                    SearchMode::Content => self
-                        .content_search_matches(&qs.query, qs.case_sensitive, qs.changed_only)
+                    SearchMode::Find | SearchMode::Content => self
+                        .content_search_matches(&qs)
                         .len(),
                 };
                 if len > 0 {
@@ -3372,11 +3407,10 @@ impl App {
 
     pub fn content_search_matches(
         &self,
-        query: &str,
-        case_sensitive: bool,
-        changed_only: bool,
+        qs: &QuickSearchState,
     ) -> Vec<ContentMatch> {
-        let needle = query.trim();
+        let case_sensitive = qs.case_sensitive;
+        let needle = qs.query.trim();
         if needle.is_empty() {
             return Vec::new();
         }
@@ -3395,10 +3429,14 @@ impl App {
 
         let mut out = Vec::new();
         for (file_idx, file) in self.diffs.iter().enumerate() {
-            if file.binary || self.transient_paths.contains(&file.path) {
+            let excluded = match qs.mode {
+                SearchMode::Find => file_idx != self.active_file_idx,
+                _ => self.transient_paths.contains(&file.path),
+            };
+            if file.binary || excluded {
                 continue;
             }
-            if changed_only {
+            if qs.changed_only {
                 for hunk in &file.hunks {
                     for line in &hunk.lines {
                         if !matches!(line.kind, DiffLineKind::Add | DiffLineKind::Delete) {
@@ -3592,9 +3630,9 @@ impl App {
                     }
                 }
             }
-            SearchMode::Content => {
+            SearchMode::Find | SearchMode::Content => {
                 let matches =
-                    self.content_search_matches(&qs.query, qs.case_sensitive, qs.changed_only);
+                    self.content_search_matches(&qs);
                 let Some(chosen) = matches.get(idx).cloned() else {
                     self.overlay = Overlay::None;
                     return;
@@ -3669,8 +3707,8 @@ impl App {
         }
         let result_len = || match qs.mode {
             SearchMode::Files => self.quick_file_hits(&qs.query).len(),
-            SearchMode::Content => self
-                .content_search_matches(&qs.query, qs.case_sensitive, qs.changed_only)
+            SearchMode::Find | SearchMode::Content => self
+                .content_search_matches(&qs)
                 .len(),
         };
 
@@ -3681,7 +3719,7 @@ impl App {
             KeyCode::Tab => {
                 qs.mode = match qs.mode {
                     SearchMode::Files => SearchMode::Content,
-                    SearchMode::Content => {
+                    SearchMode::Find | SearchMode::Content => {
                         self.ensure_repo_files_cached();
                         SearchMode::Files
                     }
@@ -4846,6 +4884,33 @@ impl App {
                 }
             }
         }
+    }
+
+    fn jump_hunk(&mut self, forward: bool) {
+        let from_diff = self.view_mode == ViewMode::FullFileDiff;
+        self.clear_selection();
+        self.view_mode = ViewMode::FullFileDiff;
+        self.focus = Focus::Main;
+        let positions: Vec<_> = if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
+            self.split_diff_rows().iter().enumerate().filter_map(|(i, row)| {
+                matches!(row, SplitRow::Full(DiffRow::HunkHeader { .. })).then_some(i)
+            }).collect()
+        } else {
+            self.diff_rows().iter().enumerate().filter_map(|(i, row)| {
+                matches!(row, DiffRow::HunkHeader { .. }).then_some(i)
+            }).collect()
+        };
+        if positions.is_empty() {
+            self.status_message = Some("No hunks in this file.".into());
+            return;
+        }
+        self.diff_cursor = if from_diff {
+            next_wrapping_pos(&positions, self.diff_cursor, forward)
+        } else if forward {
+            positions[0]
+        } else {
+            positions[positions.len() - 1]
+        };
     }
 
     fn jump_thread(&mut self, forward: bool) {
