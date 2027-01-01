@@ -13,6 +13,7 @@ pub(super) struct DisplayState {
     rail_width: Option<u16>,
     pub(super) drag: Option<Drag>,
     pub(super) wrap: bool,
+    pub(super) wrap_offset: usize,
 }
 
 impl DisplayState {
@@ -36,6 +37,17 @@ fn max_width(width: u16) -> u16 {
 }
 
 impl App {
+    pub(super) fn scroll_wrapped_line(&mut self, delta: isize) -> bool {
+        if !self.display.wrap {
+            return false;
+        }
+        let old = self.display.wrap_offset;
+        self.display.wrap_offset = old
+            .saturating_add_signed(delta)
+            .min(old + self.hit_map.borrow().wrap_extra);
+        old != self.display.wrap_offset
+    }
+
     pub(super) fn resize_rail(&mut self, delta: i16) {
         let width = self
             .display
@@ -53,6 +65,7 @@ impl App {
                     mouse.column.saturating_add(1) == r.right()
                         && (r.y..r.bottom()).contains(&mouse.row)
                 }) {
+                    self.display.wrap_offset = 0;
                     self.display.drag = Some(Drag::Rail);
                     return true;
                 }
@@ -70,6 +83,7 @@ impl App {
                     });
                     return true;
                 }
+                self.display.wrap_offset = 0;
                 false
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -95,6 +109,7 @@ impl App {
                     }) => {
                         if start == position {
                             if let Some(target) = click {
+                                self.display.wrap_offset = 0;
                                 self.dispatch_click_target(target);
                             }
                         } else {
@@ -251,6 +266,7 @@ pub(super) fn wrap_spans(
     spans: Vec<Span<'static>>,
     width: usize,
     limit: usize,
+    mut skip: usize,
 ) -> Vec<Vec<Span<'static>>> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
@@ -263,19 +279,27 @@ pub(super) fn wrap_spans(
                 if !fragment.is_empty() {
                     row.push(Span::styled(std::mem::take(&mut fragment), span.style));
                 }
-                rows.push(std::mem::take(&mut row));
-                if rows.len() == limit {
-                    return rows;
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    rows.push(std::mem::take(&mut row));
+                    if rows.len() == limit {
+                        return rows;
+                    }
                 }
                 col = 0;
             }
-            fragment.push_str(g.symbol);
+            if skip == 0 {
+                fragment.push_str(g.symbol);
+            }
             col += cells;
         }
         if !fragment.is_empty() {
             row.push(Span::styled(fragment, span.style));
         }
     }
-    rows.push(row);
+    if skip == 0 {
+        rows.push(row);
+    }
     rows
 }

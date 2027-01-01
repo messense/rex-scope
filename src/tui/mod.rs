@@ -548,6 +548,7 @@ pub struct UiHitMap {
     pub brief_max_scroll: usize,
     pub max_code_offset: usize,
     pub preview_max_scroll: usize,
+    wrap_extra: usize,
     code_rows: Vec<display::CodeRow>,
     pub composer_max_scroll: usize,
     pub overlay_modal_area: Option<Rect>,
@@ -561,6 +562,7 @@ impl UiHitMap {
         self.brief_area = None;
         self.brief_max_scroll = 0;
         self.max_code_offset = 0;
+        self.wrap_extra = 0;
         self.code_rows.clear();
         self.composer_max_scroll = 0;
         self.overlay_modal_area = None;
@@ -1249,6 +1251,7 @@ impl App {
     }
 
     pub fn on_resize(&mut self, width: u16) {
+        self.display.wrap_offset = 0;
         self.last_width = width;
         self.pr.resize(width, &self.theme);
         if !self.is_rail_visible(width) && self.focus == Focus::FileRail {
@@ -2236,6 +2239,9 @@ impl App {
         }
 
         self.display.drag = None;
+        if !matches!(key.code, KeyCode::Char('H' | 'L')) {
+            self.display.wrap_offset = 0;
+        }
 
         // Ctrl+C quits immediately (non-explicit quit -> does NOT clear OSC 7577 resume).
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -2489,10 +2495,13 @@ impl App {
             }
             KeyCode::Char('<') => self.resize_rail(-4),
             KeyCode::Char('>') => self.resize_rail(4),
+            KeyCode::Char('H' | 'L') if self.display.wrap => {
+                self.scroll_wrapped_line(if key.code == KeyCode::Char('H') { -8 } else { 8 });
+            }
             KeyCode::Char('H') => {
                 self.code_offset = self.code_offset.saturating_sub(8);
             }
-            KeyCode::Char('L') if !self.display.wrap => {
+            KeyCode::Char('L') => {
                 let limit = self.hit_map.borrow().max_code_offset;
                 if self.code_offset < limit {
                     self.code_offset = (self.code_offset + 8).min(limit);
@@ -3155,6 +3164,10 @@ impl App {
     }
 
     fn scroll_main(&mut self, delta: isize) {
+        if self.scroll_wrapped_line(delta) {
+            return;
+        }
+        self.display.wrap_offset = 0;
         match self.view_mode {
             ViewMode::SymbolTree => {
                 let len = self.symbol_tree_rows().len();
@@ -6832,6 +6845,7 @@ impl App {
     }
 
     pub fn reload_all(&mut self, harvest_replies: bool) {
+        self.display.wrap_offset = 0;
         self.progress.take();
         let prev_path = self.active_file().map(|f| f.path.clone());
         let prev_symbol_id = self.active_symbol().map(|s| s.id.clone());

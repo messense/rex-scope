@@ -2955,7 +2955,7 @@ fn render_unified_code_line(
     let styled = highlight_code_line(app, file_path, kind, new_line, text, emphasis);
     let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
     let code_area = Rect::new(area.x + gutter_chars as u16, row_y, code_budget as u16, limit as u16);
-    let mut rows = code_rows(app, spans, code_spans, code_area, base_bg, false);
+    let mut rows = code_rows(app, spans, code_spans, code_area, base_bg, false, selected);
     if let Some((comment_target, explain_target)) = chips {
         let chip_x = area.x.saturating_add((gutter_chars + code_budget) as u16);
         push_inline_action_chips(
@@ -3082,7 +3082,7 @@ fn render_split_side(
         Span::styled(format!("{sigil} "), sigil_style),
     ];
     let code_area = Rect::new(area.x + gutter_w as u16, area.y, code_w as u16, area.height);
-    code_rows(app, spans, code_spans, code_area, base_bg, is_left)
+    code_rows(app, spans, code_spans, code_area, base_bg, is_left, selected)
 }
 
 fn code_rows(
@@ -3092,6 +3092,7 @@ fn code_rows(
     area: Rect,
     base_bg: Option<Color>,
     left: bool,
+    selected: bool,
 ) -> Vec<Vec<Span<'static>>> {
     let width = area.width as usize;
     let height = area.height as usize;
@@ -3111,7 +3112,14 @@ fn code_rows(
         return vec![spans];
     }
 
-    let mut rows = wrap_spans(code_spans, width, height);
+    let skip = if selected { app.display.wrap_offset } else { 0 };
+    let ahead = if selected { height.min(8) } else { 0 };
+    let mut rows = wrap_spans(code_spans, width, height + ahead, skip);
+    if rows.len() > height {
+        let mut map = app.hit_map.borrow_mut();
+        map.wrap_extra = map.wrap_extra.max(rows.len() - height);
+        rows.truncate(height);
+    }
     for (i, row) in rows.iter_mut().enumerate() {
         let text: String = row.iter().map(|s| s.content.as_ref()).collect();
         let padding = width.saturating_sub(text.width());
@@ -3150,7 +3158,8 @@ fn highlight_code_line(
         // Include one pan step beyond the viewport so the scroll limit can
         // advance without measuring or styling an entire embedded output.
         let limit = if app.display.wrap {
-            app.last_width as usize * app.hit_map.borrow().main_area.map_or(1, |r| r.height as usize)
+            let viewport = app.hit_map.borrow().main_area.map_or(1, |r| r.height as usize);
+            app.last_width as usize * (viewport + app.display.wrap_offset + 8)
         } else {
             app.code_offset + app.last_width as usize + 8
         };
@@ -3862,7 +3871,9 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let label_style = Style::default().fg(t.text_dim);
     let mut remaining = usize::from(area.width).saturating_sub(" ? help".width());
     let mut spans = vec![Span::raw(" ")];
-    let pan_hint = if app.display.wrap {
+    let pan_hint = if app.display.wrap_offset > 0 || app.hit_map.borrow().wrap_extra > 0 {
+        Some(("H/L", "scroll line"))
+    } else if app.display.wrap {
         Some(("w", "unwrap"))
     } else if app.code_offset > 0 {
         Some(("H/L", "pan (0 reset)"))
@@ -6349,6 +6360,39 @@ mod tests {
         let map = app.hit_map.borrow();
         let clipped = map.code_rows.iter().find(|r| r.text.starts_with("a界")).unwrap();
         assert!(!clipped.text.contains('…'));
+    }
+
+    #[test]
+    fn wrapped_rows_taller_than_the_screen_scroll_in_place() {
+        for (width, layout) in [(60, DiffLayout::Unified), (120, DiffLayout::Split)] {
+            let (_tmp, mut app) = sample_app(width);
+            app.view_mode = ViewMode::FullFileDiff;
+            app.diff_layout = layout;
+            app.focus = Focus::Main;
+            app.state.brief = None;
+            app.state.threads.clear();
+            app.diffs[0].hunks[0].lines[2].text = format!("BEGIN{}Z", "x".repeat(17_000));
+            app.diff_cursor = if layout == DiffLayout::Unified {
+                app.diff_rows().iter().position(|r| matches!(r,
+                    DiffRow::Line { text, .. } if text.starts_with("BEGIN"))).unwrap()
+            } else {
+                app.split_diff_rows().iter().position(|r| matches!(r,
+                    SplitRow::Pair { right: Some(s), .. } if s.text.starts_with("BEGIN"))).unwrap()
+            };
+            let cursor = app.diff_cursor;
+            app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+            let first = render_to_string(&app, width, 22);
+            assert!(first.contains("BEGIN") && first.contains("H/L scroll line"), "{first}");
+            while app.hit_map.borrow().wrap_extra > 0 {
+                app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+                render_to_string(&app, width, 22);
+                assert!(app.display.wrap_offset < 1_000);
+            }
+            assert_eq!(app.diff_cursor, cursor);
+            assert!(app.hit_map.borrow().code_rows.iter().any(|row| row.text.ends_with('Z')));
+            app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+            assert_eq!(render_to_string(&app, width, 22), first);
+        }
     }
 
     #[test]
