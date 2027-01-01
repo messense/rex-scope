@@ -129,6 +129,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         draw_footer(frame, root[3], app);
     }
 
+    if let Some(picker) = &app.checkout {
+        picker.draw(frame, area, app);
+    }
+
     if let Some(search) = &app.repo_search {
         search.draw(frame, area, app);
     }

@@ -507,7 +507,7 @@ fn run_cmd_capture(program: &str, args: &[&str], cwd: &Path, envs: &[(&str, &Pat
         .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
 }
 
-fn run_cmd_raw(program: &str, args: &[&str], cwd: &Path) -> Result<Vec<u8>> {
+pub(crate) fn run_cmd_raw(program: &str, args: &[&str], cwd: &Path) -> Result<Vec<u8>> {
     let output = Command::new(program)
         .args(args)
         .current_dir(cwd)

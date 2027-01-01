@@ -2,6 +2,7 @@ mod pr;
 pub mod render;
 mod display;
 mod browse;
+mod checkout;
 mod markdown;
 mod repo_search;
 mod watch;
@@ -652,6 +653,8 @@ pub struct App {
     pub file_lines_cache: HashMap<String, Vec<String>>,
     pub file_highlights_cache: HashMap<String, FileHighlights>,
     browse: browse::Browser,
+    checkout: Option<checkout::Picker>,
+    pending_checkout: Option<std::path::PathBuf>,
     preview: Option<markdown::Preview>,
     repo_search: Option<repo_search::RepoSearch>,
     pub repo_files_cache: Option<Vec<String>>,
@@ -765,6 +768,8 @@ impl App {
             file_lines_cache: HashMap::new(),
             file_highlights_cache: HashMap::new(),
             browse: browse::Browser::default(),
+            checkout: None,
+            pending_checkout: None,
             preview: None,
             repo_search: None,
             repo_files_cache: None,
@@ -2254,6 +2259,11 @@ impl App {
             return;
         }
 
+        if self.checkout.is_some() {
+            self.checkout_key(key);
+            return;
+        }
+
         if self.repo_search.is_some() {
             self.repo_search_key(key);
             return;
@@ -2551,6 +2561,7 @@ impl App {
             KeyCode::Char('v') => {
                 self.open_scope_menu();
             }
+            KeyCode::Char('W') => self.show_checkouts(),
             KeyCode::Char('B') => {
                 self.open_branch_picker();
             }
@@ -2756,6 +2767,11 @@ impl App {
                 },
                 _ => {}
             }
+            return;
+        }
+
+        if self.checkout.is_some() {
+            self.checkout_mouse(mouse, modal_area);
             return;
         }
 
@@ -7907,12 +7923,12 @@ fn run_editor_request(
     }
 }
 
-pub fn run_tui(
+fn prepare_app(
     repo: RepoContext,
     store: Option<Store>,
     mut state: ReviewState,
     launch: LaunchOptions,
-) -> Result<()> {
+) -> Result<App> {
     let rex = store.as_ref().and_then(|_| crate::rex::detect());
 
     let mut state_dirty = false;
@@ -7959,11 +7975,22 @@ pub fn run_tui(
     }
 
     let (init_cols, _) = crossterm::terminal::size().unwrap_or((100, 30));
-    let mut app = App::from_view(repo.clone(), store, state, diffs, rex, init_cols, &launch);
+    let mut app = App::from_view(repo, store, state, diffs, rex, init_cols, &launch);
     if let Some(msg) = fallback_notice {
         app.status_message = Some(msg);
     }
 
+    Ok(app)
+}
+
+pub fn run_tui(
+    repo: RepoContext,
+    store: Option<Store>,
+    state: ReviewState,
+    launch: LaunchOptions,
+) -> Result<()> {
+    let mut app = prepare_app(repo, store, state, launch)?;
+    let mut memory = HashMap::new();
     let osc7577_token = app
         .store
         .as_ref()
@@ -7971,8 +7998,7 @@ pub fn run_tui(
         .filter(|s| !s.is_empty());
 
     let state_dir = app.store.as_ref().and_then(|_| Store::default_dir().ok());
-    let _watcher_guard = start_fs_watcher(&repo, state_dir.as_deref());
-    let watcher_rx = _watcher_guard.as_ref().map(|(_, rx)| rx);
+    let mut watcher = start_fs_watcher(&app.repo, state_dir.as_deref());
 
     enable_raw_mode().context("failed to enable raw terminal mode")?;
     app.raw_mode_active = true;
@@ -7985,26 +8011,12 @@ pub fn run_tui(
     let mut terminal = Terminal::new(backend).context("failed to initialize ratatui terminal")?;
 
     let mut last_osc7501 = String::new();
-    let mut last_resume_file: Option<String> = None;
+    let mut last_resume_file: Option<Option<String>> = None;
     let mut last_outer_title = String::new();
     let mut last_tab_title = String::new();
     let mut last_viewer_file: Option<String> = None;
 
     let run_result = (|| -> Result<()> {
-        if let Some(ref token) = osc7577_token {
-            let argv = app.build_osc7577_argv();
-            if let Ok(seq) = encode_osc7577_resume(
-                std::process::id(),
-                unix_now(),
-                &argv,
-                Some(&app.state.repo_root),
-                token,
-            ) {
-                emit_raw_osc(&seq);
-                last_resume_file = app.active_file().map(|f| f.path.clone());
-            }
-        }
-
         loop {
             let osc7501 = encode_osc7501(&app.build_osc7501_report());
             if osc7501 != last_osc7501 {
@@ -8037,7 +8049,7 @@ pub fn run_tui(
                 last_viewer_file = cur_file.clone();
             }
 
-            if cur_file != last_resume_file
+            if Some(&cur_file) != last_resume_file.as_ref()
                 && let Some(ref token) = osc7577_token
             {
                 let argv = app.build_osc7577_argv();
@@ -8050,7 +8062,7 @@ pub fn run_tui(
                 ) {
                     emit_raw_osc(&seq);
                 }
-                last_resume_file = cur_file;
+                last_resume_file = Some(cur_file);
             }
 
             terminal.draw(|frame| {
@@ -8061,6 +8073,7 @@ pub fn run_tui(
                 break;
             }
 
+            let watcher_rx = watcher.as_ref().map(|(_, rx)| rx);
             loop {
                 if let Some(rx) = watcher_rx {
                     let mut saw_repo = false;
@@ -8096,6 +8109,20 @@ pub fn run_tui(
                 break;
             }
 
+            if let Some(path) = app.pending_checkout.take() {
+                match app.switch_checkout(&path, &mut memory) {
+                    Ok(()) => {
+                        watcher = start_fs_watcher(&app.repo, state_dir.as_deref());
+                        last_outer_title.clear();
+                        last_tab_title.clear();
+                        last_osc7501.clear();
+                        last_viewer_file = None;
+                        last_resume_file = None;
+                    }
+                    Err(err) => app.status_message = Some(format!("Cannot switch checkout: {err}")),
+                }
+                continue;
+            }
             if let Some(req) = app.pending_editor_launch.take() {
                 run_editor_request(
                     &mut terminal,
