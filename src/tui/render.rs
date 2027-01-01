@@ -1,6 +1,6 @@
 use crate::model::{
-    DiffLineKind, FileDiff, FileImportance, ReplyAuthor, ReviewBrief, ReviewThread, SymbolChange,
-    ThreadIntent, ThreadStatus, review_key,
+    DiffLineKind, FileDiff, ReplyAuthor, ReviewBrief, ReviewThread, SymbolChange, ThreadIntent,
+    ThreadStatus, review_key,
 };
 use crate::tui::{
     App, ComposerField, ComposerMode, ComposerState, DiffRow, Focus, Overlay, RailEntry, ViewMode,
@@ -192,13 +192,10 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 }
                 RailEntry::File(file_idx) => {
                     let file = &app.diffs[file_idx];
-                    let reviewed_mark = if app.is_file_reviewed(file) { "✓" } else { " " };
-                    let imp_tag = match file.importance {
-                        FileImportance::Core => "C",
-                        FileImportance::Source => "S",
-                        FileImportance::Tests => "T",
-                        FileImportance::Config => "G",
-                        FileImportance::Muted => "·",
+                    let (rev_icon, rev_style) = if app.is_file_reviewed(file) {
+                        ("✓", Style::default().fg(Color::Green))
+                    } else {
+                        ("○", Style::default().fg(Color::DarkGray))
                     };
                     let open_t = app
                         .threads_for_file(&file.path)
@@ -206,28 +203,41 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                         .filter(|t| t.status != ThreadStatus::Resolved)
                         .count();
 
+                    let mut stat_parts: Vec<(String, Style)> = Vec::new();
+                    if file.added > 0 {
+                        stat_parts.push((format!("+{}", file.added), Style::default().fg(Color::Green)));
+                    }
+                    if file.deleted > 0 {
+                        stat_parts.push((format!("-{}", file.deleted), Style::default().fg(Color::Red)));
+                    }
+                    if open_t > 0 {
+                        stat_parts.push((format!("[{open_t}T]"), Style::default().fg(Color::Magenta)));
+                    }
+
+                    let right_text_len: usize = stat_parts.iter().map(|(s, _)| s.chars().count()).sum::<usize>()
+                        + stat_parts.len().saturating_sub(1);
+                    let total_w = inner.width as usize;
+                    // Layout: " ○ M  <path><pad><stats> "
+                    let prefix_w = 6usize;
+                    let avail_path = total_w.saturating_sub(prefix_w + right_text_len + 2).max(6);
+                    let display_path = shorten_path(&file.path, avail_path);
+                    let pad = total_w.saturating_sub(prefix_w + display_path.chars().count() + right_text_len + 1);
+
                     let mut spans = vec![
-                        Span::styled(
-                            reviewed_mark,
-                            Style::default().fg(Color::Green),
-                        ),
                         Span::raw(" "),
-                        Span::styled(
-                            file.status.code(),
-                            status_file_style(file),
-                        ),
-                        Span::styled(
-                            format!("{imp_tag} "),
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                        Span::raw(shorten_path(&file.path, inner.width.saturating_sub(11) as usize)),
+                        Span::styled(rev_icon, rev_style),
+                        Span::raw(" "),
+                        Span::styled(file.status.code(), status_file_style(file)),
+                        Span::raw("  "),
+                        Span::raw(display_path),
+                        Span::raw(" ".repeat(pad)),
                     ];
 
-                    if open_t > 0 {
-                        spans.push(Span::styled(
-                            format!(" [{open_t}T]"),
-                            Style::default().fg(Color::Magenta),
-                        ));
+                    for (i, (text, style)) in stat_parts.into_iter().enumerate() {
+                        if i > 0 {
+                            spans.push(Span::raw(" "));
+                        }
+                        spans.push(Span::styled(text, style));
                     }
 
                     ListItem::new(Line::from(spans)).style(row_style)
@@ -348,10 +358,13 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App) {
     };
 
     let title = match (app.view_mode, app.active_file(), app.active_symbol()) {
-        (ViewMode::SymbolTree, Some(file), _) => format!(
-            " Symbols · {} (+{} -{}) ",
-            file.path, file.added, file.deleted
-        ),
+        (ViewMode::SymbolTree, Some(file), _) => {
+            let changed = file.changed_symbol_count();
+            format!(
+                " Symbols · {} ({changed} changed, +{} -{}) ",
+                file.path, file.added, file.deleted
+            )
+        }
         (ViewMode::SymbolDiff, Some(file), Some(sym)) => format!(
             " {} · {} (L{}–{}) [Esc: tree] ",
             file.path, sym.id, sym.start_line, sym.end_line
@@ -376,10 +389,68 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 }
 
+fn clean_symbol_signature(kind: &str, name: &str, signature: &str) -> String {
+    let raw = if signature.trim().is_empty() {
+        name.trim()
+    } else {
+        signature.trim()
+    };
+    let mut s = raw;
+    for prefix in [
+        "pub(crate) ",
+        "pub(super) ",
+        "pub ",
+        "export default ",
+        "export ",
+        "default ",
+        "async ",
+        "unsafe ",
+        "const ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+        }
+    }
+    let kind_lower = kind.to_lowercase();
+    let s_lower = s.to_lowercase();
+    let with_space = format!("{kind_lower} ");
+    if s_lower.starts_with(&with_space) {
+        s = s[with_space.len()..].trim_start();
+    } else if kind_lower == "fn" {
+        for kw in ["function ", "def ", "func "] {
+            if s_lower.starts_with(kw) {
+                s = s[kw.len()..].trim_start();
+                break;
+            }
+        }
+    }
+    if s.is_empty() {
+        name.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
 fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool) {
     let Some(file) = app.active_file() else {
         frame.render_widget(
-            Paragraph::new("No changed files in current scope.")
+            Paragraph::new(" No changed files in current scope.")
                 .style(Style::default().fg(Color::DarkGray)),
             area,
         );
@@ -388,24 +459,53 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
 
     if file.symbols.is_empty() {
         frame.render_widget(
-            Paragraph::new("No symbols extracted. Press `3` for Full Diff.")
+            Paragraph::new(" No symbols extracted. Press `3` for Full Diff.")
                 .style(Style::default().fg(Color::DarkGray)),
             area,
         );
         return;
     }
 
-    let visible_height = area.height as usize;
-    let scroll = compute_scroll(app.symbol_index, file.symbols.len(), visible_height);
+    let visible_indices = app.visible_symbol_indices();
+    let hidden_count = app.hidden_unchanged_symbol_count();
 
-    let items: Vec<ListItem<'_>> = file
-        .symbols
+    // On wide/tall panes, show the compact Changed Symbols tree above a live diff preview
+    // of the selected symbol so the reviewer sees code immediately without extra keypresses.
+    let show_preview = area.width >= 82 && area.height >= 16 && app.active_symbol().is_some();
+    let (tree_area, preview_area) = if show_preview {
+        let extra_rows = if hidden_count > 0 || app.show_unchanged_symbols {
+            2
+        } else {
+            1
+        };
+        let desired = (visible_indices.len() + extra_rows) as u16;
+        let max_tree = (area.height * 42 / 100).max(6);
+        let tree_h = desired.clamp(5, max_tree);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(tree_h), Constraint::Min(6)])
+            .split(area);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (area, None)
+    };
+
+    let selected_vis_pos = visible_indices
         .iter()
-        .enumerate()
+        .position(|&i| i == app.symbol_index)
+        .unwrap_or(0);
+    let footer_hint_rows = usize::from(hidden_count > 0 || app.show_unchanged_symbols);
+    let list_capacity = (tree_area.height as usize).saturating_sub(footer_hint_rows);
+    let scroll = compute_scroll(selected_vis_pos, visible_indices.len(), list_capacity.max(1));
+
+    let total_w = tree_area.width as usize;
+    let mut items: Vec<ListItem<'_>> = visible_indices
+        .iter()
         .skip(scroll)
-        .take(visible_height)
-        .map(|(idx, sym)| {
-            let selected = idx == app.symbol_index;
+        .take(list_capacity.max(1))
+        .map(|&sym_idx| {
+            let sym = &file.symbols[sym_idx];
+            let selected = sym_idx == app.symbol_index;
             let key = review_key(&file.path, Some(&sym.id));
             let reviewed = app.state.is_reviewed(&key, &sym.span_hash);
             let sym_threads: Vec<&ReviewThread> = app
@@ -414,60 +514,114 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 .filter(|t| t.status != ThreadStatus::Resolved)
                 .collect();
 
-            let indent = "  ".repeat(sym.depth);
+            let pointer = if selected { "›" } else { " " };
+            let (rev_icon, rev_style) = if reviewed {
+                ("✓", Style::default().fg(Color::Green))
+            } else {
+                ("○", Style::default().fg(Color::DarkGray))
+            };
+            let tree_prefix = if sym.depth == 0 {
+                String::new()
+            } else {
+                format!("{}└─ ", "  ".repeat(sym.depth.saturating_sub(1)))
+            };
+            let compact = total_w < 76;
+            let kind_col = if compact {
+                sym.kind.clone()
+            } else {
+                format!("{:<6}", sym.kind)
+            };
+            let sig_clean = clean_symbol_signature(&sym.kind, &sym.name, &sym.signature);
+
             let (badge, badge_style) = match sym.change {
-                SymbolChange::Added => ("+ added", Style::default().fg(Color::Green)),
-                SymbolChange::Changed => ("~ changed", Style::default().fg(Color::Yellow)),
-                SymbolChange::Removed => ("- removed", Style::default().fg(Color::Red)),
-                SymbolChange::Unchanged => ("  unchanged", Style::default().fg(Color::DarkGray)),
+                SymbolChange::Added => (
+                    if compact { "+" } else { "+ added  " },
+                    Style::default().fg(Color::Green),
+                ),
+                SymbolChange::Changed => (
+                    if compact { "~" } else { "~ changed" },
+                    Style::default().fg(Color::Yellow),
+                ),
+                SymbolChange::Removed => (
+                    if compact { "-" } else { "- removed" },
+                    Style::default().fg(Color::Red),
+                ),
+                SymbolChange::Unchanged => (
+                    if compact { "·" } else { "unchanged" },
+                    Style::default().fg(Color::DarkGray),
+                ),
+            };
+
+            let mut right_spans: Vec<(String, Style)> = Vec::new();
+            for t in sym_threads {
+                right_spans.push((format!("[{}]", t.id), thread_status_style(t.status)));
+            }
+            if !compact {
+                right_spans.push((badge.to_string(), badge_style));
+            }
+            if sym.added > 0 || sym.deleted > 0 {
+                let mut stat = String::new();
+                if sym.added > 0 {
+                    stat.push_str(&format!("+{}", sym.added));
+                }
+                if sym.deleted > 0 {
+                    if !stat.is_empty() {
+                        stat.push(' ');
+                    }
+                    stat.push_str(&format!("-{}", sym.deleted));
+                }
+                let formatted = if compact { stat } else { format!("{stat:>8}") };
+                right_spans.push((formatted, Style::default().fg(Color::Green)));
+            } else if !compact {
+                right_spans.push(("        ".to_string(), Style::default()));
+            }
+            if !compact {
+                let line_span = if sym.end_line > sym.start_line {
+                    format!("L{}–{}", sym.start_line, sym.end_line)
+                } else {
+                    format!("L{}", sym.start_line)
+                };
+                right_spans.push((format!("{line_span:>9}"), Style::default().fg(Color::DarkGray)));
+            }
+
+            let sep_w = if compact { 1 } else { 2 };
+            let right_w: usize = right_spans.iter().map(|(s, _)| s.chars().count()).sum::<usize>()
+                + right_spans.len().saturating_sub(1) * sep_w
+                + 1;
+            let left_prefix_w =
+                1 + 1 + 1 + 1 + (if compact { 1 } else { 2 }) + tree_prefix.chars().count() + kind_col.chars().count() + 1;
+            let avail_sig = total_w.saturating_sub(left_prefix_w + right_w + 1).max(8);
+            let display_sig = truncate_ellipsis(&sig_clean, avail_sig);
+            let pad = total_w
+                .saturating_sub(left_prefix_w + display_sig.chars().count() + right_w)
+                .max(1);
+
+            let sig_style = if sym.change == SymbolChange::Unchanged {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().add_modifier(Modifier::BOLD)
             };
 
             let mut spans = vec![
-                Span::styled(
-                    if reviewed { "✓ " } else { "  " },
-                    Style::default().fg(Color::Green),
-                ),
-                Span::raw(indent),
-                Span::styled(
-                    format!("{} ", sym.kind),
-                    Style::default().fg(Color::Cyan),
-                ),
-                Span::styled(
-                    if sym.signature.is_empty() {
-                        sym.name.clone()
-                    } else {
-                        sym.signature.clone()
-                    },
-                    if sym.change == SymbolChange::Unchanged {
-                        Style::default().fg(Color::DarkGray)
-                    } else {
-                        Style::default().add_modifier(Modifier::BOLD)
-                    },
-                ),
-                Span::raw("  "),
-                Span::styled(badge, badge_style),
+                Span::raw(" "),
+                Span::styled(pointer, Style::default().fg(Color::Cyan)),
+                Span::raw(" "),
+                Span::styled(rev_icon, rev_style),
+                Span::raw(if compact { " " } else { "  " }),
+                Span::styled(tree_prefix, Style::default().fg(Color::DarkGray)),
+                Span::styled(kind_col, Style::default().fg(Color::Cyan)),
+                Span::raw(" "),
+                Span::styled(display_sig, sig_style),
+                Span::raw(" ".repeat(pad)),
             ];
 
-            if sym.added > 0 || sym.deleted > 0 {
-                spans.push(Span::raw(" "));
-                spans.push(Span::styled(
-                    format!("+{}", sym.added),
-                    Style::default().fg(Color::Green),
-                ));
-                spans.push(Span::raw(" "));
-                spans.push(Span::styled(
-                    format!("-{}", sym.deleted),
-                    Style::default().fg(Color::Red),
-                ));
+            for (i, (text, style)) in right_spans.into_iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(if compact { " " } else { "  " }));
+                }
+                spans.push(Span::styled(text, style));
             }
-
-            for t in sym_threads {
-                spans.push(Span::raw(" "));
-                spans.push(Span::styled(
-                    format!("[{}]", t.id),
-                    thread_status_style(t.status),
-                ));
-            }
+            spans.push(Span::raw(" "));
 
             let row_style = if selected && focused {
                 Style::default()
@@ -484,14 +638,63 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
         })
         .collect();
 
-    frame.render_widget(List::new(items), area);
+    if hidden_count > 0 {
+        items.push(ListItem::new(Line::from(vec![
+            Span::raw("      "),
+            Span::styled(
+                format!("▸ {hidden_count} unchanged symbols hidden  (press u to show)"),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ])));
+    } else if app.show_unchanged_symbols {
+        items.push(ListItem::new(Line::from(vec![
+            Span::raw("      "),
+            Span::styled(
+                "▾ showing all symbols  (press u to hide unchanged)",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ])));
+    }
+
+    frame.render_widget(List::new(items), tree_area);
+
+    if let (Some(p_area), Some(sym)) = (preview_area, app.active_symbol()) {
+        let preview_title = format!(
+            " Preview · {} (L{}–{}) [Enter: focus diff] ",
+            sym.id, sym.start_line, sym.end_line
+        );
+        let preview_block = Block::default()
+            .title(preview_title)
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(Color::DarkGray));
+        let preview_inner = preview_block.inner(p_area);
+        frame.render_widget(preview_block, p_area);
+
+        let rows = app.preview_diff_rows_for_active_symbol();
+        draw_diff_row_slice(frame, preview_inner, app, &rows, None, false);
+    }
 }
 
 fn draw_diff_rows(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool) {
     let rows = app.diff_rows();
-    let visible_height = area.height as usize;
     let cursor = app.diff_cursor.min(rows.len().saturating_sub(1));
-    let scroll = compute_scroll(cursor, rows.len(), visible_height);
+    draw_diff_row_slice(frame, area, app, &rows, Some(cursor), focused);
+}
+
+fn draw_diff_row_slice(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    rows: &[DiffRow],
+    cursor: Option<usize>,
+    focused: bool,
+) {
+    let visible_height = area.height as usize;
+    let scroll = cursor.map_or(0, |c| compute_scroll(c, rows.len(), visible_height));
 
     let items: Vec<ListItem<'_>> = rows
         .iter()
@@ -499,14 +702,17 @@ fn draw_diff_rows(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool) {
         .skip(scroll)
         .take(visible_height)
         .map(|(idx, row)| {
-            let selected = idx == cursor;
+            let selected = cursor == Some(idx);
             let line = match row {
-                DiffRow::HunkHeader { text, .. } => Line::from(Span::styled(
-                    text.clone(),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::DIM),
-                )),
+                DiffRow::HunkHeader { text, .. } => Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        text.clone(),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::DIM),
+                    ),
+                ]),
                 DiffRow::Line {
                     kind,
                     old_line,
@@ -523,10 +729,10 @@ fn draw_diff_rows(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool) {
                     };
                     Line::from(vec![
                         Span::styled(
-                            format!("{old_s} {new_s} "),
+                            format!(" {old_s} {new_s} │ "),
                             Style::default().fg(Color::DarkGray),
                         ),
-                        Span::styled(format!("{sigil}{text}"), style),
+                        Span::styled(format!("{sigil} {text}"), style),
                     ])
                 }
                 DiffRow::ThreadHeader { thread_id } => {
@@ -617,7 +823,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ))
     } else {
         Line::from(Span::styled(
-            " j/k:move Tab:focus Enter:open Space:reviewed c:comment x:explain a:resolve A:apply R:reopen s/S:send d:threads b:brief v:scope ?:help q:quit",
+            " j/k:move Tab:focus Enter:open Space:reviewed u:unchanged c:comment x:explain s/S:send d:threads b:brief v:scope ?:help q:quit",
             Style::default().fg(Color::DarkGray),
         ))
     };

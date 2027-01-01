@@ -201,6 +201,7 @@ pub struct App {
     pub diff_cursor: usize,
 
     pub show_muted: bool,
+    pub show_unchanged_symbols: bool,
     pub brief_expanded: bool,
     pub rail_override: Option<bool>,
     pub last_width: u16,
@@ -249,6 +250,7 @@ impl App {
             symbol_index: 0,
             diff_cursor: 0,
             show_muted: false,
+            show_unchanged_symbols: false,
             brief_expanded: false,
             rail_override: None,
             last_width: initial_width,
@@ -349,6 +351,55 @@ impl App {
     pub fn active_symbol(&self) -> Option<&SymbolNode> {
         let file = self.active_file()?;
         file.symbols.get(self.symbol_index)
+    }
+
+    pub fn visible_symbol_indices(&self) -> Vec<usize> {
+        let Some(file) = self.active_file() else {
+            return Vec::new();
+        };
+        if self.show_unchanged_symbols {
+            return (0..file.symbols.len()).collect();
+        }
+        let changed: Vec<usize> = file
+            .symbols
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.change != SymbolChange::Unchanged).then_some(i))
+            .collect();
+        if changed.is_empty() {
+            (0..file.symbols.len()).collect()
+        } else {
+            changed
+        }
+    }
+
+    pub fn hidden_unchanged_symbol_count(&self) -> usize {
+        if self.show_unchanged_symbols {
+            return 0;
+        }
+        let Some(file) = self.active_file() else {
+            return 0;
+        };
+        let changed_count = file
+            .symbols
+            .iter()
+            .filter(|s| s.change != SymbolChange::Unchanged)
+            .count();
+        if changed_count == 0 {
+            0
+        } else {
+            file.symbols.len().saturating_sub(changed_count)
+        }
+    }
+
+    pub fn preview_diff_rows_for_active_symbol(&self) -> Vec<DiffRow> {
+        let Some(file) = self.active_file() else {
+            return Vec::new();
+        };
+        let Some(sym) = self.active_symbol() else {
+            return Vec::new();
+        };
+        self.build_diff_rows_for(file, Some(sym))
     }
 
     pub fn rail_entries(&self) -> Vec<RailEntry> {
@@ -480,6 +531,15 @@ impl App {
             ))];
         };
 
+        let symbol_filter = if self.view_mode == ViewMode::SymbolDiff {
+            self.active_symbol()
+        } else {
+            None
+        };
+        self.build_diff_rows_for(file, symbol_filter)
+    }
+
+    fn build_diff_rows_for(&self, file: &FileDiff, symbol_filter: Option<&SymbolNode>) -> Vec<DiffRow> {
         if file.binary {
             return vec![DiffRow::EmptyNotice(format!(
                 "Binary file `{}` ({}).",
@@ -487,12 +547,6 @@ impl App {
                 file.status.code()
             ))];
         }
-
-        let symbol_filter = if self.view_mode == ViewMode::SymbolDiff {
-            self.active_symbol()
-        } else {
-            None
-        };
 
         let matching_threads: Vec<&ReviewThread> = match symbol_filter {
             Some(sym) => self.threads_for_symbol(&file.path, sym),
@@ -718,6 +772,15 @@ impl App {
                 self.show_muted = !self.show_muted;
                 let max = self.rail_entries().len().saturating_sub(1);
                 self.rail_index = self.rail_index.min(max);
+            }
+            KeyCode::Char('u') => {
+                self.show_unchanged_symbols = !self.show_unchanged_symbols;
+                let vis = self.visible_symbol_indices();
+                if !vis.contains(&self.symbol_index)
+                    && let Some(&first) = vis.first()
+                {
+                    self.symbol_index = first;
+                }
             }
             KeyCode::Char('1') => {
                 if self.active_file().is_some_and(|f| !f.symbols.is_empty()) {
@@ -1000,9 +1063,14 @@ impl App {
             }
             Focus::Main => match self.view_mode {
                 ViewMode::SymbolTree => {
-                    let len = self.active_file().map_or(0, |f| f.symbols.len());
-                    if len > 0 {
-                        self.symbol_index = apply_delta(self.symbol_index, delta, len);
+                    let vis = self.visible_symbol_indices();
+                    if !vis.is_empty() {
+                        let cur_pos = vis
+                            .iter()
+                            .position(|&i| i == self.symbol_index)
+                            .unwrap_or(0);
+                        let next_pos = apply_delta(cur_pos, delta, vis.len());
+                        self.symbol_index = vis[next_pos];
                     }
                 }
                 ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
@@ -1024,7 +1092,11 @@ impl App {
                 }
             }
             Focus::Main => match self.view_mode {
-                ViewMode::SymbolTree => self.symbol_index = 0,
+                ViewMode::SymbolTree => {
+                    if let Some(&first) = self.visible_symbol_indices().first() {
+                        self.symbol_index = first;
+                    }
+                }
                 ViewMode::SymbolDiff | ViewMode::FullFileDiff => self.diff_cursor = 0,
             },
         }
@@ -1043,8 +1115,9 @@ impl App {
             }
             Focus::Main => match self.view_mode {
                 ViewMode::SymbolTree => {
-                    let len = self.active_file().map_or(0, |f| f.symbols.len());
-                    self.symbol_index = len.saturating_sub(1);
+                    if let Some(&last) = self.visible_symbol_indices().last() {
+                        self.symbol_index = last;
+                    }
                 }
                 ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
                     let len = self.diff_rows().len();
