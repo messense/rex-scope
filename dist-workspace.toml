@@ -4,6 +4,9 @@ members = ["cargo:."]
 [dist]
 cargo-dist-version = "0.34.0"
 ci = "github"
+installers = ["shell", "powershell"]
+install-path = "CARGO_HOME"
+install-updater = false
 pr-run-mode = "skip"
 github-build-setup = "../release-build-setup.yml"
 msvc-crt-static = true

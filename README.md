@@ -18,13 +18,35 @@ A symbol-first, agent-paired code review TUI and plugin for [Rex](https://www.su
 
 ## Installation
 
-Install `rex-scope` from a local checkout with Cargo:
+Choose one way to install the CLI, then [connect it to Rex](#connect-to-rex).
+
+### Prebuilt binaries via cargo-dist
+
+The installers download the latest [GitHub release](https://github.com/messense/rex-scope/releases/latest) for your platform and place `rex-scope` in `$CARGO_HOME/bin` (usually `~/.cargo/bin`).
+
+**macOS and Linux**
 
 ```sh
-cargo install --path .
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/messense/rex-scope/releases/latest/download/rex-scope-installer.sh | sh
 ```
 
-The default build includes all 21 Tree-sitter grammars. For a smaller binary, use `cargo install --path . --no-default-features`. This disables `extra-languages` and keeps Rust, JavaScript, TypeScript, TSX, Go, Python, and Markdown heading navigation.
+**Windows PowerShell**
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/messense/rex-scope/releases/latest/download/rex-scope-installer.ps1 | iex"
+```
+
+### Build from crates.io
+
+With Rust and a C/C++ compiler installed, build the latest [rex-scope crate](https://crates.io/crates/rex-scope).
+
+```sh
+cargo install rex-scope --locked
+```
+
+To build from a local checkout, run `cargo install --path . --locked`. The default build includes all 21 Tree-sitter grammars. Add `--no-default-features` to either Cargo command for a smaller build with Rust, JavaScript, TypeScript, TSX, Go, Python, and Markdown heading navigation.
+
+### Connect to Rex
 
 Install the Rex Lua plugin, idle watcher, `init.lua` wiring, and agent skill, then reload Rex:
 
