@@ -1,5 +1,5 @@
 use crate::highlight::{self, StyledSpan};
-use crate::lsp::HoverInfo;
+use crate::lsp::{HoverInfo, LspLocation};
 use crate::model::{
     DiffLineKind, FileDiff, ReplyAuthor, ReviewBrief, ReviewSalience, ReviewThread, SymbolChange,
     ThreadIntent, ThreadStatus, review_key,
@@ -134,6 +134,22 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         }
         Overlay::LspHover { info, selected_ref } => {
             draw_lsp_hover_overlay(frame, area, app, info, *selected_ref);
+        }
+        Overlay::LspDefinitions {
+            server_name,
+            symbol_hint,
+            locations,
+            selected,
+        } => {
+            draw_lsp_definitions_overlay(
+                frame,
+                area,
+                app,
+                server_name,
+                symbol_hint,
+                locations,
+                *selected,
+            );
         }
     }
 }
@@ -430,6 +446,19 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
     }
 
+    if !app.jump_history.is_empty() {
+        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+        push_header_span(
+            &mut spans,
+            &mut x,
+            area,
+            "[← Back]".into(),
+            bar_style.fg(t.accent),
+            app,
+            Some(ClickTarget::JumpBack),
+        );
+    }
+
     push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
     let focus_label = match app.focus {
@@ -710,7 +739,11 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     .filter(|tr| tr.status != ThreadStatus::Resolved)
                     .count();
 
+                let is_transient = app.transient_paths.contains(&file.path);
                 let mut stat_parts: Vec<(String, Style)> = Vec::new();
+                if is_transient {
+                    stat_parts.push(("[repo]".to_string(), Style::default().fg(t.text_dim)));
+                }
                 if file.added > 0 {
                     stat_parts.push((
                         format!("+{}", file.added),
@@ -994,10 +1027,16 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
             " {} · {} (L{}–{}){layout_tag} [Esc: tree] ",
             file.path, sym.id, sym.start_line, sym.end_line
         ),
-        (ViewMode::FullFileDiff, Some(file), _) => format!(
-            " Full Diff · {} (+{} -{}){layout_tag} ",
-            file.path, file.added, file.deleted
-        ),
+        (ViewMode::FullFileDiff, Some(file), _) => {
+            if app.transient_paths.contains(&file.path) {
+                format!(" Repo File · {} (read-only) ", file.path)
+            } else {
+                format!(
+                    " Full Diff · {} (+{} -{}){layout_tag} ",
+                    file.path, file.added, file.deleted
+                )
+            }
+        }
         _ => " Review ".to_string(),
     };
 
@@ -3720,10 +3759,10 @@ fn draw_lsp_hover_overlay(
     frame.render_widget(Clear, modal);
 
     let title = if info.references.is_empty() {
-        format!(" LSP Hover · {} [Esc/K: close] ", info.server_name)
+        format!(" LSP Hover · {} [d: def · Esc/K: close] ", info.server_name)
     } else {
         format!(
-            " LSP Hover · {} [Enter/click ref: jump · j/k · Esc/K: close] ",
+            " LSP Hover · {} [Enter/click ref: jump · d: def · j/k · Esc/K: close] ",
             info.server_name
         )
     };
@@ -3809,6 +3848,67 @@ fn draw_lsp_hover_overlay(
     frame.render_widget(List::new(items), ref_area);
 }
 
+fn draw_lsp_definitions_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    server_name: &str,
+    symbol_hint: &str,
+    locations: &[LspLocation],
+    selected: usize,
+) {
+    let t = &app.theme;
+    let modal_h = (locations.len() as u16 + 4)
+        .clamp(6, area.height.saturating_sub(3).min(20));
+    let modal = centered_rect(area, 82, modal_h);
+    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
+    frame.render_widget(Clear, modal);
+
+    let sym_part = if symbol_hint.is_empty() {
+        String::new()
+    } else {
+        format!(" `{symbol_hint}`")
+    };
+    let title = format!(
+        " Go to Definition{sym_part} · {server_name} [Enter/click: jump · j/k · Esc: close] "
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.border_active))
+        .style(modal_block_style(t));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let visible_height = inner.height as usize;
+    let clamped = selected.min(locations.len().saturating_sub(1));
+    let scroll = compute_scroll(clamped, locations.len(), visible_height);
+    let mut items = Vec::new();
+    for (vis_idx, (idx, loc)) in locations
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(visible_height)
+        .enumerate()
+    {
+        let row_y = inner.y.saturating_add(vis_idx as u16);
+        app.hit_map.borrow_mut().push(
+            Rect::new(inner.x, row_y, inner.width, 1),
+            ClickTarget::OverlayItem(idx),
+        );
+        let line = Line::from(vec![
+            Span::styled("  → ", Style::default().fg(t.accent)),
+            Span::styled(loc.file.clone(), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(":{}:{}", loc.line, loc.col),
+                Style::default().fg(t.text_muted),
+            ),
+        ]);
+        items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+    }
+    frame.render_widget(List::new(items), inner);
+}
+
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let t = &app.theme;
     let modal = centered_rect(area, 86, area.height.saturating_sub(2).min(28));
@@ -3838,7 +3938,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(format!(
             "  {rex_toggle:<15} Toggle Rex Scope inside Rex"
         )),
-        Line::from("  j/k / ↑/↓       Move cursor        g / G      Top / Bottom"),
+        Line::from("  j/k / ↑/↓       Move cursor        gg / G     Top / Bottom"),
         Line::from("  Shift+↑/↓ / J   Multi-line range selection (Esc clears range)"),
         Line::from("  Enter / l / →   Expand symbol in place / toggle folder / open file"),
         Line::from("  h / ←           Collapse symbol or folder / jump to parent"),
@@ -3847,10 +3947,10 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from("  u / [ / ] / z   All symbols / Prev-Next file / Toggle rail   M: Muted"),
         Line::raw(""),
         Line::from(Span::styled("Search, Salience, LSP & Agent Loop", heading)),
-        Line::from("  Ctrl+P / /      Quick open files & symbols / Content search (}/{} next/prev)"),
+        Line::from("  Ctrl+P / /      Quick open any repo file & symbols / Content search (}/{} next/prev)"),
         Line::from("  v / Shift+Tab   Scope menu / Cycle scope    B: Branch   C: Commit"),
         Line::from("  b / 1..9 / I    Toggle Brief / Jump brief step / Focus-only filter"),
-        Line::from("  K               LSP hover docs + references (Enter jumps to ref)"),
+        Line::from("  gd / F12 / K    LSP Go to Definition (Ctrl+T/Alt+← back) / Hover + Refs"),
         Line::from("  Space / V       Mark reviewed (symbol/file/folder) / Mark active file"),
         Line::from(format!(
             "  c / Q / x       Comment (Enter=draft, {send_now_key}=send) / Question / Instant Explain"
@@ -5300,5 +5400,515 @@ mod tests {
         assert_eq!(app.view_mode, ViewMode::FullFileDiff);
         let cur_row = &app.diff_rows()[app.diff_cursor];
         assert!(matches!(cur_row, DiffRow::Line { new_line: Some(21), .. }));
+    }
+
+    #[test]
+    fn quick_open_repo_files_survive_refresh_in_last_commit_and_empty_uncommitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {\n    println!(\"v1\");\n}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() {\n    println!(\"v2\");\n    println!(\"v3\");\n}\n",
+        )
+        .unwrap();
+        run_git(&["add", "src/main.rs"]);
+        run_git(&["commit", "-m", "update main"]);
+
+        let repo = RepoContext {
+            root: root.to_path_buf(),
+            vcs: VcsKind::Git,
+            default_branch: Some("main".into()),
+        };
+        let state_tmp = tempfile::tempdir().unwrap();
+        let store = Store::with_root(state_tmp.path().to_path_buf());
+        let mut state = store
+            .load_or_create(&root.to_string_lossy(), VcsKind::Git, DiffScope::LastCommit)
+            .unwrap();
+        state.scope = DiffScope::LastCommit;
+        store.save(&state).unwrap();
+        let diffs = crate::vcs::load_diffs(&repo, DiffScope::LastCommit, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 130, &LaunchOptions::default());
+
+        // Bug 1a: in last-commit, Ctrl+P searching Cargo.toml must find the unchanged repo file,
+        // even after a background reload_all(false).
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        app.reload_all(false);
+        for ch in "Cargo.toml".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let hits = app.quick_file_hits("Cargo.toml");
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h, FileSearchHit::RepoFile { path } if path == "Cargo.toml")),
+            "expected Cargo.toml in quick_file_hits after reload_all, got {hits:?}"
+        );
+
+        // Opening Cargo.toml displays its full contents read-only and survives reload_all(false).
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.active_file().map(|f| f.path.as_str()), Some("Cargo.toml"));
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        let screen = render_to_string(&app, 130, 30);
+        assert!(screen.contains("Repo File · Cargo.toml (read-only)"), "\n{screen}");
+        assert!(screen.contains("name = \"demo\""), "\n{screen}");
+
+        app.reload_all(false);
+        assert_eq!(
+            app.active_file().map(|f| f.path.as_str()),
+            Some("Cargo.toml"),
+            "background reload must not evict an open unchanged repo file"
+        );
+        // Searching Cargo.toml again while it is open must still find it.
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(
+            app.quick_file_hits("Cargo.toml")
+                .iter()
+                .any(|h| matches!(h, FileSearchHit::RepoFile { path } if path == "Cargo.toml")),
+            "already-open transient repo file must remain searchable in Quick Open"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Bug 1b: in empty uncommitted scope, opening Ctrl+P and running reload_all(false)
+        // must keep [repo] files visible (never dropping to 0 hits).
+        app.state.scope = DiffScope::Uncommitted;
+        app.transient_paths.clear();
+        app.reload_all(false);
+        assert!(app.diffs.is_empty());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(
+            !app.quick_file_hits("").is_empty(),
+            "empty uncommitted Ctrl+P must list repo files"
+        );
+        app.reload_all(false);
+        app.reload_all(false);
+        let hits_after_refresh = app.quick_file_hits("");
+        assert!(
+            hits_after_refresh
+                .iter()
+                .any(|h| matches!(h, FileSearchHit::RepoFile { path } if path == "Cargo.toml")),
+            "repo files must not vanish after background refresh in empty uncommitted scope"
+        );
+    }
+
+    #[test]
+    fn multiline_selection_survives_refresh_in_unified_and_split_and_idle_reload_does_not_rewrite_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() {\n    let a = 10;\n    let b = 20;\n    let c = 30;\n}\n",
+        )
+        .unwrap();
+        run_git(&["add", "src/main.rs"]);
+        run_git(&["commit", "-m", "update"]);
+
+        let repo = RepoContext {
+            root: root.to_path_buf(),
+            vcs: VcsKind::Git,
+            default_branch: Some("main".into()),
+        };
+        let state_tmp = tempfile::tempdir().unwrap();
+        let state_dir = state_tmp.path().to_path_buf();
+        let store = Store::with_root(state_dir.clone());
+        let state = store
+            .load_or_create(&root.to_string_lossy(), VcsKind::Git, DiffScope::LastCommit)
+            .unwrap();
+        let review_id = state.id.as_str().to_string();
+        let diffs = crate::vcs::load_diffs(&repo, DiffScope::LastCommit, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 130, &LaunchOptions::default());
+
+        // Idle reload_all(false) must NOT rewrite the state file (prevents infinite watcher loop).
+        let state_path = std::fs::read_dir(&state_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path().join(format!("{review_id}.json")))
+            .find(|p| p.is_file())
+            .expect("review state file exists on disk");
+        let mtime_before = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.reload_all(false);
+        let mtime_after = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+        assert_eq!(
+            mtime_before, mtime_after,
+            "idle reload_all(false) must not rewrite ReviewState to disk"
+        );
+        assert!(!app.disk_shared_state_differs());
+
+        // Unified FullDiff: position on line 4 (`let c = 30;`), Shift+Up twice -> lines 2..=4.
+        app.open_in_full_file_at(4);
+        assert_eq!(app.diff_layout, DiffLayout::Unified);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        let range_before = app.active_selection_range();
+        assert!(range_before.is_some());
+
+        // Background refresh must preserve the multi-line range!
+        app.reload_all(false);
+        assert_eq!(app.active_selection_range(), range_before);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        let composer = app.composer.as_ref().expect("composer open in Unified");
+        match &composer.mode {
+            ComposerMode::NewThread { anchor, .. } => {
+                assert!(
+                    anchor.end_line > anchor.start_line,
+                    "Unified range collapsed after refresh: {anchor:?}"
+                );
+            }
+            other => panic!("unexpected composer mode: {other:?}"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Split FullDiff: switch to Split, position on line 4, Shift+Up twice, reload_all(false), press c.
+        app.handle_key(KeyEvent::new(KeyCode::Char('|'), KeyModifiers::NONE));
+        assert_eq!(app.diff_layout, DiffLayout::Split);
+        app.open_in_full_file_at(4);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        let split_range_before = app.active_selection_range();
+        assert!(split_range_before.is_some());
+
+        app.reload_all(false);
+        assert_eq!(app.active_selection_range(), split_range_before);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        let composer = app.composer.as_ref().expect("composer open in Split");
+        match &composer.mode {
+            ComposerMode::NewThread { anchor, .. } => {
+                assert!(
+                    anchor.end_line > anchor.start_line,
+                    "Split range collapsed after refresh: {anchor:?}"
+                );
+            }
+            other => panic!("unexpected composer mode: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn outer_titles_track_empty_scope_file_switch_and_isolate_review_block_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("src/tui")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("src/tui/render.rs"), "pub fn draw() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        std::fs::write(root.join("src/main.rs"), "fn main() { let _ = 1; }\n").unwrap();
+        std::fs::write(root.join("src/tui/render.rs"), "pub fn draw() { let _ = 2; }\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "touch both"]);
+
+        let repo = RepoContext {
+            root: root.to_path_buf(),
+            vcs: VcsKind::Git,
+            default_branch: Some("main".into()),
+        };
+        let state_tmp = tempfile::tempdir().unwrap();
+        let store = Store::with_root(state_tmp.path().to_path_buf());
+        let mut state = store
+            .load_or_create(&root.to_string_lossy(), VcsKind::Git, DiffScope::LastCommit)
+            .unwrap();
+        state.scope = DiffScope::LastCommit;
+        state.rex.review_block_id = Some("block:pane-A".into());
+        store.save(&state).unwrap();
+
+        let rex_a = crate::rex::RexClient {
+            rex_bin: std::path::PathBuf::from("rex"),
+            current_block: Some("block:pane-A".into()),
+        };
+        let diffs = crate::vcs::load_diffs(&repo, DiffScope::LastCommit, None, None).unwrap();
+        let mut app = App::new(
+            repo,
+            store,
+            state,
+            diffs,
+            Some(rex_a),
+            130,
+            &LaunchOptions::default(),
+        );
+        let repo_name = root.file_name().unwrap().to_string_lossy().to_string();
+
+        // Simulate a second temporary rex-scope instance overwriting review_block_id & scope on disk.
+        let mut disk = app.store.load_by_id(app.state.id.as_str()).unwrap();
+        disk.rex.review_block_id = Some("block:dead-temp-B".into());
+        disk.scope = DiffScope::Branch;
+        app.store.save(&disk).unwrap();
+
+        app.reload_all(false);
+        assert_eq!(
+            app.review_block_id(),
+            Some("block:pane-A"),
+            "live process must always target its own REX_BLOCK, never a stale disk block_id"
+        );
+        assert_eq!(
+            app.state.scope,
+            DiffScope::LastCommit,
+            "background reload must not let another instance clobber this pane's active scope"
+        );
+
+        // Switch to empty uncommitted scope -> title must drop file name and show uncommitted.
+        app.state.scope = DiffScope::Uncommitted;
+        app.reload_all(false);
+        assert!(app.diffs.is_empty());
+        assert_eq!(
+            app.build_outer_panel_title(),
+            format!("Review: {repo_name} (uncommitted)")
+        );
+        assert_eq!(
+            app.build_outer_tab_title(),
+            format!("Review: {repo_name} (uncommitted)")
+        );
+
+        // Switch back to last-commit and click src/tui/render.rs -> title must update to render.rs.
+        app.state.scope = DiffScope::LastCommit;
+        app.reload_all(false);
+        let render_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "src/tui/render.rs")
+            .unwrap();
+        let _ = render_to_string(&app, 130, 30);
+        let rect = find_hit_rect(&app, |t| {
+            matches!(t, ClickTarget::RailFileSelect { file_idx, .. } if *file_idx == render_idx)
+        });
+        app.handle_mouse(click_left(rect.x + 2, rect.y));
+        assert_eq!(
+            app.active_file().map(|f| f.path.as_str()),
+            Some("src/tui/render.rs")
+        );
+        assert_eq!(
+            app.build_outer_panel_title(),
+            format!("Review: {repo_name} (last commit) · render.rs")
+        );
+    }
+
+    #[test]
+    fn lsp_go_to_definition_identifier_extraction_cross_file_unchanged_jump_and_jump_back() {
+        // 1. Identifier extraction skips keywords/comments/strings and ranks reference targets first.
+        let cands = crate::tui::extract_line_identifier_candidates(
+            "    let theme = Theme::from_rex_vt_palette(&vt, \"ignored\"); // comment_ident",
+        );
+        let names: Vec<&str> = cands.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(!names.contains(&"let"));
+        assert!(!names.contains(&"ignored"));
+        assert!(!names.contains(&"comment_ident"));
+        assert_eq!(names[0], "from_rex_vt_palette");
+        assert!(names.contains(&"Theme"));
+
+        let use_cands = crate::tui::extract_line_identifier_candidates("use crate::lsp::HoverInfo;");
+        assert_eq!(use_cands[0].0, "HoverInfo");
+
+        // 2. End-to-end `gd` jump from a changed file reference into an UNCHANGED repo file + Ctrl+T back.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/defs.rs"),
+            "// definitions\npub struct Target;\n\npub fn compute_answer() -> u32 {\n    42\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/main.rs"), "mod defs;\nfn main() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        std::fs::write(
+            root.join("src/main.rs"),
+            "mod defs;\nfn main() {\n    let ans = defs::compute_answer();\n    println!(\"{ans}\");\n}\n",
+        )
+        .unwrap();
+        run_git(&["add", "src/main.rs"]);
+        run_git(&["commit", "-m", "call compute_answer"]);
+
+        let repo = RepoContext {
+            root: root.to_path_buf(),
+            vcs: VcsKind::Git,
+            default_branch: Some("main".into()),
+        };
+        let state_tmp = tempfile::tempdir().unwrap();
+        let store = Store::with_root(state_tmp.path().to_path_buf());
+        let state = store
+            .load_or_create(&root.to_string_lossy(), VcsKind::Git, DiffScope::LastCommit)
+            .unwrap();
+        let diffs = crate::vcs::load_diffs(&repo, DiffScope::LastCommit, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 130, &LaunchOptions::default());
+
+        let mock_py = r#"
+import json, sys
+
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8', errors='replace').strip()
+        if not s:
+            if cl is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            cl = int(s.split(':', 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl).decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+root_uri = ""
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        root_uri = msg["params"]["rootUri"]
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": {"capabilities": {"definitionProvider": True}}})
+    elif m == "textDocument/definition":
+        pos = msg["params"]["position"]
+        if pos["line"] == 2:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": [{
+                    "targetUri": root_uri + "/src/defs.rs",
+                    "targetSelectionRange": {"start": {"line": 3, "character": 7}, "end": {"line": 3, "character": 21}}
+                }]
+            })
+        else:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": [
+                    {"uri": root_uri + "/src/defs.rs", "range": {"start": {"line": 1, "character": 11}, "end": {"line": 1, "character": 17}}},
+                    {"uri": root_uri + "/src/defs.rs", "range": {"start": {"line": 3, "character": 7}, "end": {"line": 3, "character": 21}}}
+                ]
+            })
+    elif m == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": None})
+    elif m == "exit":
+        break
+"#;
+        let client = crate::lsp::LspClient::from_command(
+            "mock-rust-analyzer",
+            "python3",
+            &["-u", "-c", mock_py],
+            root,
+        )
+        .expect("spawn mock lsp");
+        app.lsp.insert_client_for_test("rust", root, client);
+
+        // Open src/main.rs line 3 (`let ans = defs::compute_answer();`) and press `g` then `d`.
+        app.open_in_full_file_at(3);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert!(app.pending_g);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(!app.pending_g);
+
+        assert_eq!(app.active_file().map(|f| f.path.as_str()), Some("src/defs.rs"));
+        assert!(app.transient_paths.contains("src/defs.rs"));
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        let cur_row = &app.diff_rows()[app.diff_cursor];
+        assert!(
+            matches!(cur_row, DiffRow::Line { new_line: Some(4), .. }),
+            "expected cursor on src/defs.rs:4, got {cur_row:?}"
+        );
+        let header = render_to_string(&app, 130, 30);
+        assert!(header.contains("[← Back]"), "\n{header}");
+
+        // Press Ctrl+T to jump back to src/main.rs:3!
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(app.active_file().map(|f| f.path.as_str()), Some("src/main.rs"));
+        let back_row = &app.diff_rows()[app.diff_cursor];
+        assert!(
+            matches!(back_row, DiffRow::Line { new_line: Some(3), .. }),
+            "expected jump back to src/main.rs:3, got {back_row:?}"
+        );
+
+        // Multi-definition picker (F12 on line 2 returns 2 definitions -> overlay renders & Enter jumps).
+        app.open_in_full_file_at(2);
+        app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::LspDefinitions { .. }));
+        let def_screen = render_to_string(&app, 130, 30);
+        assert!(def_screen.contains("Go to Definition"), "\n{def_screen}");
+        assert!(def_screen.contains("src/defs.rs:2:11"), "\n{def_screen}");
+        assert!(def_screen.contains("src/defs.rs:4:7"), "\n{def_screen}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.active_file().map(|f| f.path.as_str()), Some("src/defs.rs"));
+        let jumped_row = &app.diff_rows()[app.diff_cursor];
+        assert!(matches!(jumped_row, DiffRow::Line { new_line: Some(4), .. }));
     }
 }

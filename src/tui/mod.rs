@@ -2,7 +2,7 @@ pub mod render;
 
 use crate::agent::{self, DispatchMode};
 use crate::highlight::{self, FileHighlights};
-use crate::lsp::{HoverInfo, LspManager};
+use crate::lsp::{HoverInfo, LspLocation, LspManager};
 use crate::model::{
     DiffHunk, DiffLineKind, DiffScope, FileDiff, FileStatus, LineDrift, ReplyAuthor,
     ReviewSalience, ReviewState, ReviewThread, RoundSnapshot, SymbolChange, SymbolNode,
@@ -175,6 +175,12 @@ pub enum Overlay {
     LspHover {
         info: HoverInfo,
         selected_ref: usize,
+    },
+    LspDefinitions {
+        server_name: String,
+        symbol_hint: String,
+        locations: Vec<LspLocation>,
+        selected: usize,
     },
 }
 
@@ -507,6 +513,7 @@ pub enum ClickTarget {
     QuickSearchToggleCase,
     QuickSearchToggleChangedOnly,
     AgentPickerFlushQueued,
+    JumpBack,
 
     OverlayItem(usize),
 }
@@ -596,6 +603,8 @@ pub struct App {
     pub transient_paths: BTreeSet<String>,
     pub last_content_matches: Vec<ContentMatch>,
     pub active_match_idx: Option<usize>,
+    pub pending_g: bool,
+    pub jump_history: Vec<(String, u32)>,
 
     pub show_muted: bool,
     pub show_unchanged_symbols: bool,
@@ -669,6 +678,8 @@ impl App {
             transient_paths: BTreeSet::new(),
             last_content_matches: Vec::new(),
             active_match_idx: None,
+            pending_g: false,
+            jump_history: Vec::new(),
             show_muted: false,
             show_unchanged_symbols: false,
             focus_only: false,
@@ -702,6 +713,11 @@ impl App {
                 }
                 self.active_file_idx = idx;
                 self.sync_rail_to_active_file();
+            } else {
+                self.open_repo_file(file_arg, None);
+                if target_symbol.is_none() {
+                    return;
+                }
             }
         } else if let Some(first_normal) = self.diffs.iter().position(|d| !d.muted) {
             self.active_file_idx = first_normal;
@@ -803,11 +819,10 @@ impl App {
     }
 
     pub fn review_block_id(&self) -> Option<&str> {
-        self.state
-            .rex
-            .review_block_id
-            .as_deref()
-            .or_else(|| self.rex.as_ref().and_then(|r| r.current_block.as_deref()))
+        self.rex
+            .as_ref()
+            .and_then(|r| r.current_block.as_deref())
+            .or(self.state.rex.review_block_id.as_deref())
             .filter(|s| !s.trim().is_empty())
     }
 
@@ -2111,13 +2126,54 @@ impl App {
                 self.handle_lsp_hover_key(key, info, selected_ref);
                 return;
             }
+            Overlay::LspDefinitions {
+                server_name,
+                symbol_hint,
+                locations,
+                selected,
+            } => {
+                self.handle_lsp_definitions_key(key, server_name, symbol_hint, locations, selected);
+                return;
+            }
             Overlay::None => {}
+        }
+
+        if self.pending_g {
+            self.pending_g = false;
+            match key.code {
+                KeyCode::Char('g') => {
+                    self.clear_selection();
+                    self.move_cursor_top();
+                    return;
+                }
+                KeyCode::Char('d') => {
+                    self.trigger_lsp_definition();
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.status_message = None;
+                    return;
+                }
+                _ => {}
+            }
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('o'))
         {
             self.open_quick_search(SearchMode::Files);
+            return;
+        }
+
+        if (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t'))
+            || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Left)
+        {
+            self.jump_back();
+            return;
+        }
+
+        if key.code == KeyCode::F(12) {
+            self.trigger_lsp_definition();
             return;
         }
 
@@ -2308,8 +2364,8 @@ impl App {
                 self.handle_right();
             }
             KeyCode::Char('g') => {
-                self.clear_selection();
-                self.move_cursor_top();
+                self.pending_g = true;
+                self.status_message = Some("g-  (gg: top · gd: go to definition)".into());
             }
             KeyCode::Char('G') => {
                 self.clear_selection();
@@ -2759,6 +2815,9 @@ impl App {
             | ClickTarget::QuickSearchToggleCase
             | ClickTarget::QuickSearchToggleChangedOnly
             | ClickTarget::AgentPickerFlushQueued => {}
+            ClickTarget::JumpBack => {
+                self.jump_back();
+            }
             ClickTarget::OverlayItem(idx) => {
                 self.activate_overlay_item(idx);
             }
@@ -2870,6 +2929,22 @@ impl App {
                     };
                 }
             }
+            Overlay::LspDefinitions {
+                server_name,
+                symbol_hint,
+                locations,
+                selected,
+            } => {
+                if !locations.is_empty() {
+                    let next = apply_delta(selected, delta, locations.len());
+                    self.overlay = Overlay::LspDefinitions {
+                        server_name,
+                        symbol_hint,
+                        locations,
+                        selected: next,
+                    };
+                }
+            }
             Overlay::Help | Overlay::None => {}
         }
     }
@@ -2917,9 +2992,23 @@ impl App {
             Overlay::LspHover { info, .. } => {
                 if let Some(loc) = info.references.get(idx).cloned() {
                     self.overlay = Overlay::None;
+                    self.push_jump_origin();
                     self.open_repo_file(&loc.file, Some(loc.line));
-                    self.status_message =
-                        Some(format!("Jumped to LSP reference {}:{}", loc.file, loc.line));
+                    self.status_message = Some(format!(
+                        "Jumped to LSP reference {}:{} (Ctrl+T to go back).",
+                        loc.file, loc.line
+                    ));
+                }
+            }
+            Overlay::LspDefinitions { locations, .. } => {
+                if let Some(loc) = locations.get(idx).cloned() {
+                    self.overlay = Overlay::None;
+                    self.push_jump_origin();
+                    self.open_repo_file(&loc.file, Some(loc.line));
+                    self.status_message = Some(format!(
+                        "Jumped to definition {}:{} (Ctrl+T to go back).",
+                        loc.file, loc.line
+                    ));
                 }
             }
             Overlay::Help | Overlay::None => {}
@@ -3009,7 +3098,12 @@ impl App {
     pub fn quick_file_hits(&self, query: &str) -> Vec<FileSearchHit> {
         let q = query.trim();
         let mut scored: Vec<(i32, FileSearchHit)> = Vec::new();
-        let diff_paths: BTreeSet<&str> = self.diffs.iter().map(|d| d.path.as_str()).collect();
+        let diff_paths: BTreeSet<&str> = self
+            .diffs
+            .iter()
+            .filter(|d| !self.transient_paths.contains(&d.path))
+            .map(|d| d.path.as_str())
+            .collect();
 
         for (file_idx, diff) in self.diffs.iter().enumerate() {
             if self.transient_paths.contains(&diff.path) {
@@ -3222,11 +3316,9 @@ impl App {
         self.sync_rail_to_active_file();
         if let Some(ln) = target_line {
             self.open_in_full_file_at(ln);
-        } else if self.active_file().is_some_and(|f| !f.symbols.is_empty()) {
-            self.select_first_changed_symbol();
-            self.view_mode = ViewMode::SymbolTree;
-            self.focus = Focus::Main;
         } else {
+            // Unchanged repo files have no diff hunks; open directly in FullFileDiff so
+            // the full syntax-highlighted file is immediately readable (press 1 for Symbols).
             self.view_mode = ViewMode::FullFileDiff;
             self.diff_cursor = 0;
             self.focus = Focus::Main;
@@ -3348,6 +3440,9 @@ impl App {
             return;
         }
 
+        if qs.mode == SearchMode::Files {
+            self.ensure_repo_files_cached();
+        }
         let result_len = match qs.mode {
             SearchMode::Files => self.quick_file_hits(&qs.query).len(),
             SearchMode::Content => self
@@ -3541,22 +3636,137 @@ impl App {
         }
     }
 
-    fn lsp_cursor_position(&self, file: &FileDiff) -> Option<(u32, u32)> {
-        let find_ident_col = |line_text: &str, hint: Option<&str>| -> u32 {
-            if let Some(h) = hint
-                && !h.is_empty()
-                && let Some(pos) = line_text.find(h)
-            {
-                return line_text[..pos].chars().count() as u32;
+    pub fn trigger_lsp_definition(&mut self) {
+        let Some(file) = self.active_file().cloned() else {
+            self.status_message = Some("No active file for LSP go-to-definition.".into());
+            return;
+        };
+        let Some((line, candidates)) = self.lsp_definition_candidates(&file) else {
+            self.status_message =
+                Some("Move cursor onto a code line or symbol for go-to-definition.".into());
+            return;
+        };
+        let content = vcs::read_working_file(&self.repo, &file.path).or_else(|_| {
+            self.file_lines_cache
+                .get(&file.path)
+                .map(|lines| lines.join("\n"))
+                .ok_or_else(|| anyhow::anyhow!("file not readable on disk"))
+        });
+        let content = match content {
+            Ok(c) => c,
+            Err(e) => {
+                self.status_message = Some(format!("LSP: cannot read `{}`: {e}", file.path));
+                return;
             }
-            for (idx, ch) in line_text.char_indices() {
-                if ch.is_ascii_alphabetic() || ch == '_' {
-                    return line_text[..idx].chars().count() as u32;
-                }
-            }
-            0
         };
 
+        let mut server_name = String::new();
+        let mut chosen_symbol = String::new();
+        let mut non_self_locs: Vec<LspLocation> = Vec::new();
+        let mut self_locs: Vec<LspLocation> = Vec::new();
+
+        for (ident, col) in candidates.into_iter().take(6) {
+            match self
+                .lsp
+                .definition(&self.repo.root, &file.path, &content, line, col)
+            {
+                Ok(res) => {
+                    if server_name.is_empty() {
+                        server_name = res.server_name;
+                    }
+                    let mut found_non_self_for_ident = false;
+                    for loc in res.locations {
+                        let is_self = loc.file == file.path && loc.line == line;
+                        if is_self {
+                            if !self_locs.contains(&loc) {
+                                self_locs.push(loc);
+                            }
+                        } else {
+                            found_non_self_for_ident = true;
+                            if chosen_symbol.is_empty() {
+                                chosen_symbol = ident.clone();
+                            }
+                            if !non_self_locs.contains(&loc) {
+                                non_self_locs.push(loc);
+                            }
+                        }
+                    }
+                    if found_non_self_for_ident {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("LSP: {e}"));
+                    return;
+                }
+            }
+        }
+
+        let locations = if !non_self_locs.is_empty() {
+            non_self_locs
+        } else {
+            self_locs
+        };
+
+        if locations.is_empty() {
+            let srv = if server_name.is_empty() {
+                "LSP"
+            } else {
+                server_name.as_str()
+            };
+            self.status_message = Some(format!(
+                "LSP ({srv}): no definition found at {}:{}.",
+                file.path, line
+            ));
+            return;
+        }
+
+        if locations.len() == 1 {
+            let loc = &locations[0];
+            self.push_jump_origin();
+            self.open_repo_file(&loc.file, Some(loc.line));
+            self.status_message = Some(format!(
+                "Definition {}:{} (Ctrl+T to go back).",
+                loc.file, loc.line
+            ));
+        } else {
+            self.overlay = Overlay::LspDefinitions {
+                server_name,
+                symbol_hint: chosen_symbol,
+                locations,
+                selected: 0,
+            };
+        }
+    }
+
+    fn push_jump_origin(&mut self) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let line = self
+            .current_cursor_line_and_text(file)
+            .map(|(ln, _)| ln)
+            .or_else(|| self.active_symbol().map(|s| s.start_line))
+            .unwrap_or(1);
+        let origin = (file.path.clone(), line);
+        if self.jump_history.last() != Some(&origin) {
+            self.jump_history.push(origin);
+            if self.jump_history.len() > 64 {
+                self.jump_history.remove(0);
+            }
+        }
+    }
+
+    pub fn jump_back(&mut self) {
+        let Some((file, line)) = self.jump_history.pop() else {
+            self.status_message = Some("Jump history is empty.".into());
+            return;
+        };
+        self.open_repo_file(&file, Some(line));
+        self.status_message = Some(format!("Jumped back to {file}:{line}."));
+    }
+
+    fn current_cursor_line_and_text(&self, file: &FileDiff) -> Option<(u32, String)> {
         match self.view_mode {
             ViewMode::SymbolTree => {
                 let rows = self.symbol_tree_rows();
@@ -3567,9 +3777,9 @@ impl App {
                             .file_lines_cache
                             .get(&file.path)
                             .and_then(|lines| lines.get(sym.start_line.saturating_sub(1) as usize))
-                            .map(String::as_str)
-                            .unwrap_or(sym.signature.as_str());
-                        Some((sym.start_line, find_ident_col(line_text, Some(&sym.name))))
+                            .cloned()
+                            .unwrap_or_else(|| sym.signature.clone());
+                        Some((sym.start_line, line_text))
                     }
                     SymbolTreeRow::CodeLine {
                         old_line,
@@ -3578,9 +3788,9 @@ impl App {
                         ..
                     } => {
                         let ln = (*new_line).or(*old_line)?;
-                        Some((ln, find_ident_col(text, None)))
+                        Some((ln, text.clone()))
                     }
-                    _ => self.active_symbol().map(|s| (s.start_line, 0)),
+                    _ => self.active_symbol().map(|s| (s.start_line, s.signature.clone())),
                 }
             }
             ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
@@ -3590,7 +3800,7 @@ impl App {
                         && let Some(side) = right.as_ref().or(left.as_ref())
                         && let Some(ln) = side.line_no
                     {
-                        return Some((ln, find_ident_col(&side.text, None)));
+                        return Some((ln, side.text.clone()));
                     }
                 } else {
                     let rows = self.diff_rows();
@@ -3602,12 +3812,61 @@ impl App {
                     }) = rows.get(self.diff_cursor)
                         && let Some(ln) = (*new_line).or(*old_line)
                     {
-                        return Some((ln, find_ident_col(text, None)));
+                        return Some((ln, text.clone()));
                     }
                 }
-                self.active_symbol().map(|s| (s.start_line, 0))
+                self.active_symbol().map(|s| (s.start_line, s.signature.clone()))
             }
         }
+    }
+
+    fn lsp_definition_candidates(&self, file: &FileDiff) -> Option<(u32, Vec<(String, u32)>)> {
+        let (line, line_text) = self.current_cursor_line_and_text(file)?;
+        let mut candidates = extract_line_identifier_candidates(&line_text);
+        if candidates.is_empty() {
+            // Fall back to the first non-whitespace column so LSP can still inspect operators/macros.
+            let col = line_text
+                .char_indices()
+                .find(|(_, ch)| !ch.is_whitespace())
+                .map(|(idx, _)| line_text[..idx].encode_utf16().count() as u32)
+                .unwrap_or(0);
+            candidates.push((String::new(), col));
+        }
+        Some((line, candidates))
+    }
+
+    fn lsp_cursor_position(&self, file: &FileDiff) -> Option<(u32, u32)> {
+        if self.view_mode == ViewMode::SymbolTree {
+            let rows = self.symbol_tree_rows();
+            if let Some(SymbolTreeRow::SymbolHeader { sym_idx, .. }) =
+                rows.get(self.symbol_row_cursor)
+                && let Some(sym) = file.symbols.get(*sym_idx)
+            {
+                let line_text = self
+                    .file_lines_cache
+                    .get(&file.path)
+                    .and_then(|lines| lines.get(sym.start_line.saturating_sub(1) as usize))
+                    .map(String::as_str)
+                    .unwrap_or(sym.signature.as_str());
+                if !sym.name.is_empty()
+                    && let Some(pos) = line_text.find(&sym.name)
+                {
+                    let col = line_text[..pos].encode_utf16().count() as u32;
+                    return Some((sym.start_line, col));
+                }
+            }
+        }
+
+        let (line, line_text) = self.current_cursor_line_and_text(file)?;
+        if let Some((_, col)) = extract_line_identifier_candidates(&line_text).into_iter().next() {
+            return Some((line, col));
+        }
+        let col = line_text
+            .char_indices()
+            .find(|(_, ch)| ch.is_ascii_alphabetic() || *ch == '_')
+            .map(|(idx, _)| line_text[..idx].encode_utf16().count() as u32)
+            .unwrap_or(0);
+        Some((line, col))
     }
 
     fn handle_lsp_hover_key(&mut self, key: KeyEvent, info: HoverInfo, selected_ref: usize) {
@@ -3615,6 +3874,10 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('K') => {
                 self.overlay = Overlay::None;
+            }
+            KeyCode::Char('d') => {
+                self.overlay = Overlay::None;
+                self.trigger_lsp_definition();
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if count > 0 {
@@ -3633,9 +3896,60 @@ impl App {
             KeyCode::Enter => {
                 if let Some(loc) = info.references.get(selected_ref).cloned() {
                     self.overlay = Overlay::None;
+                    self.push_jump_origin();
                     self.open_repo_file(&loc.file, Some(loc.line));
-                    self.status_message =
-                        Some(format!("Jumped to LSP reference {}:{}", loc.file, loc.line));
+                    self.status_message = Some(format!(
+                        "Jumped to LSP reference {}:{} (Ctrl+T to go back).",
+                        loc.file, loc.line
+                    ));
+                } else {
+                    self.overlay = Overlay::None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_lsp_definitions_key(
+        &mut self,
+        key: KeyEvent,
+        server_name: String,
+        symbol_hint: String,
+        locations: Vec<LspLocation>,
+        selected: usize,
+    ) {
+        let count = locations.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.overlay = Overlay::None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if count > 0 {
+                    self.overlay = Overlay::LspDefinitions {
+                        server_name,
+                        symbol_hint,
+                        locations,
+                        selected: (selected + 1).min(count - 1),
+                    };
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.overlay = Overlay::LspDefinitions {
+                    server_name,
+                    symbol_hint,
+                    locations,
+                    selected: selected.saturating_sub(1),
+                };
+            }
+            KeyCode::Enter => {
+                if let Some(loc) = locations.get(selected).cloned() {
+                    self.overlay = Overlay::None;
+                    self.push_jump_origin();
+                    self.open_repo_file(&loc.file, Some(loc.line));
+                    self.status_message = Some(format!(
+                        "Definition {}:{} (Ctrl+T to go back).",
+                        loc.file, loc.line
+                    ));
                 } else {
                     self.overlay = Overlay::None;
                 }
@@ -3963,6 +4277,7 @@ impl App {
 
     fn toggle_diff_layout(&mut self) {
         let cur_line = self.current_diff_cursor_line();
+        self.clear_selection();
         self.diff_layout = self.diff_layout.toggle();
         if let Some(target_ln) = cur_line {
             self.position_diff_cursor_at_line(target_ln);
@@ -4035,6 +4350,7 @@ impl App {
     }
 
     pub fn open_in_full_file_at(&mut self, target_line: u32) {
+        self.clear_selection();
         self.ensure_active_file_cached();
         let Some(file_path) = self.active_file().map(|f| f.path.clone()) else {
             return;
@@ -5519,11 +5835,63 @@ impl App {
         self.status_message = Some(format!("Diff scope: {}", self.scope_pill_label()));
     }
 
+    pub fn disk_shared_state_differs(&self) -> bool {
+        let Ok(disk) = self.store.load_by_id(self.state.id.as_str()) else {
+            return false;
+        };
+        disk.threads != self.state.threads
+            || disk.reviewed_hashes != self.state.reviewed_hashes
+            || disk.brief != self.state.brief
+            || disk.round != self.state.round
+            || disk.snapshots != self.state.snapshots
+            || disk.rex.agent_block_id != self.state.rex.agent_block_id
+            || disk.rex.viewer_block_id != self.state.rex.viewer_block_id
+    }
+
     pub fn reload_all(&mut self, harvest_replies: bool) {
         let prev_path = self.active_file().map(|f| f.path.clone());
+        let prev_file_sig = self.active_file().map(|f| {
+            (
+                f.path.clone(),
+                f.file_sha.clone(),
+                f.hunks
+                    .iter()
+                    .map(|h| h.hash.clone())
+                    .collect::<Vec<String>>(),
+            )
+        });
+        let prev_transient: Vec<String> = self.transient_paths.iter().cloned().collect();
+        let quick_files_open = matches!(
+            self.overlay,
+            Overlay::QuickSearch(QuickSearchState {
+                mode: SearchMode::Files,
+                ..
+            })
+        );
 
+        // Merge only shared review collaboration data from disk so a second rex-scope
+        // instance on the same repo never clobbers this pane's active scope or block ID.
         if let Ok(fresh_state) = self.store.load_by_id(self.state.id.as_str()) {
-            self.state = fresh_state;
+            self.state.threads = fresh_state.threads;
+            self.state.reviewed_hashes = fresh_state.reviewed_hashes;
+            self.state.brief = fresh_state.brief;
+            self.state.round = fresh_state.round;
+            self.state.snapshots = fresh_state.snapshots;
+            self.state.updated_at = fresh_state.updated_at;
+            if fresh_state.rex.agent_block_id.is_some() {
+                self.state.rex.agent_block_id = fresh_state.rex.agent_block_id;
+            }
+            if fresh_state.rex.viewer_block_id.is_some() {
+                self.state.rex.viewer_block_id = fresh_state.rex.viewer_block_id;
+            }
+        }
+        if let Some(cur) = self
+            .rex
+            .as_ref()
+            .and_then(|r| r.current_block.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.state.rex.review_block_id = Some(cur.to_string());
         }
 
         if harvest_replies {
@@ -5533,9 +5901,14 @@ impl App {
 
         self.file_lines_cache.clear();
         self.file_highlights_cache.clear();
-        self.repo_files_cache = None;
         self.transient_paths.clear();
-        self.clear_selection();
+
+        if quick_files_open {
+            // Refresh repo file list in place so Quick Open never drops `[repo]` hits mid-search.
+            self.repo_files_cache = Some(vcs::list_repo_files(&self.repo).unwrap_or_default());
+        } else {
+            self.repo_files_cache = None;
+        }
 
         let snapshot_ref = self.state.latest_snapshot().map(|s| s.ref_id.as_str());
         match vcs::load_diffs(
@@ -5553,6 +5926,40 @@ impl App {
             }
         }
 
+        // Preserve any open unchanged repo files across background refreshes.
+        for rel_path in prev_transient {
+            if self.diffs.iter().any(|d| d.path == rel_path) {
+                continue;
+            }
+            if let Ok(content) = vcs::read_working_file(&self.repo, &rel_path) {
+                let (importance, _muted) = classify_file(&rel_path);
+                let mut hasher = Sha256::new();
+                hasher.update(content.as_bytes());
+                let file_sha = hex::encode(hasher.finalize());
+                let symbols = extract_symbols(&rel_path, &content, &[]);
+                let lines: Vec<String> = content.lines().map(str::to_string).collect();
+                let highlights = FileHighlights::build(&rel_path, &content);
+                self.file_lines_cache.insert(rel_path.clone(), lines);
+                self.file_highlights_cache
+                    .insert(rel_path.clone(), highlights);
+                self.transient_paths.insert(rel_path.clone());
+                self.diffs.push(FileDiff {
+                    path: rel_path,
+                    old_path: None,
+                    status: FileStatus::Modified,
+                    importance,
+                    muted: false,
+                    binary: false,
+                    added: 0,
+                    deleted: 0,
+                    file_sha,
+                    hunks: Vec::new(),
+                    symbols,
+                });
+            }
+        }
+
+        let threads_before = self.state.threads.clone();
         store::recompute_drift(&mut self.state, &self.diffs);
 
         let mut harvested = 0usize;
@@ -5566,7 +5973,11 @@ impl App {
             harvested = apply_harvested_replies(&mut self.state, &self.diffs, &captured);
         }
 
-        let _ = self.store.save(&self.state);
+        // Only persist back to disk when drift recomputation or reply harvesting actually
+        // changed review state, preventing a self-triggering fs-watcher loop.
+        if harvested > 0 || self.state.threads != threads_before {
+            let _ = self.store.save(&self.state);
+        }
 
         if let Some(prev) = prev_path
             && let Some(idx) = self.diffs.iter().position(|d| d.path == prev)
@@ -5577,6 +5988,18 @@ impl App {
         }
         self.sync_rail_to_active_file();
         self.ensure_active_file_cached();
+
+        let new_file_sig = self.active_file().map(|f| {
+            (
+                f.path.clone(),
+                f.file_sha.clone(),
+                f.hunks
+                    .iter()
+                    .map(|h| h.hash.clone())
+                    .collect::<Vec<String>>(),
+            )
+        });
+        let same_active_file_content = prev_file_sig.is_some() && prev_file_sig == new_file_sig;
 
         let sym_len = self.active_file().map_or(0, |f| f.symbols.len());
         if sym_len == 0 {
@@ -5596,6 +6019,19 @@ impl App {
         }
 
         self.clamp_diff_cursor();
+
+        // Keep multi-line selection intact across refreshes when the active file did not change.
+        if !same_active_file_content {
+            self.clear_selection();
+        } else if let Some(anchor) = self.selection_anchor {
+            let max_rows = match self.view_mode {
+                ViewMode::SymbolTree => self.symbol_tree_rows().len(),
+                ViewMode::SymbolDiff | ViewMode::FullFileDiff => self.active_diff_row_count(),
+            };
+            if max_rows == 0 || anchor >= max_rows {
+                self.clear_selection();
+            }
+        }
 
         if harvested > 0 {
             self.status_message = Some(format!(
@@ -6194,19 +6630,42 @@ fn should_ignore_watch_path(path: &Path) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchKind {
+    Repo,
+    State,
+}
+
 fn start_fs_watcher(
     repo_root: &Path,
     state_dir: Option<&Path>,
-) -> Option<(RecommendedWatcher, mpsc::Receiver<()>)> {
-    let (raw_tx, raw_rx) = mpsc::channel::<()>();
-    let (ui_tx, ui_rx) = mpsc::channel::<()>();
+) -> Option<(RecommendedWatcher, mpsc::Receiver<WatchKind>)> {
+    let (raw_tx, raw_rx) = mpsc::channel::<WatchKind>();
+    let (ui_tx, ui_rx) = mpsc::channel::<WatchKind>();
+    let state_dir_owned = state_dir.map(Path::to_path_buf);
 
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<NotifyEvent>| {
             if let Ok(event) = res {
-                let relevant = event.paths.iter().any(|p| !should_ignore_watch_path(p));
-                if relevant {
-                    let _ = raw_tx.send(());
+                let mut saw_repo = false;
+                let mut saw_state = false;
+                for p in &event.paths {
+                    if should_ignore_watch_path(p) {
+                        continue;
+                    }
+                    if state_dir_owned
+                        .as_ref()
+                        .is_some_and(|sd| p.starts_with(sd))
+                    {
+                        saw_state = true;
+                    } else {
+                        saw_repo = true;
+                    }
+                }
+                if saw_repo {
+                    let _ = raw_tx.send(WatchKind::Repo);
+                } else if saw_state {
+                    let _ = raw_tx.send(WatchKind::State);
                 }
             }
         },
@@ -6222,15 +6681,153 @@ fn start_fs_watcher(
     }
 
     std::thread::spawn(move || {
-        while raw_rx.recv().is_ok() {
-            while raw_rx.recv_timeout(Duration::from_millis(250)).is_ok() {}
-            if ui_tx.send(()).is_err() {
+        while let Ok(first) = raw_rx.recv() {
+            let mut kind = first;
+            while let Ok(next) = raw_rx.recv_timeout(Duration::from_millis(250)) {
+                if next == WatchKind::Repo {
+                    kind = WatchKind::Repo;
+                }
+            }
+            if ui_tx.send(kind).is_err() {
                 break;
             }
         }
     });
 
     Some((watcher, ui_rx))
+}
+
+/// Extracts candidate symbol identifiers and their 0-based UTF-16 column offsets on a code line,
+/// skipping comments, string literals, and common language keywords. Ordered with the highest
+/// likelihood reference target first (calls, path/member targets, PascalCase types).
+pub fn extract_line_identifier_candidates(line_text: &str) -> Vec<(String, u32)> {
+    const KEYWORDS: &[&str] = &[
+        "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "crate",
+        "def", "default", "do", "dyn", "elif", "else", "end", "enum", "export", "extern", "false",
+        "finally", "fn", "for", "from", "func", "function", "go", "if", "impl", "import", "in",
+        "interface", "is", "let", "local", "loop", "match", "mod", "move", "mut", "new", "nil",
+        "not", "null", "or", "package", "pass", "private", "protected", "pub", "public", "range",
+        "ref", "return", "self", "Self", "static", "struct", "super", "switch", "then", "this",
+        "throw", "trait", "true", "try", "type", "typeof", "undefined", "unsafe", "use", "var",
+        "void", "where", "while", "with", "yield", "and",
+    ];
+
+    let bytes = line_text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_string: Option<u8> = None;
+    let mut tokens: Vec<(String, usize, usize, u32)> = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(quote) = in_string {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                in_string = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Stop at line comments (`//`, `--`, `#` when not Rust attribute `#[`).
+        if (b == b'/' && i + 1 < len && bytes[i + 1] == b'/')
+            || (b == b'-' && i + 1 < len && bytes[i + 1] == b'-')
+            || (b == b'#' && !(i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'!')))
+        {
+            break;
+        }
+
+        if b == b'"' || b == b'`' {
+            in_string = Some(b);
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let end = i;
+            let ident = &line_text[start..end];
+            if !KEYWORDS.contains(&ident) {
+                let col_utf16 = line_text[..start].encode_utf16().count() as u32;
+                tokens.push((ident.to_string(), start, end, col_utf16));
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    let trimmed = line_text.trim_start();
+    let is_import_line = trimmed.starts_with("use ")
+        || trimmed.starts_with("pub use ")
+        || trimmed.starts_with("import ")
+        || trimmed.starts_with("from ");
+
+    let mut ranked: Vec<(i32, usize, String, u32)> = tokens
+        .into_iter()
+        .enumerate()
+        .map(|(ord, (ident, start, end, col))| {
+            let before = &line_text[..start];
+            let after = line_text[end..].trim_start();
+            let mut score = 0i32;
+
+            let is_call = after.starts_with('(') || after.starts_with("::<");
+            let after_path = before.ends_with("::") || before.ends_with('.');
+            let before_path = after.starts_with("::");
+            let is_pascal = ident.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && ident.chars().any(|c| c.is_ascii_lowercase());
+            let is_lhs_binding = (before.trim_end().ends_with("let")
+                || before.trim_end().ends_with("let mut"))
+                && (after.starts_with('=') || after.starts_with(':'));
+
+            if is_import_line {
+                if !before_path {
+                    score += 90;
+                }
+                if is_pascal {
+                    score += 20;
+                }
+            }
+            if is_call {
+                score += 80;
+            }
+            if after_path {
+                score += 65;
+            }
+            if is_pascal {
+                score += 45;
+            }
+            if before_path && !is_pascal {
+                score -= 20;
+            }
+            if is_lhs_binding {
+                score -= 50;
+            }
+            if ident.len() == 1 {
+                score -= 30;
+            }
+
+            (score, ord, ident, col)
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (_, _, ident, col) in ranked {
+        if seen.insert((ident.clone(), col)) {
+            out.push((ident, col));
+        }
+    }
+    out
 }
 
 fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
@@ -6444,11 +7041,15 @@ pub fn run_tui(
             }
 
             if let Some(rx) = watcher_rx {
-                let mut changed = false;
-                while rx.try_recv().is_ok() {
-                    changed = true;
+                let mut saw_repo = false;
+                let mut saw_state = false;
+                while let Ok(kind) = rx.try_recv() {
+                    match kind {
+                        WatchKind::Repo => saw_repo = true,
+                        WatchKind::State => saw_state = true,
+                    }
                 }
-                if changed {
+                if saw_repo || (saw_state && app.disk_shared_state_differs()) {
                     app.reload_all(false);
                     continue;
                 }

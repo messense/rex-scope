@@ -344,9 +344,11 @@ struct PickOutput {
     items: Vec<PickItem>,
 }
 
-fn build_pick_items(diffs: &[FileDiff]) -> Vec<PickItem> {
+fn build_pick_items(diffs: &[FileDiff], repo_files: &[String]) -> Vec<PickItem> {
     let mut items = Vec::new();
+    let mut seen_paths = std::collections::BTreeSet::new();
     for file in diffs {
+        seen_paths.insert(file.path.as_str());
         if file.muted {
             continue;
         }
@@ -378,6 +380,22 @@ fn build_pick_items(diffs: &[FileDiff]) -> Vec<PickItem> {
                 detail: format!("+{} -{} ({})", sym.added, sym.deleted, sym.change.label()),
             });
         }
+    }
+    for path in repo_files {
+        if seen_paths.contains(path.as_str()) {
+            continue;
+        }
+        items.push(PickItem {
+            id: format!("repo:{path}"),
+            kind: "repo".to_string(),
+            file: path.clone(),
+            symbol: None,
+            title: path.clone(),
+            subtitle: "repo file".to_string(),
+            added: 0,
+            deleted: 0,
+            detail: "[repo]".to_string(),
+        });
     }
     items
 }
@@ -628,7 +646,8 @@ fn cmd_pick(args: PickArgs) -> Result<()> {
             }
         }
     }
-    let items = build_pick_items(&diffs);
+    let repo_files = vcs::list_repo_files(&repo).unwrap_or_default();
+    let items = build_pick_items(&diffs, &repo_files);
 
     if args.json {
         let out = serde_json::to_string_pretty(&PickOutput { items })?;
@@ -1177,10 +1196,13 @@ mod tests {
                 span_hash: "h".into(),
             }],
         }];
-        let items = build_pick_items(&diffs);
-        assert_eq!(items.len(), 2);
+        let repo_files = vec!["Cargo.toml".to_string(), "src/auth.rs".to_string()];
+        let items = build_pick_items(&diffs, &repo_files);
+        assert_eq!(items.len(), 3);
         assert_eq!(items[0].kind, "file");
         assert_eq!(items[1].kind, "symbol");
         assert_eq!(items[1].symbol.as_deref(), Some("verify_token"));
+        assert_eq!(items[2].kind, "repo");
+        assert_eq!(items[2].file, "Cargo.toml");
     }
 }

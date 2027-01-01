@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 const MAX_LSP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_HOVER_TIMEOUT: Duration = Duration::from_millis(2500);
+const DEFAULT_DEFINITION_TIMEOUT: Duration = Duration::from_millis(3500);
 const DEFAULT_REFERENCES_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,12 @@ pub struct HoverInfo {
     pub server_name: String,
     pub signature_and_docs: String,
     pub references: Vec<LspLocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionResult {
+    pub server_name: String,
+    pub locations: Vec<LspLocation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +280,7 @@ pub struct LspClient {
     next_id: u64,
     opened_docs: HashMap<String, (i32, String)>,
     hover_timeout: Duration,
+    definition_timeout: Duration,
     references_timeout: Duration,
 }
 
@@ -336,6 +344,7 @@ impl LspClient {
             next_id: 1,
             opened_docs: HashMap::new(),
             hover_timeout: DEFAULT_HOVER_TIMEOUT,
+            definition_timeout: DEFAULT_DEFINITION_TIMEOUT,
             references_timeout: DEFAULT_REFERENCES_TIMEOUT,
         };
 
@@ -353,6 +362,7 @@ impl LspClient {
 
     pub fn set_timeouts(&mut self, hover: Duration, references: Duration) {
         self.hover_timeout = hover;
+        self.definition_timeout = hover;
         self.references_timeout = references;
     }
 
@@ -365,6 +375,9 @@ impl LspClient {
                 "textDocument": {
                     "hover": {
                         "contentFormat": ["markdown", "plaintext"]
+                    },
+                    "definition": {
+                        "linkSupport": true
                     },
                     "references": {}
                 }
@@ -466,6 +479,30 @@ impl LspClient {
             signature_and_docs,
             references,
         })
+    }
+
+    /// Requests definition location(s) for a symbol at `(line_1based, col_0based)` via
+    /// `textDocument/definition` (supports `Location`, `Location[]`, and `LocationLink[]`).
+    pub fn definition(
+        &mut self,
+        rel_path: &str,
+        language_id: &str,
+        content: &str,
+        line_1based: u32,
+        col_0based: u32,
+    ) -> Result<Vec<LspLocation>> {
+        let uri = self.sync_document(rel_path, language_id, content)?;
+        let line_0 = line_1based.saturating_sub(1);
+
+        let def_val = self.send_request(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line_0, "character": col_0based }
+            }),
+            self.definition_timeout,
+        )?;
+        Ok(extract_definition_locations(&def_val, &self.repo_root))
     }
 
     fn send_notification(&mut self, method: &str, params: Value) -> Result<()> {
@@ -603,15 +640,11 @@ impl LspManager {
         self.clients.len()
     }
 
-    /// Lazily starts the appropriate language server on first use and queries hover + references.
-    pub fn hover_and_references(
-        &mut self,
+    fn resolve_spec_and_key(
+        &self,
         repo_root: &Path,
         rel_path: &str,
-        content: &str,
-        line_1based: u32,
-        col_0based: u32,
-    ) -> Result<HoverInfo> {
+    ) -> Result<(LspServerSpec, (String, PathBuf))> {
         let Some(spec) = server_spec_for_path(rel_path) else {
             let ext_display = Path::new(rel_path)
                 .extension()
@@ -624,32 +657,94 @@ impl LspManager {
         let canonical_root = repo_root
             .canonicalize()
             .unwrap_or_else(|_| repo_root.to_path_buf());
-        let key = (spec.language_id.to_string(), canonical_root.clone());
+        let key = (spec.language_id.to_string(), canonical_root);
+        Ok((spec, key))
+    }
 
-        if !self.clients.contains_key(&key) {
+    fn ensure_client(
+        &mut self,
+        rel_path: &str,
+        spec: &LspServerSpec,
+        key: &(String, PathBuf),
+    ) -> Result<&mut LspClient> {
+        if !self.clients.contains_key(key) {
             if find_on_path(spec.binary).is_none() {
-                bail!("{}", missing_binary_message(rel_path, &spec));
+                bail!("{}", missing_binary_message(rel_path, spec));
             }
             let client =
-                LspClient::from_command(spec.name, spec.binary, spec.args, &canonical_root)?;
+                LspClient::from_command(spec.name, spec.binary, spec.args, &key.1)?;
             self.clients.insert(key.clone(), client);
         }
+        Ok(self
+            .clients
+            .get_mut(key)
+            .expect("client inserted immediately above"))
+    }
 
+    fn evict_if_dead(&mut self, key: &(String, PathBuf), err: &anyhow::Error) {
+        let msg = err.to_string();
+        if msg.contains("exited unexpectedly") || msg.contains("stdin is closed") {
+            self.clients.remove(key);
+        }
+    }
+
+    /// Inserts a pre-initialized client (used by tests to inject a mock stdio server).
+    pub fn insert_client_for_test(
+        &mut self,
+        language_id: &str,
+        repo_root: &Path,
+        client: LspClient,
+    ) {
+        let canonical_root = repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| repo_root.to_path_buf());
+        self.clients
+            .insert((language_id.to_string(), canonical_root), client);
+    }
+
+    /// Lazily starts the appropriate language server on first use and queries hover + references.
+    pub fn hover_and_references(
+        &mut self,
+        repo_root: &Path,
+        rel_path: &str,
+        content: &str,
+        line_1based: u32,
+        col_0based: u32,
+    ) -> Result<HoverInfo> {
+        let (spec, key) = self.resolve_spec_and_key(repo_root, rel_path)?;
         let result = {
-            let client = self
-                .clients
-                .get_mut(&key)
-                .expect("client inserted immediately above");
+            let client = self.ensure_client(rel_path, &spec, &key)?;
             client.hover_and_references(rel_path, spec.language_id, content, line_1based, col_0based)
         };
-
         if let Err(ref err) = result {
-            let msg = err.to_string();
-            if msg.contains("exited unexpectedly") || msg.contains("stdin is closed") {
-                self.clients.remove(&key);
-            }
+            self.evict_if_dead(&key, err);
         }
+        result
+    }
 
+    /// Lazily starts the appropriate language server on first use and queries `textDocument/definition`.
+    pub fn definition(
+        &mut self,
+        repo_root: &Path,
+        rel_path: &str,
+        content: &str,
+        line_1based: u32,
+        col_0based: u32,
+    ) -> Result<DefinitionResult> {
+        let (spec, key) = self.resolve_spec_and_key(repo_root, rel_path)?;
+        let result = {
+            let client = self.ensure_client(rel_path, &spec, &key)?;
+            let server_name = client.server_name().to_string();
+            let locations =
+                client.definition(rel_path, spec.language_id, content, line_1based, col_0based)?;
+            Ok(DefinitionResult {
+                server_name,
+                locations,
+            })
+        };
+        if let Err(ref err) = result {
+            self.evict_if_dead(&key, err);
+        }
         result
     }
 }
@@ -748,6 +843,56 @@ fn render_hover_contents(contents: &Value) -> String {
     }
 }
 
+fn extract_single_location(item: &Value, repo_root: &Path) -> Option<LspLocation> {
+    // LocationLink: { targetUri, targetSelectionRange, targetRange }
+    if let Some(target_uri) = item.get("targetUri").and_then(Value::as_str) {
+        let start = item
+            .get("targetSelectionRange")
+            .and_then(|r| r.get("start"))
+            .or_else(|| item.get("targetRange").and_then(|r| r.get("start")))?;
+        let line_0 = start.get("line").and_then(Value::as_u64)?;
+        let col_0 = start.get("character").and_then(Value::as_u64).unwrap_or(0);
+        return Some(LspLocation {
+            file: uri_to_repo_relative(target_uri, repo_root),
+            line: (line_0 as u32).saturating_add(1),
+            col: col_0 as u32,
+        });
+    }
+
+    // Location: { uri, range }
+    let uri = item.get("uri").and_then(Value::as_str)?;
+    let start = item.get("range").and_then(|r| r.get("start"))?;
+    let line_0 = start.get("line").and_then(Value::as_u64)?;
+    let col_0 = start.get("character").and_then(Value::as_u64).unwrap_or(0);
+    Some(LspLocation {
+        file: uri_to_repo_relative(uri, repo_root),
+        line: (line_0 as u32).saturating_add(1),
+        col: col_0 as u32,
+    })
+}
+
+fn extract_definition_locations(result: &Value, repo_root: &Path) -> Vec<LspLocation> {
+    let mut out = Vec::new();
+    match result {
+        Value::Object(_) => {
+            if let Some(loc) = extract_single_location(result, repo_root) {
+                out.push(loc);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(loc) = extract_single_location(item, repo_root)
+                    && !out.contains(&loc)
+                {
+                    out.push(loc);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn extract_references(result: &Value, repo_root: &Path) -> Vec<LspLocation> {
     let Some(items) = result.as_array() else {
         return Vec::new();
@@ -755,23 +900,9 @@ fn extract_references(result: &Value, repo_root: &Path) -> Vec<LspLocation> {
 
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(uri) = item.get("uri").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(start) = item.get("range").and_then(|r| r.get("start")) else {
-            continue;
-        };
-        let Some(line_0) = start.get("line").and_then(Value::as_u64) else {
-            continue;
-        };
-        let col_0 = start.get("character").and_then(Value::as_u64).unwrap_or(0);
-
-        let loc = LspLocation {
-            file: uri_to_repo_relative(uri, repo_root),
-            line: (line_0 as u32).saturating_add(1),
-            col: col_0 as u32,
-        };
-        if !out.contains(&loc) {
+        if let Some(loc) = extract_single_location(item, repo_root)
+            && !out.contains(&loc)
+        {
             out.push(loc);
         }
     }
@@ -1113,5 +1244,152 @@ while True:
             .expect("hover succeeds even when references times out");
         assert_eq!(info.signature_and_docs, "fn fast_hover()");
         assert!(info.references.is_empty());
+    }
+
+    #[test]
+    fn extract_definition_locations_supports_all_lsp_response_shapes() {
+        let root = Path::new("/repo");
+        assert!(extract_definition_locations(&Value::Null, root).is_empty());
+
+        let single_loc = json!({
+            "uri": "file:///repo/src/defs.rs",
+            "range": {
+                "start": { "line": 9, "character": 4 },
+                "end": { "line": 9, "character": 12 }
+            }
+        });
+        assert_eq!(
+            extract_definition_locations(&single_loc, root),
+            vec![LspLocation {
+                file: "src/defs.rs".into(),
+                line: 10,
+                col: 4,
+            }]
+        );
+
+        let links = json!([
+            {
+                "targetUri": "file:///repo/src/target.rs",
+                "targetRange": {
+                    "start": { "line": 20, "character": 0 },
+                    "end": { "line": 30, "character": 1 }
+                },
+                "targetSelectionRange": {
+                    "start": { "line": 21, "character": 7 },
+                    "end": { "line": 21, "character": 15 }
+                }
+            },
+            {
+                "targetUri": "file:///repo/src/target.rs",
+                "targetSelectionRange": {
+                    "start": { "line": 21, "character": 7 },
+                    "end": { "line": 21, "character": 15 }
+                }
+            }
+        ]);
+        assert_eq!(
+            extract_definition_locations(&links, root),
+            vec![LspLocation {
+                file: "src/target.rs".into(),
+                line: 22,
+                col: 7,
+            }]
+        );
+    }
+
+    #[test]
+    fn real_stdio_mock_lsp_definition_location_link_and_manager() {
+        let tmp = tempfile::tempdir().unwrap();
+        let python = find_on_path("python3").expect("python3 required for stdio mock LSP test");
+
+        let mock_py = r#"
+import json, sys
+
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8', errors='replace').strip()
+        if not s:
+            if cl is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            cl = int(s.split(':', 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl).decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+root_uri = ""
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        root_uri = msg["params"]["rootUri"]
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": {"capabilities": {"definitionProvider": True}}})
+    elif m == "textDocument/definition":
+        pos = msg["params"]["position"]
+        if pos["line"] == 0:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": [{
+                    "targetUri": root_uri + "/src/defs.rs",
+                    "targetRange": {"start": {"line": 2, "character": 0}, "end": {"line": 5, "character": 1}},
+                    "targetSelectionRange": {"start": {"line": 3, "character": 7}, "end": {"line": 3, "character": 16}}
+                }]
+            })
+        else:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": [
+                    {"uri": root_uri + "/src/a.rs", "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}}},
+                    {"uri": root_uri + "/src/b.rs", "range": {"start": {"line": 8, "character": 4}, "end": {"line": 8, "character": 9}}}
+                ]
+            })
+    elif m == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": None})
+    elif m == "exit":
+        break
+"#;
+
+        let client = LspClient::from_command(
+            "mock-def-lsp",
+            python.to_str().unwrap(),
+            &["-u", "-c", mock_py],
+            tmp.path(),
+        )
+        .expect("spawn mock-def-lsp");
+        let mut manager = LspManager::new();
+        manager.insert_client_for_test("rust", tmp.path(), client);
+
+        let single = manager
+            .definition(tmp.path(), "src/main.rs", "fn main() { helper(); }\n", 1, 12)
+            .expect("single LocationLink definition");
+        assert_eq!(single.server_name, "mock-def-lsp");
+        assert_eq!(
+            single.locations,
+            vec![LspLocation {
+                file: "src/defs.rs".into(),
+                line: 4,
+                col: 7,
+            }]
+        );
+
+        let multi = manager
+            .definition(tmp.path(), "src/main.rs", "fn main() {\n    trait_fn();\n}\n", 2, 4)
+            .expect("multi Location definition");
+        assert_eq!(multi.locations.len(), 2);
+        assert_eq!(multi.locations[0].file, "src/a.rs");
+        assert_eq!(multi.locations[1].file, "src/b.rs");
     }
 }
