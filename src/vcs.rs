@@ -19,6 +19,12 @@ const MAX_REPO_FILES: usize = 20_000;
 
 /// Lists repository files (tracked + untracked non-ignored), deduplicated, sorted, and capped.
 pub fn list_repo_files(repo: &RepoContext) -> Result<Vec<String>> {
+    let mut files = list_worktree_files(repo)?;
+    files.truncate(MAX_REPO_FILES);
+    Ok(files)
+}
+
+pub(crate) fn list_worktree_files(repo: &RepoContext) -> Result<Vec<String>> {
     let mut files: Vec<String> = match repo.vcs {
         VcsKind::Git => {
             let raw = run_cmd_raw(
@@ -42,7 +48,6 @@ pub fn list_repo_files(repo: &RepoContext) -> Result<Vec<String>> {
     };
     files.sort();
     files.dedup();
-    files.truncate(MAX_REPO_FILES);
     Ok(files)
 }
 

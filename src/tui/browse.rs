@@ -1,0 +1,226 @@
+use super::*;
+use ratatui::Frame;
+use ratatui::style::Style;
+use ratatui::widgets::{Block, Borders, Paragraph};
+
+#[derive(Default)]
+pub(super) struct Browser {
+    pub(super) tree: Option<FileTree>,
+}
+
+#[derive(Default)]
+pub(super) struct FileTree {
+    rows: Vec<TreeRow>,
+    closed: HashSet<String>,
+    selected: usize,
+}
+
+struct TreeRow {
+    path: String,
+    directory: bool,
+}
+
+impl FileTree {
+    fn rebuild(&mut self, files: &[String], reveal: Option<&str>) {
+        let previous = self.rows.get(self.selected).map(|r| r.path.clone());
+        let target = reveal.or(previous.as_deref());
+        self.rows.clear();
+        let mut seen = HashSet::new();
+        'file: for file in files {
+            for (i, _) in file.match_indices('/') {
+                let folder = &file[..i];
+                if seen.insert(folder) {
+                    self.rows.push(TreeRow {
+                        path: folder.into(),
+                        directory: true,
+                    });
+                }
+                if self.closed.contains(folder) {
+                    continue 'file;
+                }
+            }
+            self.rows.push(TreeRow {
+                path: file.clone(),
+                directory: false,
+            });
+        }
+        self.selected = self
+            .rows
+            .iter()
+            .position(|r| Some(r.path.as_str()) == target)
+            .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
+    }
+
+    fn start(&self, area: Rect) -> usize {
+        let h = area.height.saturating_sub(1) as usize;
+        self.selected
+            .saturating_sub(h / 2)
+            .min(self.rows.len().saturating_sub(h))
+    }
+
+    pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App) {
+        let t = &app.theme;
+        let focused = app.focus == Focus::FileRail;
+        let block = Block::default()
+            .borders(Borders::RIGHT)
+            .border_style(Style::default().fg(if focused {
+                t.border_active
+            } else {
+                t.border_inactive
+            }))
+            .style(Style::default().fg(t.text).bg(t.canvas_bg));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        frame.render_widget(
+            Paragraph::new(" All Files [4]").style(Style::default().fg(t.accent)),
+            inner,
+        );
+        if self.rows.is_empty() {
+            frame.render_widget(
+                Paragraph::new("\n No files").style(Style::default().fg(t.text_muted)),
+                inner,
+            );
+            return;
+        }
+        let start = self.start(inner);
+        for (i, row) in self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(inner.height.saturating_sub(1) as usize)
+        {
+            let icon = if !row.directory {
+                " "
+            } else if self.closed.contains(&row.path) {
+                "▸"
+            } else {
+                "▾"
+            };
+            let depth = row.path.matches('/').count();
+            let indent = "  ".repeat(depth.min(inner.width.saturating_sub(10) as usize / 2));
+            let name = row.path.rsplit('/').next().unwrap_or_default();
+            let suffix = if row.directory { "/" } else { "" };
+            let label = format!("{indent}{icon} {name}{suffix}");
+            let style = render::list_selection_style(t, self.selected == i, focused);
+            frame.render_widget(
+                Paragraph::new(label).style(style),
+                Rect::new(inner.x, inner.y + 1 + (i - start) as u16, inner.width, 1),
+            );
+        }
+    }
+}
+
+impl App {
+    pub(super) fn refresh_tree(&mut self, reveal: Option<&str>) {
+        match vcs::list_worktree_files(&self.repo) {
+            Ok(files) => {
+                self.browse
+                    .tree
+                    .get_or_insert_default()
+                    .rebuild(&files, reveal);
+                self.repo_files_cache = Some(files);
+            }
+            Err(e) => self.status_message = Some(format!("Cannot list worktree files: {e}")),
+        }
+    }
+
+    fn open_tree_row(&mut self) {
+        let Some(tree) = &mut self.browse.tree else {
+            return;
+        };
+        let Some(row) = tree.rows.get(tree.selected) else {
+            return;
+        };
+        if row.directory {
+            if !tree.closed.remove(&row.path) {
+                tree.closed.insert(row.path.clone());
+            }
+            tree.rebuild(self.repo_files_cache.as_deref().unwrap_or_default(), None);
+        } else {
+            let path = row.path.clone();
+            self.open_repo_file(&path, Some(1));
+        }
+    }
+
+    pub(super) fn browse_key(&mut self, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Char('4') && key.modifiers.is_empty() {
+            if self.browse.tree.take().is_some() {
+                self.sync_rail_to_active_file();
+            } else {
+                let path = self.active_file().map(|f| f.path.clone());
+                self.refresh_tree(path.as_deref());
+                if !self.is_rail_visible(self.last_width) {
+                    self.toggle_rail();
+                }
+                self.focus = Focus::FileRail;
+            }
+            self.clear_selection();
+            return true;
+        }
+
+        let Some(tree) = self
+            .browse
+            .tree
+            .as_mut()
+            .filter(|_| self.focus == Focus::FileRail)
+        else {
+            return false;
+        };
+        let last = tree.rows.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => tree.selected = (tree.selected + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => tree.selected = tree.selected.saturating_sub(1),
+            KeyCode::PageDown => tree.selected = (tree.selected + 10).min(last),
+            KeyCode::PageUp => tree.selected = tree.selected.saturating_sub(10),
+            KeyCode::Home | KeyCode::Char('g') => tree.selected = 0,
+            KeyCode::End | KeyCode::Char('G') => tree.selected = last,
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.open_tree_row(),
+            KeyCode::Left | KeyCode::Char('h') => {
+                if let Some(row) = tree.rows.get(tree.selected) {
+                    if row.directory && !tree.closed.contains(&row.path) {
+                        self.open_tree_row();
+                    } else if let Some((parent, _)) = row.path.rsplit_once('/')
+                        && let Some(pos) = tree.rows.iter().position(|r| r.path == parent)
+                    {
+                        tree.selected = pos;
+                    }
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Char('V') => {
+                self.status_message = Some("Press 4 to mark files reviewed in Changes.".into());
+            }
+            KeyCode::Esc => self.focus = Focus::Main,
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn browse_mouse(&mut self, mouse: MouseEvent, rail: Option<Rect>) -> bool {
+        let Some(tree) = &mut self.browse.tree else {
+            return false;
+        };
+        let Some(area) = rail.filter(|r| rect_contains(*r, mouse.column, mouse.row)) else {
+            return false;
+        };
+        if mouse.column + 1 == area.right() {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if mouse.row > area.y => {
+                let i = tree.start(area) + (mouse.row - area.y - 1) as usize;
+                if i < tree.rows.len() {
+                    tree.selected = i;
+                    self.focus = Focus::FileRail;
+                    self.open_tree_row();
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                tree.selected = (tree.selected + 1).min(tree.rows.len().saturating_sub(1))
+            }
+            MouseEventKind::ScrollUp => tree.selected = tree.selected.saturating_sub(1),
+            _ => return false,
+        }
+        true
+    }
+}

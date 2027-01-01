@@ -71,7 +71,7 @@ fn chip_positive_style(t: &Theme) -> Style {
     Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
 }
 
-fn list_selection_style(t: &Theme, selected: bool, focused: bool) -> Style {
+pub(super) fn list_selection_style(t: &Theme, selected: bool, focused: bool) -> Style {
     if selected && focused {
         Style::default()
             .bg(t.selected_bg)
@@ -606,6 +606,10 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
 fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let t = &app.theme;
     app.hit_map.borrow_mut().rail_area = Some(area);
+    if let Some(tree) = &app.browse.tree {
+        tree.draw(frame, area, app);
+        return;
+    }
 
     let focused = app.focus == Focus::FileRail;
     let border_style = if focused {
@@ -5834,6 +5838,27 @@ mod tests {
             .find(|(_, t)| pred(t))
             .map(|(r, _)| *r)
             .expect("expected clickable region in hit_map")
+    }
+
+    #[test]
+    fn all_files_rail_folds_and_opens_unchanged_files_without_losing_focus_on_changes() {
+        let (tmp, mut app) = sample_app(120);
+        fs::create_dir_all(tmp.path().join("docs")).unwrap();
+        fs::write(tmp.path().join("docs/demo.md"), "# Hello from the worktree").unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(tmp.path()).status().unwrap().success());
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('4')));
+        assert!(render_to_string(&app, 120, 25).contains("demo.md"));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!render_to_string(&app, 120, 25).contains("demo.md"));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        let screen = render_to_string(&app, 120, 25);
+        assert!(screen.contains("All Files") && screen.contains("Hello from the worktree"), "{screen}");
+        assert_eq!(app.focus, Focus::Main);
+        app.handle_key(key(KeyCode::Char('4')));
+        assert!(!render_to_string(&app, 120, 25).contains("All Files"));
     }
 
     #[test]

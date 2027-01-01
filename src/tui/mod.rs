@@ -1,5 +1,6 @@
 pub mod render;
 mod display;
+mod browse;
 mod watch;
 
 #[cfg(test)]
@@ -642,6 +643,7 @@ pub struct App {
 
     pub file_lines_cache: HashMap<String, Vec<String>>,
     pub file_highlights_cache: HashMap<String, FileHighlights>,
+    browse: browse::Browser,
     pub repo_files_cache: Option<Vec<String>>,
     pub transient_paths: BTreeSet<String>,
     pub last_content_matches: Vec<ContentMatch>,
@@ -751,6 +753,7 @@ impl App {
             collapsed_folders: BTreeSet::new(),
             file_lines_cache: HashMap::new(),
             file_highlights_cache: HashMap::new(),
+            browse: browse::Browser::default(),
             repo_files_cache: None,
             transient_paths: BTreeSet::new(),
             last_content_matches: Vec::new(),
@@ -2439,6 +2442,10 @@ impl App {
             }
         }
 
+        if self.browse_key(key) {
+            return;
+        }
+
         // Multi-line range selection extension with Shift+Down/Up or Shift+J (and Shift+K while selecting).
         if self.focus == Focus::Main {
             let extend_down = (key.code == KeyCode::Down
@@ -2772,7 +2779,7 @@ impl App {
             return;
         }
 
-        if self.handle_display_mouse(mouse, rail_area) {
+        if self.handle_display_mouse(mouse, rail_area) || self.browse_mouse(mouse, rail_area) {
             return;
         }
 
@@ -6901,7 +6908,9 @@ impl App {
             self.refresh_linked_agent_label();
         }
 
-        if quick_files_open {
+        if self.browse.tree.is_some() {
+            self.refresh_tree(None);
+        } else if quick_files_open {
             // Refresh repo file list in place so Quick Open never drops `[repo]` hits mid-search.
             self.repo_files_cache = Some(vcs::list_repo_files(&self.repo).unwrap_or_default());
         } else {
