@@ -88,6 +88,113 @@ pub fn highlight_standalone_line(
     materialize_spans(text, &tokens, emphasis)
 }
 
+/// Highlights a symbol signature for the Symbols hierarchy list.
+///
+/// Uses syntax token classification for recognized code file extensions (including Rust lifetimes,
+/// primitive & PascalCase types, function names, keywords, and operators) and falls back cleanly
+/// to `TokenKind::Plain` for unrecognized file types.
+pub fn highlight_symbol_signature(path: &str, sym_kind: &str, sig: &str) -> Vec<StyledSpan> {
+    if sig.is_empty() {
+        return Vec::new();
+    }
+    if !is_recognized_code_path(path) {
+        return vec![StyledSpan {
+            text: sig.to_string(),
+            kind: TokenKind::Plain,
+            emphasized: false,
+        }];
+    }
+
+    // Separate trailing ellipsis from narrow truncation so it doesn't corrupt token boundaries.
+    let (core, has_ellipsis) = match sig.strip_suffix('…') {
+        Some(stripped) => (stripped, true),
+        None => (sig, false),
+    };
+
+    let mut tokens = lex_fallback_line(path, core);
+
+    // Ensure the leading symbol name stays highlighted even if a narrow terminal truncated
+    // the signature before its `(` parameter list.
+    let leading_kind = match sym_kind {
+        "fn" | "method" | "function" => Some(TokenKind::Function),
+        "struct" | "enum" | "trait" | "type" | "class" | "interface" => Some(TokenKind::Type),
+        _ => None,
+    };
+    if let Some(target_kind) = leading_kind {
+        let bytes = core.as_bytes();
+        let mut start = 0usize;
+        while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        if start < bytes.len() && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            let word = &core[start..end];
+            if !is_common_keyword(word) {
+                let range = start..end;
+                if let Some(existing) = tokens.iter_mut().find(|(r, _)| *r == range) {
+                    existing.1 = target_kind;
+                } else {
+                    tokens.push((range, target_kind));
+                    tokens.sort_by_key(|(r, _)| r.start);
+                }
+            }
+        }
+    }
+
+    let mut spans = materialize_spans(core, &tokens, None);
+    if has_ellipsis {
+        spans.push(StyledSpan {
+            text: "…".to_string(),
+            kind: TokenKind::Operator,
+            emphasized: false,
+        });
+    }
+    spans
+}
+
+fn is_recognized_code_path(path: &str) -> bool {
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "pyi"
+            | "go"
+            | "lua"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "kt"
+            | "swift"
+            | "rb"
+            | "cs"
+            | "zig"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "toml"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "md"
+    )
+}
+
 /// Computes changed byte ranges `(old_range, new_range)` between a paired deleted and added line
 /// using UTF-8 character-safe common prefix/suffix trimming.
 pub fn inline_diff_ranges(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
@@ -327,6 +434,27 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
             out.push((i..bytes.len(), TokenKind::Comment));
             break;
         }
+        // Rust lifetimes (`'static`, `'a`, `'_`) must not be misparsed as unclosed char strings.
+        if b == b'\'' && ext == "rs" {
+            let start = i;
+            if i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                let mut end = i + 2;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                // Char literal like `'a'` has an immediate closing quote right after 1 char.
+                if end == i + 2 && end < bytes.len() && bytes[end] == b'\'' {
+                    i = end + 1;
+                    out.push((start..i, TokenKind::String));
+                } else {
+                    i = end;
+                    out.push((start..i, TokenKind::Attribute));
+                }
+                continue;
+            }
+        }
         // Quoted strings
         if b == b'"' || b == b'\'' {
             let quote = b;
@@ -346,6 +474,22 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
             out.push((start..i, TokenKind::String));
             continue;
         }
+        // Two-char and single-char code operators (`->`, `=>`, `::`, `&`, `*`)
+        if i + 1 < bytes.len()
+            && matches!(
+                (b, bytes[i + 1]),
+                (b'-', b'>') | (b'=', b'>') | (b':', b':')
+            )
+        {
+            out.push((i..i + 2, TokenKind::Operator));
+            i += 2;
+            continue;
+        }
+        if matches!(b, b'&' | b'*') {
+            out.push((i..i + 1, TokenKind::Operator));
+            i += 1;
+            continue;
+        }
         // Numbers
         if b.is_ascii_digit()
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
@@ -360,7 +504,7 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
             out.push((start..i, TokenKind::Number));
             continue;
         }
-        // Identifiers / keywords
+        // Identifiers / keywords / primitive & named types / function calls
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -369,10 +513,12 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
             let word = &line[start..i];
             if is_common_keyword(word) {
                 out.push((start..i, TokenKind::Keyword));
-            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            } else if is_primitive_type(word) {
                 out.push((start..i, TokenKind::Type));
             } else if i < bytes.len() && bytes[i] == b'(' {
                 out.push((start..i, TokenKind::Function));
+            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                out.push((start..i, TokenKind::Type));
             }
             continue;
         }
@@ -380,6 +526,42 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
     }
 
     out
+}
+
+fn is_primitive_type(word: &str) -> bool {
+    matches!(
+        word,
+        "str"
+            | "bool"
+            | "char"
+            | "usize"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "f32"
+            | "f64"
+            | "string"
+            | "number"
+            | "boolean"
+            | "void"
+            | "any"
+            | "unknown"
+            | "never"
+            | "int"
+            | "float"
+            | "bytes"
+            | "error"
+            | "rune"
+            | "byte"
+    )
 }
 
 fn is_common_keyword(word: &str) -> bool {
@@ -525,5 +707,44 @@ mod tests {
         let spans = hl.highlight_line(Some(1), "local x = 1 -- note", None, "lua/rex_scope.lua");
         assert!(spans.iter().any(|s| s.text == "local" && s.kind == TokenKind::Keyword));
         assert!(spans.iter().any(|s| s.text == "-- note" && s.kind == TokenKind::Comment));
+    }
+
+    #[test]
+    fn symbol_signature_highlights_rust_fn_lifetimes_types_and_falls_back_for_unknown() {
+        let spans = highlight_symbol_signature(
+            "src/tui/mod.rs",
+            "fn",
+            "review_block_id(&self, tag: &'static str) -> Option<&str>",
+        );
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "review_block_id" && s.kind == TokenKind::Function));
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "self" && s.kind == TokenKind::Keyword));
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "'static" && s.kind == TokenKind::Attribute));
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "Option" && s.kind == TokenKind::Type));
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "str" && s.kind == TokenKind::Type));
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "->" && s.kind == TokenKind::Operator));
+
+        // Truncated narrow signature still highlights the leading function name.
+        let narrow = highlight_symbol_signature("src/main.rs", "fn", "parse_brief_ann…");
+        assert!(narrow
+            .iter()
+            .any(|s| s.text == "parse_brief_ann" && s.kind == TokenKind::Function));
+
+        // Unknown file extension safely falls back to plain text.
+        let unknown = highlight_symbol_signature("notes.unknownext", "fn", "foo(&self) -> Bar");
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].kind, TokenKind::Plain);
+        assert_eq!(unknown[0].text, "foo(&self) -> Bar");
     }
 }

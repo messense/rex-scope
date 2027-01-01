@@ -1,4 +1,4 @@
-use crate::highlight::{self, StyledSpan};
+use crate::highlight::{self, StyledSpan, TokenKind};
 use crate::lsp::{HoverInfo, LspLocation};
 use crate::model::{
     DiffLineKind, FileDiff, ReplyAuthor, ReviewBrief, ReviewSalience, ReviewThread, SymbolChange,
@@ -1481,13 +1481,16 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     );
                 }
 
-                let sig_style = if (salience == Some(ReviewSalience::Low) && !selected)
-                    || sym.change == SymbolChange::Unchanged
-                {
-                    Style::default().fg(t.text_muted)
-                } else {
-                    Style::default().add_modifier(Modifier::BOLD)
-                };
+                let sig_muted = (salience == Some(ReviewSalience::Low) && !selected)
+                    || (sym.change == SymbolChange::Unchanged && !selected);
+                let sig_spans = render_symbol_signature_spans(
+                    t,
+                    &file.path,
+                    &sym.kind,
+                    &display_sig,
+                    sig_muted,
+                    selected && focused,
+                );
 
                 let mut spans = vec![
                     Span::raw(" "),
@@ -1509,9 +1512,9 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     Span::styled(tree_prefix, Style::default().fg(t.text_muted)),
                     Span::styled(kind_col, Style::default().fg(t.accent)),
                     Span::raw(" "),
-                    Span::styled(display_sig, sig_style),
-                    Span::raw(" ".repeat(pad)),
                 ]);
+                spans.extend(sig_spans);
+                spans.push(Span::raw(" ".repeat(pad)));
 
                 for (i, (text, style)) in right_spans.into_iter().enumerate() {
                     if i > 0 {
@@ -2644,14 +2647,128 @@ fn thread_row_selection_style(t: &Theme, selected: bool, focused: bool) -> Style
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+fn classify_status_severity(msg: &str) -> StatusSeverity {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("cannot ")
+        || lower.contains("no lsp server")
+        || lower.contains("timed out")
+        || lower.contains("not found")
+        || lower.contains("exited unexpectedly")
+        || lower.contains("unable to")
+    {
+        StatusSeverity::Error
+    } else if lower.contains("warn")
+        || lower.contains("busy")
+        || lower.contains("queued")
+        || lower.contains("drift")
+        || lower.contains("stale")
+        || lower.contains("fallback")
+    {
+        StatusSeverity::Warning
+    } else {
+        StatusSeverity::Info
+    }
+}
+
+fn render_symbol_signature_spans(
+    t: &Theme,
+    file_path: &str,
+    sym_kind: &str,
+    display_sig: &str,
+    muted: bool,
+    selected_focused: bool,
+) -> Vec<Span<'static>> {
+    if muted {
+        return vec![Span::styled(
+            display_sig.to_string(),
+            Style::default().fg(t.text_muted),
+        )];
+    }
+
+    let styled = highlight::highlight_symbol_signature(file_path, sym_kind, display_sig);
+    let mut out = Vec::with_capacity(styled.len());
+    let mut primary_bolded = false;
+
+    for sp in styled {
+        let mut style = if sp.text == "…" {
+            Style::default().fg(if selected_focused {
+                t.selected_fg
+            } else {
+                t.text_muted
+            })
+        } else {
+            t.token_style(sp.kind)
+        };
+
+        // Bold the primary symbol identifier so names scan cleanly at a glance.
+        if !primary_bolded
+            && matches!(sp.kind, TokenKind::Function | TokenKind::Type)
+            && !sp.text.trim().is_empty()
+        {
+            style = style.add_modifier(Modifier::BOLD);
+            primary_bolded = true;
+        }
+
+        // Guarantee contrast on focused selected rows (including ANSI-16 where selected_bg is Blue).
+        if selected_focused
+            && (sp.kind == TokenKind::Plain
+                || style.fg == Some(t.selected_bg)
+                || style.fg == Some(Color::Reset)
+                || style.fg.is_none())
+        {
+            style = style.fg(t.selected_fg);
+        }
+
+        out.push(Span::styled(sp.text, style));
+    }
+
+    if out.is_empty() {
+        out.push(Span::styled(
+            display_sig.to_string(),
+            Style::default().fg(if selected_focused {
+                t.selected_fg
+            } else {
+                t.text
+            }),
+        ));
+    }
+    out
+}
+
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let t = &app.theme;
     let text = if let Some(ref msg) = app.status_message {
-        Line::from(vec![
-            Span::styled(" ● ", Style::default().fg(t.changed_fg)),
-            Span::styled(msg.as_str(), Style::default().fg(t.text)),
-            Span::styled("   [?:help  q:quit]", Style::default().fg(t.text_muted)),
-        ])
+        match classify_status_severity(msg) {
+            StatusSeverity::Error => Line::from(vec![
+                Span::styled(
+                    " ✕ ",
+                    Style::default()
+                        .fg(t.deleted_fg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(msg.as_str(), Style::default().fg(t.deleted_fg)),
+                Span::styled("   [?:help  q:quit]", Style::default().fg(t.text_muted)),
+            ]),
+            StatusSeverity::Warning => Line::from(vec![
+                Span::styled(" ! ", Style::default().fg(t.changed_fg)),
+                Span::styled(msg.as_str(), Style::default().fg(t.changed_fg)),
+                Span::styled("   [?:help  q:quit]", Style::default().fg(t.text_muted)),
+            ]),
+            StatusSeverity::Info => Line::from(vec![
+                Span::styled(" · ", Style::default().fg(t.text_muted)),
+                Span::styled(msg.as_str(), Style::default().fg(t.text_dim)),
+                Span::styled("   [?:help  q:quit]", Style::default().fg(t.text_muted)),
+            ]),
+        }
     } else if area.width < NARROW_WIDTH_THRESHOLD {
         let hint = match app.view_mode {
             ViewMode::SymbolTree => " j/k:move l/Enter:expand f:file c:comment x:explain v:scope ?:help",
@@ -5910,5 +6027,141 @@ while True:
         assert_eq!(app.active_file().map(|f| f.path.as_str()), Some("src/defs.rs"));
         let jumped_row = &app.diff_rows()[app.diff_cursor];
         assert!(matches!(jumped_row, DiffRow::Line { new_line: Some(4), .. }));
+    }
+
+    #[test]
+    fn footer_status_bar_dims_normal_messages_while_preserving_warning_and_error_visibility() {
+        assert_eq!(
+            classify_status_severity("No agent brief attached yet (`rex-scope brief --summary ...`)."),
+            StatusSeverity::Info
+        );
+        assert_eq!(
+            classify_status_severity("Agent is busy; queued 1 thread(s) for automatic flush."),
+            StatusSeverity::Warning
+        );
+        assert_eq!(
+            classify_status_severity("LSP: No LSP server installed for .rs"),
+            StatusSeverity::Error
+        );
+        assert_eq!(
+            classify_status_severity("Diff reload error: git exited with 128"),
+            StatusSeverity::Error
+        );
+
+        let (_tmp, mut app) = sample_app(120);
+        let rex_dark = "\x1b]4;0;rgb:1f1f/2525/2727\x1b\\\x1b]4;1;rgb:dddd/7a7a/7272\x1b\\\x1b]4;2;rgb:7c7c/bfbf/a0a0\x1b\\\x1b]4;3;rgb:d2d2/b0b0/7171\x1b\\\x1b]4;4;rgb:7272/9f9f/c0c0\x1b\\\x1b]4;5;rgb:a6a6/8f8f/c0c0\x1b\\\x1b]4;6;rgb:6666/c2c2/b5b5\x1b\\\x1b]4;7;rgb:c8c8/d3d3/d3d3\x1b\\";
+        app.theme = crate::theme::Theme::from_rex_vt_palette(rex_dark, Some(false)).unwrap();
+
+        let render_footer_buf = |app: &App| -> ratatui::buffer::Buffer {
+            let backend = TestBackend::new(110, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+
+        // Normal/empty info message uses muted dot + secondary text_dim (not loud yellow/white).
+        app.status_message = Some("No agent brief attached yet.".into());
+        let buf_info = render_footer_buf(&app);
+        let footer_y = 23u16;
+        assert_eq!(buf_info[(1, footer_y)].symbol(), "·");
+        assert_eq!(buf_info[(1, footer_y)].fg, app.theme.text_muted);
+        assert_eq!(buf_info[(3, footer_y)].symbol(), "N");
+        assert_eq!(buf_info[(3, footer_y)].fg, app.theme.text_dim);
+
+        // Warning message uses changed_fg.
+        app.status_message = Some("Agent busy; queued thread.".into());
+        let buf_warn = render_footer_buf(&app);
+        assert_eq!(buf_warn[(1, footer_y)].symbol(), "!");
+        assert_eq!(buf_warn[(1, footer_y)].fg, app.theme.changed_fg);
+        assert_eq!(buf_warn[(3, footer_y)].fg, app.theme.changed_fg);
+
+        // Error message uses deleted_fg.
+        app.status_message = Some("Diff reload error: failed".into());
+        let buf_err = render_footer_buf(&app);
+        assert_eq!(buf_err[(1, footer_y)].symbol(), "✕");
+        assert_eq!(buf_err[(1, footer_y)].fg, app.theme.deleted_fg);
+        assert_eq!(buf_err[(3, footer_y)].fg, app.theme.deleted_fg);
+    }
+
+    #[test]
+    fn symbols_list_signatures_render_with_theme_syntax_colors_and_safe_fallbacks() {
+        let (_tmp, mut app) = sample_app(130);
+        let rex_dark = "\x1b]4;0;rgb:1f1f/2525/2727\x1b\\\x1b]4;1;rgb:dddd/7a7a/7272\x1b\\\x1b]4;2;rgb:7c7c/bfbf/a0a0\x1b\\\x1b]4;3;rgb:d2d2/b0b0/7171\x1b\\\x1b]4;4;rgb:7272/9f9f/c0c0\x1b\\\x1b]4;5;rgb:a6a6/8f8f/c0c0\x1b\\\x1b]4;6;rgb:6666/c2c2/b5b5\x1b\\\x1b]4;7;rgb:c8c8/d3d3/d3d3\x1b\\";
+        app.theme = crate::theme::Theme::from_rex_vt_palette(rex_dark, Some(false)).unwrap();
+        app.diffs[0].symbols[0].name = "review_block_id".into();
+        app.diffs[0].symbols[0].signature =
+            "pub fn review_block_id(&self) -> Option<&str>".into();
+        app.view_mode = ViewMode::SymbolTree;
+        app.focus = Focus::Main;
+
+        let render_buf = |app: &App, w: u16, h: u16| -> ratatui::buffer::Buffer {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+
+        let find_substr_fg = |buf: &ratatui::buffer::Buffer, needle: &str| -> Option<Color> {
+            let area = buf.area;
+            for y in 0..area.height {
+                let row: String = (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect();
+                if let Some(byte_pos) = row.find(needle) {
+                    let col = row[..byte_pos].chars().count() as u16;
+                    return Some(buf[(col, y)].fg);
+                }
+            }
+            None
+        };
+
+        // Focused selected row in Rex dark theme keeps distinct function / keyword / type colors.
+        let expected_fn = app.theme.token_style(TokenKind::Function).fg.unwrap();
+        let expected_kw = app.theme.token_style(TokenKind::Keyword).fg.unwrap();
+        let expected_ty = app.theme.token_style(TokenKind::Type).fg.unwrap();
+        let buf_sel = render_buf(&app, 130, 30);
+        let fn_fg = find_substr_fg(&buf_sel, "review_block_id").expect("fn name rendered");
+        let self_fg = find_substr_fg(&buf_sel, "self").expect("self keyword rendered");
+        let opt_fg = find_substr_fg(&buf_sel, "Option").expect("Option type rendered");
+        let str_fg = find_substr_fg(&buf_sel, "str>").expect("str primitive type rendered");
+        assert_eq!(fn_fg, expected_fn);
+        assert_eq!(self_fg, expected_kw);
+        assert_eq!(opt_fg, expected_ty);
+        assert_eq!(str_fg, expected_ty);
+        assert_ne!(fn_fg, opt_fg, "function name and return type must use distinct syntax colors");
+
+        // Unselected normal row (focus in rail) also preserves distinct syntax colors.
+        app.focus = Focus::FileRail;
+        let buf_norm = render_buf(&app, 130, 30);
+        assert_eq!(find_substr_fg(&buf_norm, "review_block_id"), Some(expected_fn));
+        assert_eq!(find_substr_fg(&buf_norm, "Option"), Some(expected_ty));
+
+        // ANSI fallback contrast guard: selected row (Blue bg) never renders Blue-on-Blue fn name.
+        app.theme = crate::theme::Theme::ansi_fallback();
+        app.focus = Focus::Main;
+        let buf_ansi = render_buf(&app, 130, 30);
+        let ansi_fn_fg = find_substr_fg(&buf_ansi, "review_block_id").unwrap();
+        assert_ne!(
+            ansi_fn_fg, app.theme.selected_bg,
+            "selected row must guard against fg==selected_bg collision on ANSI fallback"
+        );
+
+        // Narrow width truncates cleanly while keeping function name highlighted.
+        app.theme = crate::theme::Theme::from_rex_vt_palette(rex_dark, Some(false)).unwrap();
+        let buf_narrow = render_buf(&app, 58, 22);
+        let narrow_fn_fg = find_substr_fg(&buf_narrow, "review_block").expect("narrow fn rendered");
+        assert_eq!(narrow_fn_fg, expected_fn);
+
+        // Unknown file extension falls back cleanly without false-positive syntax coloring.
+        let spans = render_symbol_signature_spans(
+            &app.theme,
+            "README.unknownlang",
+            "fn",
+            "review_block_id(&self) -> Option<&str>",
+            false,
+            false,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].style.fg, Some(app.theme.text));
     }
 }
