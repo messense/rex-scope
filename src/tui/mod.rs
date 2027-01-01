@@ -12,7 +12,7 @@ use crate::protocol::{
     Osc7501BlockedKind, Osc7501State, ProgramStatusReport, encode_osc7501, encode_osc7577_clear,
     encode_osc7577_resume,
 };
-use crate::rex::{AgentActivity, AgentPane, RexClient};
+use crate::rex::{AgentActivity, AgentPane, PastedPromptCheck, RexClient};
 use crate::store::{self, Store};
 use crate::symbols::{classify_file, extract_symbols};
 use crate::theme::{self, Theme};
@@ -577,6 +577,13 @@ pub struct LaunchOptions {
     pub scope: Option<DiffScope>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPasteSubmit {
+    pub block_id: String,
+    pub thread_ids: Vec<ThreadId>,
+    pub review_id: String,
+}
+
 pub struct App {
     pub repo: RepoContext,
     pub store: Store,
@@ -584,6 +591,7 @@ pub struct App {
     pub diffs: Vec<FileDiff>,
     pub rex: Option<RexClient>,
     pub linked_agent_label: Option<String>,
+    pub pending_paste_submit: Option<PendingPasteSubmit>,
     pub theme: Theme,
     pub raw_mode_active: bool,
     pub lsp: LspManager,
@@ -661,6 +669,7 @@ impl App {
             diffs,
             rex,
             linked_agent_label: None,
+            pending_paste_submit: None,
             theme: Theme::ansi_fallback(),
             raw_mode_active: false,
             lsp: LspManager::new(),
@@ -3607,6 +3616,13 @@ impl App {
 
     fn link_agent_pane(&mut self, pane: AgentPane) {
         let display = pane.display_name();
+        if self
+            .pending_paste_submit
+            .as_ref()
+            .is_some_and(|p| p.block_id != pane.block_id)
+        {
+            self.pending_paste_submit = None;
+        }
         self.state.rex.agent_block_id = Some(pane.block_id.clone());
         self.linked_agent_label = Some(display.clone());
         let _ = self.store.save(&self.state);
@@ -5824,10 +5840,84 @@ impl App {
             .map(|t| t.id.clone())
             .collect();
         if pending_ids.is_empty() {
+            if let Some(pending) = self.pending_paste_submit.clone() {
+                if submit {
+                    self.submit_pending_paste(pending);
+                } else {
+                    self.status_message = Some(format!(
+                        "Already pasted {} thread(s) to agent ({}) — press Shift+S to submit, or Enter in agent pane.",
+                        pending.thread_ids.len(),
+                        pending.block_id
+                    ));
+                }
+                return;
+            }
             self.status_message = Some("No draft or reopened threads to dispatch.".into());
             return;
         }
         self.dispatch_thread_ids(pending_ids, submit);
+    }
+
+    fn submit_pending_paste(&mut self, pending: PendingPasteSubmit) {
+        let Some(rex) = self.rex.as_ref() else {
+            self.pending_paste_submit = None;
+            self.status_message = Some("No Rex connection to submit pasted prompt.".into());
+            return;
+        };
+
+        if matches!(
+            rex.agent_status(&pending.block_id),
+            Ok(AgentActivity::Working | AgentActivity::Blocked)
+        ) {
+            self.pending_paste_submit = None;
+            self.status_message = Some(format!(
+                "Agent ({}) is already running; pasted prompt was not re-submitted.",
+                pending.block_id
+            ));
+            return;
+        }
+
+        let id_strs: Vec<&str> = pending.thread_ids.iter().map(ThreadId::as_str).collect();
+        match rex.inspect_pasted_prompt(&pending.block_id, &pending.review_id, &id_strs) {
+            PastedPromptCheck::EmptyOrSubmitted => {
+                self.pending_paste_submit = None;
+                self.status_message = Some(format!(
+                    "Pasted prompt was already submitted or cleared in agent ({}).",
+                    pending.block_id
+                ));
+            }
+            PastedPromptCheck::DifferentDraftPresent => {
+                self.pending_paste_submit = None;
+                self.status_message = Some(format!(
+                    "Agent ({}) input box changed; kept unsent draft without auto-submitting.",
+                    pending.block_id
+                ));
+            }
+            PastedPromptCheck::Unavailable => {
+                self.status_message = Some(format!(
+                    "Could not verify agent ({}) input box; press Enter in agent pane to submit.",
+                    pending.block_id
+                ));
+            }
+            PastedPromptCheck::MatchesPastedPrompt => {
+                match rex.submit_block_input(&pending.block_id) {
+                    Ok(()) => {
+                        self.pending_paste_submit = None;
+                        self.status_message = Some(format!(
+                            "Submitted {} pasted thread(s) to agent ({}).",
+                            pending.thread_ids.len(),
+                            pending.block_id
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!(
+                            "Failed to submit pasted prompt in agent ({}): {e}",
+                            pending.block_id
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     fn dispatch_thread_ids(&mut self, pending_ids: Vec<ThreadId>, submit: bool) {
@@ -5869,9 +5959,19 @@ impl App {
                     let _ = rex.ensure_watcher_running(&block_id, rev_blk, &self.state.repo_root);
                 }
                 self.status_message = Some(if has_draft {
-                    format!(
-                        "Agent input box has an unsent draft — queued {count} thread(s) until clear."
-                    )
+                    if self
+                        .pending_paste_submit
+                        .as_ref()
+                        .is_some_and(|p| p.block_id == block_id)
+                    {
+                        format!(
+                            "Agent input box still has pasted prompt — queued {count} new thread(s); submit in agent pane first."
+                        )
+                    } else {
+                        format!(
+                            "Agent input box has an unsent draft — queued {count} thread(s) until clear."
+                        )
+                    }
                 } else {
                     format!("Agent busy — queued {count} thread(s) until idle")
                 });
@@ -5926,11 +6026,20 @@ impl App {
             if let Some(ref rev_blk) = review_block {
                 let _ = rex.ensure_watcher_running(&block_id, rev_blk, &self.state.repo_root);
             }
+            if submit {
+                self.pending_paste_submit = None;
+            } else {
+                self.pending_paste_submit = Some(PendingPasteSubmit {
+                    block_id: block_id.clone(),
+                    thread_ids: claimed_ids.clone(),
+                    review_id: self.state.id.as_str().to_string(),
+                });
+            }
             self.status_message = Some(if submit {
                 format!("Sent & submitted {claimed_count} thread(s) to agent ({block_id}).")
             } else {
                 format!(
-                    "Pasted {claimed_count} thread(s) to agent ({block_id}) — press Shift+S to auto-submit."
+                    "Pasted {claimed_count} thread(s) to agent ({block_id}) — press Shift+S to submit, or Enter in agent pane."
                 )
             });
             return;
@@ -6072,6 +6181,18 @@ impl App {
             }
             if fresh_state.rex.viewer_block_id.is_some() {
                 self.state.rex.viewer_block_id = fresh_state.rex.viewer_block_id;
+            }
+            if let Some(ref pending) = self.pending_paste_submit {
+                let any_progressed = pending.thread_ids.iter().any(|tid| {
+                    self.state
+                        .threads
+                        .iter()
+                        .find(|t| &t.id == tid)
+                        .is_none_or(|t| t.status != ThreadStatus::Sent)
+                });
+                if any_progressed {
+                    self.pending_paste_submit = None;
+                }
             }
         }
         if let Some(cur) = self

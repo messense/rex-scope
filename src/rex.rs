@@ -331,6 +331,14 @@ struct TerminalTitleResponse {
     title: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PastedPromptCheck {
+    MatchesPastedPrompt,
+    EmptyOrSubmitted,
+    DifferentDraftPresent,
+    Unavailable,
+}
+
 impl RexClient {
     fn run_rex(&self, args: &[&str]) -> Result<String> {
         let output = Command::new(&self.rex_bin)
@@ -469,6 +477,11 @@ impl RexClient {
         Ok(())
     }
 
+    pub fn submit_block_input(&self, block_id: &str) -> Result<()> {
+        self.run_rex(&["send-key", "-b", block_id, "enter"])?;
+        Ok(())
+    }
+
     pub fn capture_block(&self, block_id: &str, max_lines: usize) -> Result<String> {
         let raw = self.run_rex(&["capture", "-b", block_id, "--trim", "--unwrap"])?;
         Ok(tail_lines(&raw, max_lines))
@@ -477,9 +490,30 @@ impl RexClient {
     /// Inspects the bottom lines of an agent pane to detect if the user already has
     /// unsent draft text sitting in the agent's input prompt.
     pub fn has_unsent_input_draft(&self, block_id: &str) -> bool {
-        self.capture_block(block_id, 14)
+        self.capture_block(block_id, 60)
             .map(|tail| pane_has_unsent_draft(&tail))
             .unwrap_or(false)
+    }
+
+    /// Verifies whether a previously pasted rex-scope prompt is still waiting unsubmitted
+    /// in the agent's input box, without confusing it with an empty prompt or an unrelated user draft.
+    pub fn inspect_pasted_prompt(
+        &self,
+        block_id: &str,
+        review_id: &str,
+        thread_ids: &[&str],
+    ) -> PastedPromptCheck {
+        let Ok(tail) = self.capture_block(block_id, 60) else {
+            return PastedPromptCheck::Unavailable;
+        };
+        if extract_input_box_text(&tail).is_none() {
+            return PastedPromptCheck::EmptyOrSubmitted;
+        }
+        if pane_matches_pasted_prompt(&tail, review_id, thread_ids) {
+            PastedPromptCheck::MatchesPastedPrompt
+        } else {
+            PastedPromptCheck::DifferentDraftPresent
+        }
     }
 
     pub fn sync_viewer(&self, viewer_block_id: &str, abs_path: &str) -> Result<()> {
@@ -1212,15 +1246,18 @@ fn is_placeholder_input_text(text: &str) -> bool {
         || lower.contains("auto-approved (shift+tab")
 }
 
-/// Detects whether the bottom input prompt of a captured Rex coding-agent pane already contains
-/// unsent user-typed draft text (so auto-submit does not concatenate onto and submit the draft).
-pub fn pane_has_unsent_draft(captured_tail: &str) -> bool {
+/// Extracts non-empty, non-placeholder text currently sitting inside the bottom input box
+/// of a captured Rex coding-agent pane. Returns `None` when the input box is empty or only
+/// shows an idle placeholder.
+pub fn extract_input_box_text(captured_tail: &str) -> Option<String> {
     let lines: Vec<&str> = captured_tail.lines().collect();
     if lines.is_empty() {
-        return false;
+        return None;
     }
 
-    let start_idx = lines.len().saturating_sub(12);
+    // Scan up to 60 bottom lines so tall multi-line composers (e.g. agy showing 15+ lines
+    // between top and bottom horizontal dividers) are captured in full.
+    let start_idx = lines.len().saturating_sub(60);
     let tail = &lines[start_idx..];
 
     let divider_positions: Vec<usize> = tail
@@ -1229,7 +1266,7 @@ pub fn pane_has_unsent_draft(captured_tail: &str) -> bool {
         .filter_map(|(i, l)| is_horizontal_divider_line(l).then_some(i))
         .collect();
 
-    let inspect_prompt_line = |line: &str| -> Option<bool> {
+    let clean_prompt_line = |line: &str| -> Option<Option<String>> {
         let rest = strip_input_prompt_prefix(line)?;
         let cleaned = rest
             .trim()
@@ -1238,9 +1275,9 @@ pub fn pane_has_unsent_draft(captured_tail: &str) -> bool {
             .trim_matches(['▏', '█', '▎', '▌', '▊', '▓', '▒', '░'])
             .trim();
         if cleaned.is_empty() || is_placeholder_input_text(cleaned) {
-            Some(false)
+            Some(None)
         } else {
-            Some(true)
+            Some(Some(cleaned.to_string()))
         }
     };
 
@@ -1250,35 +1287,73 @@ pub fn pane_has_unsent_draft(captured_tail: &str) -> bool {
         if last_div > prev_div + 1 {
             let box_lines = &tail[prev_div + 1..last_div];
             let mut found_prompt = false;
-            for bl in box_lines {
-                if let Some(has_text) = inspect_prompt_line(bl) {
+            let mut content = Vec::new();
+            for (idx, bl) in box_lines.iter().enumerate() {
+                if let Some(parsed) = clean_prompt_line(bl) {
                     found_prompt = true;
-                    if has_text {
-                        return true;
+                    if let Some(text) = parsed {
+                        content.push(text);
+                    }
+                } else if found_prompt || idx > 0 {
+                    let cleaned = bl
+                        .trim()
+                        .trim_matches(['│', '┃', '▏', '█', '▎', '▌', '▊', '▓', '▒', '░'])
+                        .trim();
+                    if !cleaned.is_empty() && !is_placeholder_input_text(cleaned) {
+                        content.push(cleaned.to_string());
                     }
                 }
             }
             if found_prompt {
-                if box_lines.len() > 1 {
-                    for bl in &box_lines[1..] {
-                        let cleaned = bl.trim().trim_matches(['│', '┃', '▏', '█']).trim();
-                        if !cleaned.is_empty() && !is_placeholder_input_text(cleaned) {
-                            return true;
-                        }
-                    }
-                }
-                return false;
+                return if content.is_empty() {
+                    None
+                } else {
+                    Some(content.join("\n"))
+                };
             }
         }
     }
 
-    for line in tail.iter().rev().take(6) {
-        if let Some(has_text) = inspect_prompt_line(line) {
-            return has_text;
+    for line in tail.iter().rev().take(8) {
+        if let Some(parsed) = clean_prompt_line(line) {
+            return parsed;
         }
     }
 
-    false
+    None
+}
+
+/// Detects whether the bottom input prompt of a captured Rex coding-agent pane already contains
+/// unsent user-typed draft text (so auto-submit does not concatenate onto and submit the draft).
+pub fn pane_has_unsent_draft(captured_tail: &str) -> bool {
+    extract_input_box_text(captured_tail).is_some()
+}
+
+/// Returns true if the agent pane's current input box still contains a rex-scope review prompt
+/// matching `review_id` or `thread_ids` (or a collapsed multi-line paste token).
+pub fn pane_matches_pasted_prompt(
+    captured_tail: &str,
+    review_id: &str,
+    thread_ids: &[&str],
+) -> bool {
+    let Some(input) = extract_input_box_text(captured_tail) else {
+        return false;
+    };
+    if (!review_id.is_empty() && input.contains(review_id))
+        || input.contains("rex-scope reply")
+        || input.contains("Sandbox fallback")
+        || input.contains("## Read-only threads")
+        || input.contains("## Threads")
+        || thread_ids
+            .iter()
+            .any(|id| !id.is_empty() && input.contains(&format!("### {id}")))
+    {
+        return true;
+    }
+    let lower = input.to_ascii_lowercase();
+    lower.contains("[pasted text")
+        || lower.contains("[pasted content")
+        || lower.contains("[pasted #")
 }
 
 fn tail_lines(text: &str, max_lines: usize) -> String {
@@ -1560,5 +1635,68 @@ mod tests {
 ❯ ▏
 ──────────────────────────────";
         assert!(!pane_has_unsent_draft(claude_empty_with_quote_above));
+    }
+
+    #[test]
+    fn tall_pasted_prompt_detected_and_distinguished_from_unrelated_draft() {
+        // Real agy capture after pasting a 2-thread rex-scope prompt (16 lines incl. dividers).
+        let agy_pasted_two_threads = "\
+────────────────────────────────────────────────────────────────────────────────
+> ↑ 5 more lines
+
+  ### T2 [question] (draft) — src/auth.rs:9 (`verify_session`)
+  Comment: Why 12 chars minimum?
+
+  ### T3 [question] (draft) — src/rate_limit.rs:18 (`Bucket::try_acquire`)
+  Comment: Should cost == 0 return true instead?
+
+  Rules:
+  - Report each thread via CLI: `rex-scope reply <ID> --review rev_17997f5b
+  --status addressed|needs_human|explained -m \"...\"`
+  - Sandbox fallback: print one plain line per thread
+
+────────────────────────────────────────────────────────────────────────────────
+                                                       auto · Gemini Neon · high";
+        assert!(pane_has_unsent_draft(agy_pasted_two_threads));
+        assert!(pane_matches_pasted_prompt(
+            agy_pasted_two_threads,
+            "rev_17997f5b",
+            &["T2", "T3"]
+        ));
+
+        let collapsed_paste = "\
+──────────────────────────────────────────────────
+❯ [Pasted text #1 +28 lines]
+──────────────────────────────────────────────────";
+        assert!(pane_has_unsent_draft(collapsed_paste));
+        assert!(pane_matches_pasted_prompt(
+            collapsed_paste,
+            "rev_17997f5b",
+            &["T2", "T3"]
+        ));
+
+        // Unrelated user draft must be detected by draft guard, but NOT matched as pasted prompt.
+        let unrelated_draft = "\
+────────────────────────────────────────────────────────────────────────────────
+> please refactor the retry loop before lunch
+────────────────────────────────────────────────────────────────────────────────";
+        assert!(pane_has_unsent_draft(unrelated_draft));
+        assert!(!pane_matches_pasted_prompt(
+            unrelated_draft,
+            "rev_17997f5b",
+            &["T2", "T3"]
+        ));
+
+        // Already submitted / empty composer must NOT match.
+        let idle_empty = "\
+────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────";
+        assert!(!pane_has_unsent_draft(idle_empty));
+        assert!(!pane_matches_pasted_prompt(
+            idle_empty,
+            "rev_17997f5b",
+            &["T2", "T3"]
+        ));
     }
 }

@@ -320,6 +320,17 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 app,
                 Some(ClickTarget::SendAllPending),
             );
+        } else if app.pending_paste_submit.is_some() {
+            push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+            push_header_span(
+                &mut spans,
+                &mut x,
+                area,
+                "[Submit pasted (S)]".into(),
+                chip_thread_style(t),
+                app,
+                Some(ClickTarget::SendAllPending),
+            );
         } else if open_threads > 0 {
             push_header_span(
                 &mut spans,
@@ -550,6 +561,17 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             &mut x,
             area,
             label,
+            chip_thread_style(t),
+            app,
+            Some(ClickTarget::SendAllPending),
+        );
+    } else if app.pending_paste_submit.is_some() {
+        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+        push_header_span(
+            &mut spans,
+            &mut x,
+            area,
+            "[Submit pasted (S)]".into(),
             chip_thread_style(t),
             app,
             Some(ClickTarget::SendAllPending),
@@ -4275,7 +4297,7 @@ fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: 
 
     let block = Block::default()
         .title(format!(
-            " Threads ({}) [Enter/click: jump  a: resolve  R: reopen  s/S: send  Esc: close] ",
+            " Threads ({}) [Enter/click: jump  a: resolve  R: reopen  S: send  s: paste  Esc: close] ",
             app.state.threads.len()
         ))
         .borders(Borders::ALL)
@@ -4300,9 +4322,30 @@ fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: 
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(inner);
         let banner_text = if pending == 1 {
-            " [Send All 1 Comment Now (s/S)] ".to_string()
+            " [Send All 1 Comment Now (S)] ".to_string()
         } else {
-            format!(" [Send All {pending} Comments Now (s/S)] ")
+            format!(" [Send All {pending} Comments Now (S)] ")
+        };
+        app.hit_map
+            .borrow_mut()
+            .push(chunks[0], ClickTarget::SendAllPending);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(banner_text, chip_thread_style(t)))),
+            chunks[0],
+        );
+        chunks[1]
+    } else if let Some(ref pasted) = app.pending_paste_submit
+        && inner.height >= 3
+    {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        let n = pasted.thread_ids.len();
+        let banner_text = if n == 1 {
+            " [Submit 1 Pasted Comment Now (S)] ".to_string()
+        } else {
+            format!(" [Submit {n} Pasted Comments Now (S)] ")
         };
         app.hit_map
             .borrow_mut()
@@ -5074,7 +5117,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from(format!(" c Q x        Comment ({send_now_key}=send) / Q / Explain")),
             Line::from(" n N d @      Next-Prev thread / Drawer / Agent"),
             Line::from(" a A R        Resolve / Apply / Reopen thread"),
-            Line::from(" s S o r q    Send drafts / Viewer / Reload / Quit"),
+            Line::from(" S / s / o r  Send & submit / Paste drafts / Viewer / Reload"),
             Line::raw(""),
             Line::from(Span::styled("Mouse (Shift/Option drag copies text)", heading)),
             Line::from(" Click header tabs, [Files z], rail & Brief steps"),
@@ -5103,7 +5146,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             )),
             Line::from("  n / N / d / @   Next-Prev thread / Threads drawer / Link Agent Picker"),
             Line::from("  a / A / R       Resolve or dismiss / Apply suggestion / Reopen thread"),
-            Line::from("  s / S / o / r   Dispatch drafts (paste/submit) / Rex viewer / Reload   q: Quit"),
+            Line::from("  S / s / o / r   Send & submit / Paste drafts / Rex viewer / Reload   q: Quit"),
             Line::raw(""),
             Line::from(Span::styled(
                 "Mouse  (hold Shift or Option to drag-select native terminal text)",
@@ -5675,7 +5718,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         let drawer_pending = render_to_string(&app, 120, 35);
         assert!(
-            drawer_pending.contains("[Send All 1 Comment Now (s/S)]"),
+            drawer_pending.contains("[Send All 1 Comment Now (S)]"),
             "expected batch Send All banner in threads drawer:\n{drawer_pending}"
         );
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -7622,5 +7665,253 @@ while True:
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.composer.is_none());
         assert_eq!(app.state.threads.len(), threads_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paste_then_shift_s_submits_once_and_preserves_draft_and_already_submitted_guards() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (tmp, mut app) = sample_app(130);
+        let mock_dir = tmp.path().join("mock_rex");
+        fs::create_dir_all(&mock_dir).unwrap();
+        let composer_file = mock_dir.join("composer.txt");
+        let log_file = mock_dir.join("calls.log");
+        let status_file = mock_dir.join("status.txt");
+        fs::write(
+            &composer_file,
+            "────────────────────────────────────────────────────────────────────────────────\n\
+             > Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+             ────────────────────────────────────────────────────────────────────────────────\n",
+        )
+        .unwrap();
+        fs::write(&status_file, "idle").unwrap();
+        fs::write(&log_file, "").unwrap();
+
+        let rex_script = mock_dir.join("rex");
+        let script_body = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> \"{}\"\n\
+             case \"$1\" in\n\
+               block)\n\
+                 st=$(cat \"{}\")\n\
+                 printf '{{\"records\":[{{\"state\":\"%s\",\"app\":\"agy\"}}]}}\\n' \"$st\"\n\
+                 ;;\n\
+               capture)\n\
+                 cat \"{}\"\n\
+                 ;;\n\
+               send)\n\
+                 body=$(cat)\n\
+                 printf '────────────────────────────────────────────────────────────────────────────────\\n> %s\\n────────────────────────────────────────────────────────────────────────────────\\n' \"$body\" > \"{}\"\n\
+                 ;;\n\
+               send-key)\n\
+                 printf '────────────────────────────────────────────────────────────────────────────────\\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\\n────────────────────────────────────────────────────────────────────────────────\\n' > \"{}\"\n\
+                 ;;\n\
+               do)\n\
+                 ;;\n\
+             esac\n",
+            log_file.display(),
+            status_file.display(),
+            composer_file.display(),
+            composer_file.display(),
+            composer_file.display(),
+        );
+        fs::write(&rex_script, script_body).unwrap();
+        let mut perms = fs::metadata(&rex_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&rex_script, perms).unwrap();
+
+        app.rex = Some(crate::rex::RexClient {
+            rex_bin: rex_script,
+            current_block: Some("block:review-1".into()),
+        });
+        app.state.threads.clear();
+        app.state.rex.agent_block_id = Some("block:agent-1".into());
+        app.store.save(&app.state).unwrap();
+
+        let add_draft = |app: &mut App, line: u32, body: &str| {
+            let anchor = ThreadAnchor {
+                file: "src/auth.rs".into(),
+                file_sha: Some("sha1".into()),
+                symbol_path: Some("verify_token".into()),
+                start_line: line,
+                end_line: line,
+                hunk_hash: "h1".into(),
+                snippet: "let x = 1;".into(),
+            };
+            crate::store::add_thread(
+                &mut app.state,
+                anchor,
+                ThreadIntent::Question,
+                body.into(),
+                None,
+            );
+            app.store.save(&app.state).unwrap();
+        };
+
+        // 1. Two drafts -> press `s` pastes WITHOUT --submit, shows actionable hint & header pill.
+        add_draft(&mut app, 9, "Why 12 chars minimum?");
+        add_draft(&mut app, 11, "Should cost == 0 return true?");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+
+        assert!(app.pending_paste_submit.is_some());
+        assert_eq!(app.state.threads.len(), 2);
+        assert!(app.state.threads.iter().all(|t| t.status == ThreadStatus::Sent));
+        let msg_after_s = app.status_message.clone().unwrap_or_default();
+        assert!(
+            msg_after_s.contains("Pasted 2 thread(s)") && msg_after_s.contains("Shift+S to submit"),
+            "unexpected status after `s`: {msg_after_s}"
+        );
+        let screen_after_s = render_to_string(&app, 130, 30);
+        assert!(
+            screen_after_s.contains("[Submit pasted (S)]"),
+            "expected [Submit pasted (S)] pill after paste:\n{screen_after_s}"
+        );
+
+        // Pressing `s` again must NOT duplicate-paste.
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        let calls_after_second_s = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            calls_after_second_s.lines().filter(|l| l.starts_with("send -b")).count(),
+            1,
+            "second `s` must not re-paste:\n{calls_after_second_s}"
+        );
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Already pasted 2 thread(s)"),
+            "unexpected status after second `s`: {:?}",
+            app.status_message
+        );
+
+        // Pressing `Shift+S` sends ONLY `send-key -b block:agent-1 enter` (no re-paste!).
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        assert!(app.pending_paste_submit.is_none());
+        let calls_after_shift_s = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            calls_after_shift_s.lines().filter(|l| l.starts_with("send -b")).count(),
+            1,
+            "Shift+S must NOT re-paste prompt:\n{calls_after_shift_s}"
+        );
+        assert_eq!(
+            calls_after_shift_s
+                .lines()
+                .filter(|l| *l == "send-key -b block:agent-1 enter")
+                .count(),
+            1,
+            "Shift+S must send Enter once:\n{calls_after_shift_s}"
+        );
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Submitted 2 pasted thread(s)"),
+            "unexpected status after Shift+S: {:?}",
+            app.status_message
+        );
+
+        // Pressing `Shift+S` again must NOT send a duplicate Enter.
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        let calls_after_repeat = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            calls_after_repeat
+                .lines()
+                .filter(|l| *l == "send-key -b block:agent-1 enter")
+                .count(),
+            1,
+            "repeat Shift+S must not double-submit:\n{calls_after_repeat}"
+        );
+
+        // 2. Draft guard: user replaces pasted prompt with unrelated draft -> Shift+S refuses Enter.
+        add_draft(&mut app, 12, "Check timeout constant");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app.pending_paste_submit.is_some());
+        fs::write(
+            &composer_file,
+            "────────────────────────────────────────────────────────────────────────────────\n\
+             > my own unrelated message to the agent\n\
+             ────────────────────────────────────────────────────────────────────────────────\n",
+        )
+        .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        assert!(app.pending_paste_submit.is_none());
+        let calls_after_unrelated = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            calls_after_unrelated
+                .lines()
+                .filter(|l| *l == "send-key -b block:agent-1 enter")
+                .count(),
+            1,
+            "Shift+S must NEVER submit an unrelated user draft:\n{calls_after_unrelated}"
+        );
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("input box changed"),
+            "unexpected status when draft changed: {:?}",
+            app.status_message
+        );
+
+        // 3. Already-submitted guard: user hits Enter manually in agent pane -> Shift+S sends no stray Enter.
+        fs::write(
+            &composer_file,
+            "────────────────────────────────────────────────────────────────────────────────\n\
+             > Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+             ────────────────────────────────────────────────────────────────────────────────\n",
+        )
+        .unwrap();
+        add_draft(&mut app, 13, "Check logging level");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app.pending_paste_submit.is_some());
+        // Simulate manual Enter clearing the agent composer back to idle placeholder.
+        fs::write(
+            &composer_file,
+            "────────────────────────────────────────────────────────────────────────────────\n\
+             > Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+             ────────────────────────────────────────────────────────────────────────────────\n",
+        )
+        .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        assert!(app.pending_paste_submit.is_none());
+        let calls_after_manual = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            calls_after_manual
+                .lines()
+                .filter(|l| *l == "send-key -b block:agent-1 enter")
+                .count(),
+            1,
+            "Shift+S must not send stray Enter after manual submit:\n{calls_after_manual}"
+        );
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("already submitted or cleared"),
+            "unexpected status when already submitted: {:?}",
+            app.status_message
+        );
+
+        // 4. Adding a new draft while a pasted prompt sits unsubmitted in composer -> queued safely!
+        add_draft(&mut app, 14, "First pasted draft");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app.pending_paste_submit.is_some());
+        add_draft(&mut app, 15, "New draft while pasted prompt is still in composer");
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        let last_thread = app.state.threads.last().unwrap();
+        assert_eq!(
+            last_thread.status,
+            ThreadStatus::Queued,
+            "new draft must be queued instead of concatenating onto unsubmitted pasted prompt"
+        );
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("still has pasted prompt"),
+            "unexpected status when queueing behind pasted prompt: {:?}",
+            app.status_message
+        );
     }
 }
