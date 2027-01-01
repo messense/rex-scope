@@ -5639,12 +5639,40 @@ mod tests {
     }
 
     #[test]
+    fn pull_request_lookup_survives_branch_failure_and_cancels_at_narrow_width() {
+        let (_tmp, mut app) = sample_app(40);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pr = crate::tui::pr::Panel::receiving(Default::default(), rx);
+        app.overlay = Overlay::PullRequest;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_paste("https://github.com/org/project/pull/12345\nq".into());
+        tx.send(Err(anyhow::anyhow!("No current PR"))).unwrap();
+        assert!(app.poll_pr());
+        let page = render_to_string(&app, 40, 12);
+        assert!(page.contains("No current PR") && page.contains("/pull/12345"), "{page}");
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(!render_to_string(&app, 40, 12).contains("12345"));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.overlay, Overlay::PullRequest);
+        assert!(render_to_string(&app, 40, 12).contains("/ find PR"));
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_paste("--help".into());
+        app.handle_key(key(KeyCode::Enter));
+        let invalid = render_to_string(&app, 40, 12);
+        assert!(invalid.contains("Enter a PR number"), "{invalid}");
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[test]
     fn pull_request_overlay_reflows_and_follows_comments_on_both_sides() {
         use crate::forge::{Check, Comment, Location, PullRequest};
         use crate::tui::pr::Panel;
         let (_tmp, mut app) = sample_app_with_source_file(110);
         let (tx, rx) = std::sync::mpsc::channel();
-        app.pr = Panel::Loading(rx);
+        app.pr = Panel::receiving(Default::default(), rx);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         app.handle_key(key(KeyCode::Char('P')));
         assert!(!app.poll_pr());
@@ -5661,6 +5689,7 @@ mod tests {
             }),
         };
         tx.send(Ok(PullRequest {
+            allow_local_jumps: true,
             number: 73,
             title: "Check authentication".into(),
             url: "https://git.example.org/team/repo/pull/73".into(),
@@ -5893,8 +5922,9 @@ mod tests {
         let (_tmp, mut app) = sample_app(130);
         let (tx, rx) = std::sync::mpsc::channel();
         app.overlay = Overlay::PullRequest;
-        app.pr = crate::tui::pr::Panel::Loading(rx);
+        app.pr = crate::tui::pr::Panel::receiving(Default::default(), rx);
         tx.send(Ok(PullRequest {
+            allow_local_jumps: true,
             number: 12,
             title: "Verify token".into(),
             url: "https://git.example.org/org/project/pull/12".into(),

@@ -4,7 +4,41 @@ use std::path::Path;
 use std::process::Command;
 
 pub trait Forge {
-    fn current_pull_request(&self, root: &Path) -> Result<PullRequest>;
+    fn pull_request(&self, root: &Path, target: &PullRequestTarget) -> Result<PullRequest>;
+
+    fn current_pull_request(&self, root: &Path) -> Result<PullRequest> {
+        self.pull_request(root, &PullRequestTarget::Current)
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum PullRequestTarget {
+    #[default]
+    Current,
+    Number(u64),
+    Url(String),
+}
+
+impl std::str::FromStr for PullRequestTarget {
+    type Err = anyhow::Error;
+
+    fn from_str(input: &str) -> Result<Self> {
+        let input = input.trim();
+        if input.is_empty() {
+            return Ok(Self::Current);
+        }
+        if input.starts_with("https://") && !input.contains(char::is_whitespace) {
+            return Ok(Self::Url(input.to_owned()));
+        }
+        let number = input.strip_prefix('#').unwrap_or(input);
+        ensure!(
+            number.bytes().all(|b| b.is_ascii_digit()),
+            "Enter a PR number or HTTPS URL"
+        );
+        let number = number.parse::<u64>().context("Invalid PR number")?;
+        ensure!(number > 0, "Expected a positive PR number");
+        Ok(Self::Number(number))
+    }
 }
 
 #[derive(Debug)]
@@ -20,6 +54,7 @@ pub struct PullRequest {
     pub checks: Vec<Check>,
     pub discussion: Vec<Comment>,
     pub warnings: Vec<String>,
+    pub allow_local_jumps: bool,
 }
 
 #[derive(Debug)]
@@ -86,6 +121,57 @@ impl GitHub<'_> {
             );
         }
         Ok(output.stdout)
+    }
+
+    // A pasted hostname must never choose where gh sends enterprise credentials.
+    // Resolve the checkout independently before allowing an enterprise URL.
+    fn url_selector(&self, root: &Path, input: &str) -> Result<(String, bool)> {
+        let invalid = "Expected https://host/owner/repo/pull/123";
+        let mut parts = input
+            .strip_prefix("https://")
+            .context(invalid)?
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .split('/');
+        let host = parts.next().context(invalid)?;
+        let owner = parts.next().context(invalid)?;
+        let repo = parts.next().context(invalid)?;
+        ensure!(parts.next() == Some("pull"), invalid);
+        let number = parts.next().context(invalid)?;
+        ensure!(
+            [host, owner, repo]
+                .iter()
+                .all(|s| !matches!(*s, "" | "." | "..")
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)))
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && number.parse::<u64>().is_ok_and(|n| n > 0),
+            invalid
+        );
+        let local = self.run(root, &["repo", "view", "--json", "url", "--jq", ".url"]);
+        let url = match local {
+            Ok(bytes) => String::from_utf8(bytes).context("Invalid gh repo view response")?,
+            Err(_) if host.eq_ignore_ascii_case("github.com") => String::new(),
+            Err(e) => {
+                return Err(e.context("Could not verify this checkout’s GitHub Enterprise host"));
+            }
+        };
+        let local = url
+            .trim()
+            .trim_end_matches('/')
+            .split_once("://")
+            .map_or("", |(_, base)| base);
+        ensure!(
+            host.eq_ignore_ascii_case("github.com")
+                || local
+                    .split_once('/')
+                    .is_some_and(|(h, _)| h.eq_ignore_ascii_case(host)),
+            "Use a github.com link or a PR on this checkout’s GitHub Enterprise host"
+        );
+        let base = format!("{host}/{owner}/{repo}");
+        let same_repo = local.eq_ignore_ascii_case(&base);
+        Ok((format!("https://{base}/pull/{number}"), same_repo))
     }
 
     fn inline_comments(&self, root: &Path, pr: &PullRequest) -> Result<Vec<Comment>> {
@@ -186,11 +272,22 @@ struct View {
 }
 
 impl Forge for GitHub<'_> {
-    fn current_pull_request(&self, root: &Path) -> Result<PullRequest> {
+    fn pull_request(&self, root: &Path, target: &PullRequestTarget) -> Result<PullRequest> {
         const FIELDS: &str =
             "number,state,isDraft,title,body,author,url,headRefName,baseRefName,comments,reviews";
         let mut warnings = Vec::new();
-        let view = |fields: &str| self.run(root, &["pr", "view", "--json", fields]);
+        let (selector, allow_local_jumps) = match target {
+            PullRequestTarget::Current => (None, true),
+            PullRequestTarget::Number(n) => (Some(n.to_string()), true),
+            PullRequestTarget::Url(url) => {
+                let (url, same_repo) = self.url_selector(root, url)?;
+                (Some(url), same_repo)
+            }
+        };
+        let view = |fields: &str| match &selector {
+            Some(target) => self.run(root, &["pr", "view", target, "--json", fields]),
+            None => self.run(root, &["pr", "view", "--json", fields]),
+        };
         let data = match view(&format!("{FIELDS},statusCheckRollup")) {
             Ok(bytes) => bytes,
             Err(error) if error.to_string().to_lowercase().contains("check") => {
@@ -246,6 +343,7 @@ impl Forge for GitHub<'_> {
             checks,
             discussion,
             warnings,
+            allow_local_jumps,
         };
         match self.inline_comments(root, &pr) {
             Ok(comments) => pr.discussion.extend(comments),
@@ -273,7 +371,15 @@ test -z "${GH_REPO:-}"
 test "$GH_PROMPT_DISABLED" = 1
 host=$(cat host)
 case "$1" in
+repo)
+    test "$*" = "repo view --json url --jq .url"
+    echo "https://$host/base/repo"
+    ;;
 pr)
+    if [ -f selector ]; then
+        test "$3" = "$(cat selector)" || exit 3
+        set -- "$1" "$2" "$4" "$5"
+    fi
     test "$2" = view && test "$3" = --json && test "$#" = 4 || exit 2
     if [ -f denied ] && echo "$4" | grep -q statusCheckRollup; then
         echo "checks permission denied" >&2; exit 1
@@ -307,10 +413,60 @@ esac
             assert_eq!(pr.discussion[1].review_state.as_deref(), Some("APPROVED"));
             let loc = pr.discussion[3].location.as_ref().unwrap();
             assert!(loc.outdated && loc.old_side && loc.line == Some(5));
+            let expected = format!("https://{host}/base/repo/pull/42");
+            for (query, selector) in [
+                ("#42".to_owned(), "42"),
+                ("42".to_owned(), "42"),
+                (format!("{expected}/files#diff-a"), expected.as_str()),
+                (format!("{expected}?query=1"), expected.as_str()),
+            ] {
+                std::fs::write(root.join("selector"), selector).unwrap();
+                let pr = forge.pull_request(root, &query.parse().unwrap()).unwrap();
+                assert!(pr.allow_local_jumps);
+                assert_eq!(pr.discussion.len(), 4);
+            }
+            let other = format!("https://{host}/other/repo/pull/42");
+            std::fs::write(root.join("selector"), &other).unwrap();
+            let pr = forge.pull_request(root, &other.parse().unwrap()).unwrap();
+            assert!(!pr.allow_local_jumps);
+            std::fs::remove_file(root.join("selector")).unwrap();
         }
         std::fs::write(root.join("denied"), "").unwrap();
         let pr = forge.current_pull_request(root).unwrap();
         assert_eq!(pr.warnings.len(), 2);
         assert_eq!(pr.discussion.len(), 2);
+        std::fs::write(root.join("selector"), "42").unwrap();
+        let pr = forge
+            .pull_request(root, &PullRequestTarget::Number(42))
+            .unwrap();
+        assert_eq!(pr.warnings.len(), 2);
+        assert_eq!(pr.discussion.len(), 2);
+        for invalid in [
+            "https://foreign.example/base/repo/pull/42",
+            "https://git.corp.example/base/repo/issues/42",
+            "https://github.com/../repo/pull/42",
+            "https://github.com/base/repo/pull/0",
+            "https://user:pass@github.com/base/repo/pull/42",
+        ] {
+            assert!(forge.url_selector(root, invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn pull_request_selectors_only_accept_numbers_or_https_links() {
+        assert_eq!(
+            " ".parse::<PullRequestTarget>().unwrap(),
+            PullRequestTarget::Current
+        );
+        for invalid in [
+            "--help",
+            "#0",
+            "1 2",
+            "-3",
+            "branch",
+            "http://host/r/r/pull/42",
+        ] {
+            assert!(invalid.parse::<PullRequestTarget>().is_err(), "{invalid}");
+        }
     }
 }

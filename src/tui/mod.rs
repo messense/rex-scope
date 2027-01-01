@@ -2309,6 +2309,8 @@ impl App {
         if let Some(comp) = self.composer.as_mut() {
             comp.current_buffer_mut().push_str(&text);
             comp.scroll = None;
+        } else if self.overlay == Overlay::PullRequest {
+            self.pr.paste(&text);
         } else if let Overlay::Preview { edit: Some(note), .. } = &mut self.overlay {
             note.push_str(&text);
         } else {

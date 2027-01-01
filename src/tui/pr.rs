@@ -1,26 +1,40 @@
 use super::{App, ClickTarget, DiffLayout, DiffRow, Overlay, SplitRow, apply_delta, render};
-use crate::forge::{Forge, GitHub, Location, PullRequest};
+use crate::forge::{Forge, GitHub, Location, PullRequest, PullRequestTarget};
 use crate::theme::Theme;
 use anyhow::Result;
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 use std::ops::Range;
 use std::path::{Component, Path};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
-pub(super) enum Panel {
+pub(super) struct Panel {
+    target: PullRequestTarget,
+    lookup: Option<Lookup>,
+    response: Response,
+}
+
+#[derive(Default)]
+struct Lookup {
+    input: String,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+enum Response {
     #[default]
     Closed,
     Loading(Receiver<Result<PullRequest>>),
     Ready(Box<Page>),
 }
 
-pub(super) struct Page {
+struct Page {
     data: Result<PullRequest>,
     cursor: usize,
     lines: Vec<Line<'static>>,
@@ -131,9 +145,26 @@ impl Page {
 }
 
 impl Panel {
+    pub(super) fn receiving(target: PullRequestTarget, rx: Receiver<Result<PullRequest>>) -> Self {
+        Self {
+            target,
+            lookup: None,
+            response: Response::Loading(rx),
+        }
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        if let Some(lookup) = &mut self.lookup {
+            lookup.error = None;
+            lookup
+                .input
+                .push_str(text.trim().lines().next().unwrap_or_default());
+        }
+    }
+
     pub(super) fn resize(&mut self, width: u16, theme: &Theme) {
         if width >= 40
-            && let Self::Ready(page) = self
+            && let Response::Ready(page) = &mut self.response
         {
             let selected = page
                 .links
@@ -149,33 +180,37 @@ impl Panel {
     }
 
     pub(super) fn scroll(&mut self, delta: isize) {
-        if let Self::Ready(page) = self {
+        if let Response::Ready(page) = &mut self.response {
             page.cursor = apply_delta(page.cursor, delta, page.lines.len());
             page.notice = None;
         }
     }
 
     pub(super) fn loading(&self) -> bool {
-        matches!(self, Self::Loading(_))
+        matches!(self.response, Response::Loading(_))
     }
 }
 
 impl App {
     pub(super) fn open_pr(&mut self) {
         self.overlay = Overlay::PullRequest;
-        if self.pr.loading() {
-            return;
+        self.pr.lookup = None;
+        if !self.pr.loading() || self.pr.target != PullRequestTarget::Current {
+            self.fetch_pr(PullRequestTarget::Current);
         }
+    }
+
+    fn fetch_pr(&mut self, target: PullRequestTarget) {
         let (tx, rx) = mpsc::channel();
         let root = self.repo.root.clone();
-        self.pr = Panel::Loading(rx);
+        self.pr = Panel::receiving(target.clone(), rx);
         std::thread::spawn(move || {
-            let _ = tx.send(GitHub::default().current_pull_request(&root));
+            let _ = tx.send(GitHub::default().pull_request(&root, &target));
         });
     }
 
     pub(super) fn poll_pr(&mut self) -> bool {
-        let Panel::Loading(rx) = &self.pr else {
+        let Response::Loading(rx) = &self.pr.response else {
             return false;
         };
         let data = match rx.try_recv() {
@@ -184,10 +219,10 @@ impl App {
             Ok(pr) => pr,
         };
         if self.overlay != Overlay::PullRequest {
-            self.pr = Panel::Closed;
+            self.pr = Panel::default();
             return false;
         }
-        self.pr = Panel::Ready(Box::new(Page {
+        self.pr.response = Response::Ready(Box::new(Page {
             data,
             cursor: 0,
             lines: Vec::new(),
@@ -199,9 +234,26 @@ impl App {
     }
 
     pub(super) fn pr_key(&mut self, key: KeyCode) {
+        if let Some(lookup) = &mut self.pr.lookup {
+            lookup.error = None;
+            match key {
+                KeyCode::Esc => self.pr.lookup = None,
+                KeyCode::Enter => match lookup.input.parse() {
+                    Ok(target) => self.fetch_pr(target),
+                    Err(e) => lookup.error = Some(format!("{e}")),
+                },
+                KeyCode::Backspace => {
+                    lookup.input.pop();
+                }
+                KeyCode::Char(c) if !c.is_control() => lookup.input.push(c),
+                _ => {}
+            }
+            return;
+        }
         match key {
             KeyCode::Char('P' | 'q') | KeyCode::Esc => self.overlay = Overlay::None,
-            KeyCode::Char('r') => self.open_pr(),
+            KeyCode::Char('/') => self.pr.lookup = Some(Lookup::default()),
+            KeyCode::Char('r') if !self.pr.loading() => self.fetch_pr(self.pr.target.clone()),
             KeyCode::Char('j') | KeyCode::Down => self.pr.scroll(1),
             KeyCode::Char('k') | KeyCode::Up => self.pr.scroll(-1),
             KeyCode::PageDown | KeyCode::PageUp | KeyCode::Char(' ') => {
@@ -217,7 +269,7 @@ impl App {
                 });
             }
             _ => {
-                let Panel::Ready(page) = &mut self.pr else {
+                let Response::Ready(page) = &mut self.pr.response else {
                     return;
                 };
                 page.notice = None;
@@ -255,12 +307,16 @@ impl App {
     }
 
     pub(super) fn pr_jump(&mut self, row: usize) {
-        let Panel::Ready(page) = &mut self.pr else {
+        let Response::Ready(page) = &mut self.pr.response else {
             return;
         };
         let Some(loc) = page.location(row).cloned() else {
             return;
         };
+        if page.data.as_ref().is_ok_and(|pr| !pr.allow_local_jumps) {
+            page.notice = Some(" Other repo · o open in browser ".into());
+            return;
+        }
         let file = Path::new(&loc.path);
         let path = self.repo.root.join(file);
         let outside = path.canonicalize().is_ok_and(|p| {
@@ -320,19 +376,30 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut map = app.hit_map.borrow_mut();
     map.overlay_modal_area = Some(modal);
     let mut title = " Pull request ".to_string();
-    let mut hint = " r refresh · Esc close ".to_string();
-    if let Panel::Ready(page) = &app.pr {
-        title = format!(" Pull request  {}/{} ", page.cursor + 1, page.lines.len());
-        if page.data.is_ok() {
-            hint = if modal.width < 66 {
-                " n/N · Enter · o web · r · Esc ".into()
-            } else {
-                " n/N inline · Enter jump · o browser · r refresh · Esc close ".into()
-            };
+    let mut hint = " / find PR · r refresh · Esc close ".to_string();
+    if let Response::Ready(page) = &app.pr.response {
+        if let Ok(pr) = &page.data {
+            title = format!(" Pull request  {}/{} ", page.cursor + 1, page.lines.len());
+            hint = match (pr.allow_local_jumps, modal.width) {
+                (false, _) => " / find PR · n/N · o web · r · Esc ",
+                (_, 0..=50) => " / PR · n/N · Enter · o · r · Esc ",
+                (_, 51..=72) => " / find PR · n/N · Enter jump · o web · r · Esc ",
+                _ => " / find PR · n/N inline · Enter jump · o browser · r refresh · Esc close ",
+            }
+            .into();
         }
         if let Some(note) = &page.notice {
             hint = note.clone();
         }
+    }
+    if let Some(lookup) = &app.pr.lookup {
+        hint = lookup.error.clone().unwrap_or_else(|| {
+            if lookup.input.is_empty() {
+                " Enter current branch · Esc cancel ".into()
+            } else {
+                " Enter open · Esc cancel ".into()
+            }
+        });
     }
     let border = Style::default().fg(t.accent);
     let block = Block::bordered()
@@ -341,12 +408,51 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .style(Style::default().fg(t.text).bg(t.surface_bg))
         .title(Line::styled(title, border.add_modifier(Modifier::BOLD)))
         .title_bottom(Line::styled(hint, Style::default().fg(t.text_muted)));
-    let inner = block.inner(modal);
+    let mut inner = block.inner(modal);
     frame.render_widget(Clear, modal);
     frame.render_widget(block, modal);
-    let Panel::Ready(page) = &app.pr else {
+    if let Some(lookup) = &app.pr.lookup
+        && inner.height > 0
+    {
+        let label = "PR  ";
+        let area = Rect { height: 1, ..inner };
+        let max = usize::from(area.width.saturating_sub(label.width() as u16 + 1));
+        let input = lookup.input.as_str();
+        let mut value = input;
+        if input.width() > max {
+            let mut width = 0;
+            for (i, c) in input.char_indices().rev() {
+                width += unicode_width::UnicodeWidthChar::width(c).unwrap_or_default();
+                if width > max {
+                    value = &input[i + c.len_utf8()..];
+                    break;
+                }
+            }
+        }
+        let field = if input.is_empty() {
+            Span::styled(
+                "Number or pull request URL",
+                Style::default().fg(t.text_muted),
+            )
+        } else {
+            Span::styled(value, Style::default().fg(t.text))
+        };
+        let line = Line::from(vec![Span::styled(label, border), field]);
         frame.render_widget(
-            Paragraph::new("Finding this branch’s PR…").style(Style::default().fg(t.text_muted)),
+            Paragraph::new(line).style(Style::default().bg(t.selected_unfocused_bg)),
+            area,
+        );
+        frame.set_cursor_position((area.x + (label.width() + value.width()) as u16, area.y));
+        inner.y += 1;
+        inner.height -= 1;
+    }
+    let Response::Ready(page) = &app.pr.response else {
+        frame.render_widget(
+            Paragraph::new(match app.pr.target {
+                PullRequestTarget::Current => "Finding this branch’s PR…",
+                _ => "Loading pull request…",
+            })
+            .style(Style::default().fg(t.text_muted)),
             inner,
         );
         return;
@@ -355,11 +461,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let start = render::compute_scroll(page.cursor, page.lines.len(), height);
     for (i, line) in page.lines.iter().enumerate().skip(start).take(height) {
         let row = Rect::new(inner.x, inner.y + (i - start) as u16, inner.width, 1);
-        if page.location(i).is_some() {
+        if page.location(i).is_some() && app.pr.lookup.is_none() {
             map.push(row, ClickTarget::OverlayItem(i));
         }
         let mut paragraph = Paragraph::new(line.clone());
-        if i == page.cursor {
+        if i == page.cursor && app.pr.lookup.is_none() {
             frame.render_widget(
                 Paragraph::new("▸").style(border),
                 Rect::new(row.x - 1, row.y, 1, 1),
