@@ -1,4 +1,4 @@
-use super::display::{split_gutter, unified_gutter, wrap_spans};
+use super::display::{CodeRow, split_gutter, unified_gutter, wrap_spans};
 use crate::highlight::{self, StyledSpan, TokenKind};
 use crate::lsp::{HoverInfo, LspLocation};
 use crate::model::{
@@ -115,6 +115,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
 
     draw_header(frame, root[0], app);
     draw_body(frame, root[1], app, area.width);
+    app.highlight_drag(frame);
     if let Some(message) = &app.status_message {
         draw_status(
             frame,
@@ -2763,12 +2764,11 @@ fn draw_split_diff_rows(
                     app,
                     file_path,
                     left.as_ref(),
-                    left_w,
+                    Rect::new(area.x, row_y, left_w as u16, item_h as u16),
                     selected,
                     in_range,
                     focused,
                     true,
-                    item_h,
                 );
 
                 let show_chips = !app.display.wrap && selected && focused && range_info.is_none() && right_w >= 34;
@@ -2786,12 +2786,11 @@ fn draw_split_diff_rows(
                     app,
                     file_path,
                     right.as_ref(),
-                    right_code_w,
+                    Rect::new(area.x + (left_w + sep_w) as u16, row_y, right_code_w as u16, item_h as u16),
                     selected,
                     in_range,
                     focused,
                     false,
-                    item_h,
                 );
 
                 for (mut spans, right) in left_rows.into_iter().zip(right_rows) {
@@ -2930,7 +2929,8 @@ fn render_unified_code_line(
 
     let styled = highlight_code_line(app, file_path, kind, new_line, text, emphasis);
     let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
-    let mut rows = code_rows(app, spans, code_spans, code_budget, base_bg, limit);
+    let code_area = Rect::new(area.x + gutter_chars as u16, row_y, code_budget as u16, limit as u16);
+    let mut rows = code_rows(app, spans, code_spans, code_area, base_bg, false);
     if let Some((comment_target, explain_target)) = chips {
         let chip_x = area.x.saturating_add((gutter_chars + code_budget) as u16);
         push_inline_action_chips(
@@ -2983,13 +2983,14 @@ fn render_split_side(
     app: &App,
     file_path: &str,
     side: Option<&SplitSide>,
-    width: usize,
+    area: Rect,
     selected: bool,
     in_range: bool,
     focused: bool,
     is_left: bool,
-    height: usize,
 ) -> Vec<Vec<Span<'static>>> {
+    let width = area.width as usize;
+    let height = area.height as usize;
     let t = &app.theme;
     if width == 0 {
         return Vec::new();
@@ -3055,25 +3056,51 @@ fn render_split_side(
         Span::styled(format!("{ln_str} "), gutter_style),
         Span::styled(format!("{sigil} "), sigil_style),
     ];
-    code_rows(app, spans, code_spans, code_w, base_bg, height)
+    let code_area = Rect::new(area.x + gutter_w as u16, area.y, code_w as u16, area.height);
+    code_rows(app, spans, code_spans, code_area, base_bg, is_left)
 }
 
 fn code_rows(
     app: &App,
     mut spans: Vec<Span<'static>>,
     code_spans: Vec<Span<'static>>,
-    code_w: usize,
+    area: Rect,
     base_bg: Option<Color>,
-    height: usize,
+    left: bool,
 ) -> Vec<Vec<Span<'static>>> {
-    if !app.display.wrap || code_w < 2 {
-        spans.extend(code_window(app, code_spans, code_w, base_bg));
+    let width = area.width as usize;
+    let height = area.height as usize;
+    let gutter_w = spans.iter().map(Span::width).sum();
+    let fill = with_opt_bg(Style::default(), base_bg);
+    if !app.display.wrap || width < 2 {
+        let (body, content) = code_window(app, code_spans, width, base_bg);
+        let text = body[content.clone()].iter().map(|s| s.content.as_ref()).collect();
+        let x = area.x + content.start as u16;
+        app.hit_map.borrow_mut().code_rows.push(CodeRow {
+            area: Rect::new(x, area.y, area.right().saturating_sub(x), 1),
+            left,
+            continuation: false,
+            text,
+        });
+        spans.extend(body);
         return vec![spans];
     }
-    let fill = with_opt_bg(Style::default(), base_bg);
-    let gutter_w = spans.iter().map(Span::width).sum();
-    let mut rows = wrap_spans(code_spans, code_w, height, fill);
-    rows.resize_with(height, || vec![Span::styled(" ".repeat(code_w), fill)]);
+
+    let mut rows = wrap_spans(code_spans, width, height);
+    for (i, row) in rows.iter_mut().enumerate() {
+        let text: String = row.iter().map(|s| s.content.as_ref()).collect();
+        let padding = width.saturating_sub(text.width());
+        if padding > 0 {
+            row.push(Span::styled(" ".repeat(padding), fill));
+        }
+        app.hit_map.borrow_mut().code_rows.push(CodeRow {
+            area: Rect { y: area.y + i as u16, height: 1, ..area },
+            left,
+            continuation: i > 0,
+            text,
+        });
+    }
+    rows.resize_with(height, || vec![Span::styled(" ".repeat(width), fill)]);
     for (i, row) in rows.iter_mut().enumerate() {
         let mut prefix = if i == 0 {
             std::mem::take(&mut spans)
@@ -3183,9 +3210,9 @@ fn code_window(
     spans: Vec<Span<'static>>,
     width: usize,
     fill_bg: Option<Color>,
-) -> Vec<Span<'static>> {
+) -> (Vec<Span<'static>>, Range<usize>) {
     if width == 0 {
-        return Vec::new();
+        return (Vec::new(), 0..0);
     }
     let total_width: usize = spans.iter().map(Span::width).sum();
     if total_width > width {
@@ -3206,11 +3233,12 @@ fn code_window(
     }
 
     if offset == 0 && !has_right {
+        let count = spans.len();
         out.extend(spans);
         if total_width < width {
             out.push(Span::styled(" ".repeat(width - total_width), fill));
         }
-        return out;
+        return (out, 0..count);
     }
 
     // Keep both split sides on the same display columns even when a wide glyph
@@ -3248,13 +3276,14 @@ fn code_window(
             out.push(Span::styled(visible, span.style));
         }
     }
+    let content = usize::from(has_left)..out.len();
     if used < body_width {
         out.push(Span::styled(" ".repeat(body_width - used), fill));
     }
     if has_right {
         out.push(Span::styled("…", marker));
     }
-    out
+    (out, content)
 }
 
 fn render_thread_header_line(
@@ -6102,6 +6131,40 @@ mod tests {
     }
 
     #[test]
+    fn drag_copies_visible_code_without_chrome_or_wrap_breaks() {
+        use crate::tui::display::select;
+        let (_tmp, mut app) = sample_app(120);
+        app.view_mode = ViewMode::FullFileDiff;
+        app.diff_layout = DiffLayout::Split;
+        app.state.brief = None;
+        app.state.threads.clear();
+        let text = format!("a界{}z", "λ".repeat(96));
+        app.diffs[0].hunks[0].lines[2].text = text.clone();
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        render_to_string(&app, 120, 32);
+        let rows = app.hit_map.borrow().code_rows.clone();
+        let first = rows.iter().find(|r| !r.left && r.text.starts_with("a界")).unwrap();
+        let last = rows.iter().find(|r| !r.left && r.text.ends_with('z')).unwrap();
+        let start = (first.area.y, first.area.x + 2);
+        let end = (last.area.y, last.area.right() - 1);
+        assert_eq!(select(&rows, end, start, false, None), &text[1..]);
+        let cursor = app.diff_cursor;
+        app.handle_mouse(click_left(start.1, start.0));
+        app.handle_mouse(drag_left(end.1, end.0));
+        render_to_string(&app, 120, 32);
+        assert_eq!(app.diff_cursor, cursor);
+        assert!(app.selection_anchor.is_none());
+        assert!(!app.gutter_dragging);
+        // Cancel without modifying the system clipboard.
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert!(app.display.drag.is_none());
+        render_to_string(&app, 120, 32);
+        let map = app.hit_map.borrow();
+        let clipped = map.code_rows.iter().find(|r| r.text.starts_with("a界")).unwrap();
+        assert!(!clipped.text.contains('…'));
+    }
+
+    #[test]
     fn soft_wrap_keeps_logical_rows_and_gutter_targets() {
         for (width, mode, layout) in [
             (60, ViewMode::FullFileDiff, DiffLayout::Unified),
@@ -6191,18 +6254,18 @@ mod tests {
             Span::styled("界e\u{301}", Style::default().fg(Color::Red)),
             Span::styled("👩‍💻尾", Style::default().fg(Color::Green)),
         ];
-        let head = code_window(&app, sample.clone(), 5, None);
+        let (head, _) = code_window(&app, sample.clone(), 5, None);
         assert_eq!(head.iter().map(Span::width).sum::<usize>(), 5);
         assert_eq!(head.iter().map(|s| s.content.as_ref()).collect::<String>(), "界e\u{301} …");
 
         app.code_offset = 1;
-        let middle = code_window(&app, sample.clone(), 5, None);
+        let (middle, _) = code_window(&app, sample.clone(), 5, None);
         assert_eq!(middle.iter().map(Span::width).sum::<usize>(), 5);
         assert_eq!(middle.iter().map(|s| s.content.as_ref()).collect::<String>(), "‹ e\u{301} …");
         assert_eq!(middle[1].style.fg, Some(Color::Red));
 
         app.code_offset = 3;
-        let tail = code_window(&app, sample, 5, None);
+        let (tail, _) = code_window(&app, sample, 5, None);
         assert_eq!(tail.iter().map(Span::width).sum::<usize>(), 5);
         assert_eq!(tail.iter().map(|s| s.content.as_ref()).collect::<String>(), "‹👩‍💻尾");
         assert_eq!(tail[1].style.fg, Some(Color::Green));
@@ -6626,6 +6689,7 @@ mod tests {
         });
         // Click code body area (past gutter) -> selects that line without opening composer yet.
         app.handle_mouse(click_left(line_rect.x + 20, line_rect.y));
+        app.handle_mouse(release_left(line_rect.x + 20, line_rect.y));
         assert_eq!(app.focus, Focus::Main);
         assert_eq!(app.diff_cursor, add_row_idx);
         assert!(app.composer.is_none());

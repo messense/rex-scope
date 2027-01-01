@@ -1,13 +1,17 @@
-use ratatui::style::Style;
+use ratatui::Frame;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
 
-use super::{App, MouseButton, MouseEvent, MouseEventKind, NARROW_WIDTH_THRESHOLD, Rect};
+use super::{
+    App, ClickTarget, MouseButton, MouseEvent, MouseEventKind, NARROW_WIDTH_THRESHOLD, Rect,
+    RexClient, rect_contains,
+};
 
 #[derive(Default)]
 pub(super) struct DisplayState {
     rail_width: Option<u16>,
-    resizing: bool,
+    pub(super) drag: Option<Drag>,
     pub(super) wrap: bool,
 }
 
@@ -41,27 +45,160 @@ impl App {
     }
 
     pub(super) fn handle_display_mouse(&mut self, mouse: MouseEvent, rail: Option<Rect>) -> bool {
+        let position = (mouse.row, mouse.column);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.display.resizing = rail.is_some_and(|r| {
+                self.display.drag = None;
+                if rail.is_some_and(|r| {
                     mouse.column.saturating_add(1) == r.right()
                         && (r.y..r.bottom()).contains(&mouse.row)
-                });
-                self.display.resizing
+                }) {
+                    self.display.drag = Some(Drag::Rail);
+                    return true;
+                }
+                let map = self.hit_map.borrow();
+                if let Some(code) = map
+                    .code_rows
+                    .iter()
+                    .find(|r| rect_contains(r.area, mouse.column, mouse.row))
+                {
+                    self.display.drag = Some(Drag::Text {
+                        start: position,
+                        end: position,
+                        left: code.left,
+                        click: map.hit_test(mouse.column, mouse.row).cloned(),
+                    });
+                    return true;
+                }
+                false
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.display.resizing => {
-                self.display.rail_width = Some(
-                    mouse
-                        .column
-                        .saturating_add(1)
-                        .clamp(16, max_width(self.last_width)),
-                );
+            MouseEventKind::Drag(MouseButton::Left) => {
+                match &mut self.display.drag {
+                    Some(Drag::Rail) => {
+                        self.display.rail_width = Some(
+                            mouse
+                                .column
+                                .saturating_add(1)
+                                .clamp(16, max_width(self.last_width)),
+                        );
+                    }
+                    Some(Drag::Text { end, .. }) => *end = position,
+                    None => return false,
+                }
                 true
             }
-            MouseEventKind::Up(MouseButton::Left) => std::mem::take(&mut self.display.resizing),
-            _ => false,
+            MouseEventKind::Up(MouseButton::Left) => {
+                match self.display.drag.take() {
+                    Some(Drag::Rail) => {}
+                    Some(Drag::Text {
+                        start, left, click, ..
+                    }) => {
+                        if start == position {
+                            if let Some(target) = click {
+                                self.dispatch_click_target(target);
+                            }
+                        } else {
+                            let text = select(
+                                &self.hit_map.borrow().code_rows,
+                                start,
+                                position,
+                                left,
+                                None,
+                            );
+                            if !text.is_empty() {
+                                self.status_message =
+                                    Some(match RexClient::copy_to_clipboard(&text) {
+                                        Ok(()) => "Copied selected code.".into(),
+                                        Err(err) => format!("Clipboard copy failed: {err}"),
+                                    });
+                            }
+                        }
+                    }
+                    None => return false,
+                }
+                true
+            }
+            _ => {
+                self.display.drag = None;
+                false
+            }
         }
     }
+
+    pub(super) fn highlight_drag(&self, frame: &mut Frame<'_>) {
+        if let Some(Drag::Text {
+            start, end, left, ..
+        }) = self.display.drag
+            && start != end
+        {
+            select(
+                &self.hit_map.borrow().code_rows,
+                start,
+                end,
+                left,
+                Some(frame),
+            );
+        }
+    }
+}
+
+type Point = (u16, u16);
+
+pub(super) enum Drag {
+    Rail,
+    Text {
+        start: Point,
+        end: Point,
+        left: bool,
+        click: Option<ClickTarget>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CodeRow {
+    pub area: Rect,
+    pub left: bool,
+    pub continuation: bool,
+    pub text: String,
+}
+
+pub(super) fn select(
+    rows: &[CodeRow],
+    start: Point,
+    end: Point,
+    left: bool,
+    mut frame: Option<&mut Frame<'_>>,
+) -> String {
+    let (lo, hi) = (start.min(end), start.max(end));
+    let mut text = String::new();
+    let mut first = true;
+    for row in rows {
+        let y = row.area.y;
+        if row.left != left || !(lo.0..=hi.0).contains(&y) {
+            continue;
+        }
+        if !first && !row.continuation {
+            text.push('\n');
+        }
+        first = false;
+        let mut x = row.area.x;
+        for g in Span::raw(&row.text).styled_graphemes(Style::default()) {
+            let width = g.symbol.width() as u16;
+            let next = x.saturating_add(width);
+            if (y, next) > lo && (y, x) <= hi {
+                if let Some(frame) = &mut frame {
+                    frame.buffer_mut().set_style(
+                        Rect::new(x, y, width, 1),
+                        Style::default().add_modifier(Modifier::REVERSED),
+                    );
+                } else {
+                    text.push_str(g.symbol);
+                }
+            }
+            x = next;
+        }
+    }
+    text
 }
 
 fn digits(line: Option<u32>) -> usize {
@@ -114,7 +251,6 @@ pub(super) fn wrap_spans(
     spans: Vec<Span<'static>>,
     width: usize,
     limit: usize,
-    fill: Style,
 ) -> Vec<Vec<Span<'static>>> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
@@ -126,9 +262,6 @@ pub(super) fn wrap_spans(
             if col + cells > width {
                 if !fragment.is_empty() {
                     row.push(Span::styled(std::mem::take(&mut fragment), span.style));
-                }
-                if col < width {
-                    row.push(Span::styled(" ".repeat(width - col), fill));
                 }
                 rows.push(std::mem::take(&mut row));
                 if rows.len() == limit {
@@ -142,9 +275,6 @@ pub(super) fn wrap_spans(
         if !fragment.is_empty() {
             row.push(Span::styled(fragment, span.style));
         }
-    }
-    if col < width {
-        row.push(Span::styled(" ".repeat(width - col), fill));
     }
     rows.push(row);
     rows

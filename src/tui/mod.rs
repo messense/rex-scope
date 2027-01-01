@@ -542,6 +542,7 @@ pub struct UiHitMap {
     pub brief_max_scroll: usize,
     pub max_code_offset: usize,
     pub preview_max_scroll: usize,
+    code_rows: Vec<display::CodeRow>,
     pub composer_max_scroll: usize,
     pub overlay_modal_area: Option<Rect>,
     pub regions: Vec<(Rect, ClickTarget)>,
@@ -554,6 +555,7 @@ impl UiHitMap {
         self.brief_area = None;
         self.brief_max_scroll = 0;
         self.max_code_offset = 0;
+        self.code_rows.clear();
         self.composer_max_scroll = 0;
         self.overlay_modal_area = None;
         self.regions.clear();
@@ -2227,6 +2229,8 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return;
         }
+
+        self.display.drag = None;
 
         // Ctrl+C quits immediately (non-explicit quit -> does NOT clear OSC 7577 resume).
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
