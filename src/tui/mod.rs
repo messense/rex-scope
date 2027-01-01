@@ -887,8 +887,15 @@ impl App {
         if let Some(file) = self.diffs.get_mut(idx)
             && self.pending_hashes.remove(&file.path)
         {
-            vcs::resolve_working_hash(&self.repo, file);
+            vcs::ReviewFiles::for_state(&self.repo, &self.state).resolve_hash(file);
         }
+    }
+
+    fn read_view_file(&self, path: &str) -> Result<String> {
+        if self.transient_paths.contains(path) {
+            return vcs::read_working_file(&self.repo, path);
+        }
+        vcs::ReviewFiles::for_state(&self.repo, &self.state).text(path)
     }
 
     pub fn ensure_active_file_cached(&mut self) {
@@ -905,7 +912,7 @@ impl App {
         if self.file_lines_cache.contains_key(&path) {
             return;
         }
-        if let Ok(content) = vcs::read_working_file(&self.repo, &path) {
+        if let Ok(content) = self.read_view_file(&path) {
             if self.pending_hashes.remove(&path) {
                 self.diffs[self.active_file_idx].file_sha =
                     hex::encode(Sha256::digest(content.as_bytes()));
@@ -3766,6 +3773,7 @@ impl App {
             }
         };
 
+        let files = vcs::ReviewFiles::for_state(&self.repo, &self.state);
         let mut out = Vec::new();
         for (file_idx, file) in self.diffs.iter().enumerate() {
             let excluded = match qs.mode {
@@ -3801,7 +3809,7 @@ impl App {
                 // first 300 matches need not populate every file's line cache.
                 let cached = self.file_lines_cache.get(&file.path);
                 let source = if cached.is_none() && file.status != FileStatus::Deleted {
-                    vcs::read_working_file(&self.repo, &file.path).ok()
+                    files.text(&file.path).ok()
                 } else {
                     None
                 };
@@ -4226,7 +4234,7 @@ impl App {
             self.status_message = Some("Move cursor onto a code line or symbol for LSP hover.".into());
             return;
         };
-        let content = vcs::read_working_file(&self.repo, &file.path).or_else(|_| {
+        let content = self.read_view_file(&file.path).or_else(|_| {
             self.file_lines_cache
                 .get(&file.path)
                 .map(|lines| lines.join("\n"))
@@ -4273,7 +4281,7 @@ impl App {
                 Some("Move cursor onto a code line or symbol for go-to-definition.".into());
             return;
         };
-        let content = vcs::read_working_file(&self.repo, &file.path).or_else(|_| {
+        let content = self.read_view_file(&file.path).or_else(|_| {
             self.file_lines_cache
                 .get(&file.path)
                 .map(|lines| lines.join("\n"))

@@ -1,0 +1,123 @@
+use super::{DiffScope, FileDiff, RepoContext, ReviewState, VcsKind, hash_file};
+use anyhow::{Context, Result, ensure};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
+
+/// The right side of a review. A pinned comparison must never fall back to
+/// working files, even when the historical path no longer exists locally.
+pub(crate) struct ReviewFiles<'a> {
+    repo: &'a RepoContext,
+    revision: Option<&'a str>,
+    batch: Mutex<Option<Batch>>,
+}
+
+impl<'a> ReviewFiles<'a> {
+    pub(crate) fn for_state(repo: &'a RepoContext, state: &'a ReviewState) -> Self {
+        Self::new(repo, state.scope, state.active_ref())
+    }
+
+    pub(super) fn new(repo: &'a RepoContext, scope: DiffScope, reference: Option<&'a str>) -> Self {
+        let revision = match (repo.vcs, scope) {
+            (VcsKind::Git, DiffScope::LastCommit) => Some("HEAD"),
+            (VcsKind::Git, DiffScope::Commit) => {
+                let rev = reference.unwrap_or("HEAD");
+                Some(rev.split_once("..").map_or(rev, |(_, head)| head))
+            }
+            _ => None,
+        };
+        Self {
+            repo,
+            revision,
+            batch: Mutex::new(None),
+        }
+    }
+
+    fn read<T>(&self, path: &str, read: impl FnOnce(&mut dyn Read) -> io::Result<T>) -> Result<T> {
+        let Some(rev) = self.revision else {
+            return Ok(read(&mut std::fs::File::open(self.repo.root.join(path))?)?);
+        };
+        // Workers share a single streaming Git process. Only blob reads are
+        // serialized; parsing and highlighting stay outside the lock.
+        let mut slot = self.batch.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(Batch::start(&self.repo.root)?);
+        }
+        let batch = slot.as_mut().unwrap();
+        let result = batch.read(rev, path, read);
+        if result.is_err() {
+            // Do not interpret a partial body as the next object's header.
+            let _ = batch.child.kill();
+            slot.take();
+        }
+        result
+    }
+
+    pub(super) fn bytes(&self, path: &str) -> Result<Vec<u8>> {
+        self.read(path, |input| {
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    pub(crate) fn text(&self, path: &str) -> Result<String> {
+        Ok(String::from_utf8(self.bytes(path)?)?)
+    }
+
+    pub(crate) fn resolve_hash(&self, file: &mut FileDiff) {
+        if let Ok(hash) = self.read(&file.path, |input| hash_file(input)) {
+            file.file_sha = hash;
+        }
+    }
+}
+
+struct Batch {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Batch {
+    fn start(root: &Path) -> Result<Self> {
+        let mut child = Command::new("git")
+            .args(["cat-file", "--batch=%(objecttype) %(objectsize)", "-z"])
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Ok(Self { child, output })
+    }
+
+    fn read<T>(
+        &mut self,
+        rev: &str,
+        path: &str,
+        read: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+    ) -> Result<T> {
+        write!(self.child.stdin.as_mut().unwrap(), "{rev}:{path}\0")?;
+        let mut header = String::new();
+        self.output.read_line(&mut header)?;
+        let size: u64 = header
+            .trim_end()
+            .strip_prefix("blob ")
+            .with_context(|| format!("expected Git blob for {rev}:{path}"))?
+            .parse()?;
+        let mut body = self.output.by_ref().take(size);
+        let value = read(&mut body)?;
+        ensure!(body.limit() == 0, "incomplete Git object");
+        let mut terminator = [0];
+        self.output.read_exact(&mut terminator)?;
+        ensure!(terminator[0] == b'\n', "invalid Git object terminator");
+        Ok(value)
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}

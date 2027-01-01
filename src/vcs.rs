@@ -1,3 +1,6 @@
+mod source;
+pub(crate) use source::ReviewFiles;
+
 use crate::languages::supports_symbols;
 use crate::model::{
     DiffHunk, DiffLine, DiffLineKind, DiffScope, FileDiff, FileImportance, FileStatus, ReviewState,
@@ -755,9 +758,10 @@ fn load_for_review(
             }
         }
     }
+    let source = ReviewFiles::new(repo, scope, base_ref);
     let enrich = |file: &mut FileDiff, prior: Option<&mut FileDiff>| {
         if !pending_hashes.contains(&file.path) {
-            enrich_diff(repo, file, prior);
+            enrich_diff(repo, &source, file, prior);
         }
     };
     let mut by_path: HashMap<_, _> = previous
@@ -802,13 +806,12 @@ fn load_for_review(
     Ok(ViewDiffs { files: diffs, pending_hashes })
 }
 
-pub(crate) fn resolve_working_hash(repo: &RepoContext, file: &mut FileDiff) {
-    if let Ok(hash) = fs::File::open(repo.root.join(&file.path)).and_then(hash_file) {
-        file.file_sha = hash;
-    }
-}
-
-fn enrich_diff(repo: &RepoContext, diff: &mut FileDiff, previous: Option<&mut FileDiff>) {
+fn enrich_diff(
+    repo: &RepoContext,
+    source: &ReviewFiles<'_>,
+    diff: &mut FileDiff,
+    previous: Option<&mut FileDiff>,
+) {
     let parse = !diff.binary && supports_symbols(&diff.path);
     let path = repo.root.join(&diff.path);
     let text = if diff.status == FileStatus::Deleted {
@@ -844,10 +847,10 @@ fn enrich_diff(repo: &RepoContext, diff: &mut FileDiff, previous: Option<&mut Fi
         }
         text
     } else if !parse {
-        resolve_working_hash(repo, diff);
+        source.resolve_hash(diff);
         return;
     } else {
-        let Ok(bytes) = fs::read(path) else {
+        let Ok(bytes) = source.bytes(&diff.path) else {
             return;
         };
         diff.file_sha = sha256_bytes(&bytes);
@@ -1693,7 +1696,7 @@ deleted file mode 100644
             assert_eq!(expected.len(), 1);
             let mut view = load_view_diffs(&repo, &state, scope, &mut []).unwrap();
             assert!(view.pending_hashes.contains(path), "{scope:?}");
-            resolve_working_hash(&repo, &mut view.files[0]);
+            ReviewFiles::for_state(&repo, &state).resolve_hash(&mut view.files[0]);
             assert_eq!(view.files, expected);
             let key = review_key(path, None);
             state.mark_reviewed(&key, &expected[0].file_sha);
@@ -1762,6 +1765,52 @@ deleted file mode 100644
     }
 
     #[test]
+    fn pinned_range_reads_historical_symbols_hashes_and_context_after_checkout_edits() {
+        use crate::store::Store;
+        use crate::tui::{App, LaunchOptions, QuickSearchState, SearchMode};
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        let source = "fn original() {}\n";
+        fs::write(root.join("a.rs"), source).unwrap();
+        fs::write(root.join("b.txt"), "pinned text\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "review"]);
+        let repo = detect_repo(root).unwrap();
+        let range = resolve_review_commit(&repo, "HEAD^..HEAD").unwrap();
+        fs::write(root.join("a.rs"), "fn newer() {}\n").unwrap();
+        fs::remove_file(root.join("b.txt")).unwrap();
+        git(root, &["commit", "-am", "later"]);
+        fs::write(root.join("a.rs"), "fn working() {}\n").unwrap();
+        fs::write(root.join("local.rs"), "fn local() {}\n").unwrap();
+
+        let storage = TempDir::new().unwrap();
+        let store = Store::with_root(storage.path().into());
+        let mut state = store.load_or_create(
+            &root.to_string_lossy(), VcsKind::Git, None, Some(DiffScope::Commit),
+        ).unwrap();
+        state.commit_ref = Some(range);
+        let files = load_diffs(&repo, state.scope, state.active_ref(), None).unwrap();
+        let file = files.iter().find(|f| f.path == "a.rs").unwrap();
+        assert_eq!(file.file_sha, sha256_bytes(source.as_bytes()));
+        assert_eq!(file.symbols[0].name, "original");
+        let mut app = App::new(repo, store, state, files, None, 100,
+            &LaunchOptions { file: Some("a.rs".into()), ..Default::default() });
+        assert_eq!(app.file_lines_cache["a.rs"], ["fn original() {}"]);
+        let hits = app.content_search_matches(&QuickSearchState {
+            mode: SearchMode::Content, query: "pinned text".into(), selected: 0,
+            case_sensitive: true, changed_only: false,
+        });
+        assert_eq!(hits[0].file, "b.txt");
+        app.open_repo_file("b.txt", None);
+        assert_eq!(app.file_lines_cache["b.txt"], ["pinned text"]);
+        app.open_repo_file("local.rs", None);
+        assert_eq!(app.file_lines_cache["local.rs"], ["fn local() {}"]);
+    }
+
+    #[test]
     fn reload_moves_only_symbols_with_matching_content_and_hunks() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
@@ -1785,16 +1834,16 @@ deleted file mode 100644
         assert!(reload_diffs(&repo, DiffScope::Commit, bad_ref, None, &mut previous).is_err());
         assert_eq!(previous, expected);
 
-        // LastCommit keeps its hunks even if the working file changes.
+        // LastCommit keeps its hunks and symbols even if the working file changes.
         fs::write(root.join("0.rs"), "fn renamed() {}\n").unwrap();
         previous[1].hunks.clear();
         previous[1].symbols[0].change = SymbolChange::Unchanged;
         previous.reverse();
         let updated = reload_diffs(&repo, scope, None, None, &mut previous).unwrap();
-        assert_eq!(updated[0].symbols[0].name, "renamed");
-        assert_eq!(updated[1..], expected[1..]);
-        assert!(previous[..10].iter().all(|file| file.symbols.is_empty()));
-        assert!(previous[10..].iter().all(|file| !file.symbols.is_empty()));
+        assert_eq!(updated, expected);
+        for file in previous {
+            assert_eq!(file.symbols.is_empty(), file.path != "1.rs");
+        }
     }
 
     #[test]
