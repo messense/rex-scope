@@ -1,3 +1,4 @@
+mod pr;
 pub mod render;
 mod display;
 mod browse;
@@ -157,6 +158,7 @@ pub struct QuickSearchState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
     Preview { scroll: usize, edit: Option<String> },
+    PullRequest,
     None,
     Threads {
         selected: usize,
@@ -618,6 +620,7 @@ pub struct App {
     pub theme: Theme,
     pub raw_mode_active: bool,
     pub lsp: LspManager,
+    pr: pr::Panel,
 
     pub view_mode: ViewMode,
     pub diff_layout: DiffLayout,
@@ -731,6 +734,7 @@ impl App {
             theme: Theme::ansi_fallback(),
             raw_mode_active: false,
             lsp: LspManager::new(),
+            pr: pr::Panel::default(),
             view_mode: ViewMode::SymbolTree,
             diff_layout: DiffLayout::Unified,
             focus: if is_narrow {
@@ -1259,6 +1263,7 @@ impl App {
 
     pub fn on_resize(&mut self, width: u16) {
         self.last_width = width;
+        self.pr.resize(width, &self.theme);
         if !self.is_rail_visible(width) && self.focus == Focus::FileRail {
             self.focus = Focus::Main;
         }
@@ -2262,6 +2267,10 @@ impl App {
                 self.handle_preview_key(key, scroll, edit);
                 return;
             }
+            Overlay::PullRequest => {
+                self.pr_key(key.code);
+                return;
+            }
             Overlay::Help { scroll } => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
@@ -2509,6 +2518,7 @@ impl App {
                 self.explicit_quit = true;
                 self.should_quit = true;
             }
+            KeyCode::Char('P') => self.open_pr(),
             KeyCode::Char('?') => {
                 self.overlay = Overlay::Help { scroll: 0 };
             }
@@ -3183,6 +3193,7 @@ impl App {
                     edit,
                 };
             }
+            Overlay::PullRequest => self.pr.scroll(delta),
             Overlay::Threads { selected } => {
                 let len = self.state.threads.len();
                 if len > 0 {
@@ -3287,6 +3298,7 @@ impl App {
 
     fn activate_overlay_item(&mut self, idx: usize) {
         match self.overlay.clone() {
+            Overlay::PullRequest => self.pr_jump(idx),
             Overlay::Threads { .. } => {
                 if let Some(thread) = self.state.threads.get(idx).cloned() {
                     self.overlay = Overlay::None;
@@ -8094,10 +8106,10 @@ pub fn run_tui(
                     }
                 }
 
-                if app.poll_repo_search() {
+                if app.poll_repo_search() || app.poll_pr() {
                     break;
                 }
-                if (watcher_rx.is_some() || app.repo_search_running())
+                if (watcher_rx.is_some() || app.repo_search_running() || app.pr.loading())
                     && !event::poll(Duration::from_millis(120))?
                 {
                     continue;

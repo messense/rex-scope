@@ -140,6 +140,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     match &app.overlay {
         Overlay::None => {}
         Overlay::Preview { scroll, edit } => draw_preview(frame, area, app, *scroll, edit.as_deref()),
+        Overlay::PullRequest => super::pr::draw(frame, area, app),
         Overlay::Threads { selected } => draw_threads_overlay(frame, area, app, *selected),
         Overlay::Help { scroll } => draw_help_overlay(frame, area, app, *scroll),
         Overlay::ScopeMenu { selected, commits } => {
@@ -5695,6 +5696,84 @@ mod tests {
             &LaunchOptions::default(),
         );
         (tmp, app)
+    }
+
+    #[test]
+    fn pull_request_overlay_reflows_and_follows_comments_on_both_sides() {
+        use crate::forge::{Check, Comment, Location, PullRequest};
+        use crate::tui::pr::Panel;
+        let (_tmp, mut app) = sample_app_with_source_file(110);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pr = Panel::Loading(rx);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('P')));
+        assert!(!app.poll_pr());
+        assert!(render_to_string(&app, 110, 28).contains("Finding this branch"));
+        let comment = |path: &str, old_side| Comment {
+            author: "reviewer".into(),
+            body: "Confirm this **logic**".into(),
+            review_state: None,
+            location: Some(Location {
+                path: path.into(),
+                line: Some(11),
+                old_side,
+                outdated: false,
+            }),
+        };
+        tx.send(Ok(PullRequest {
+            number: 73,
+            title: "Check authentication".into(),
+            url: "https://git.example.org/team/repo/pull/73".into(),
+            author: "author".into(),
+            source: "feature".into(),
+            target: "main".into(),
+            state: "OPEN".into(),
+            body: "## Summary\nVerify a token".into(),
+            checks: vec![Check {
+                name: "tests".into(),
+                status: "SUCCESS".into(),
+            }],
+            discussion: vec![
+                comment("../outside", false),
+                comment("src/auth.rs", true),
+                comment("src/auth.rs", false),
+            ],
+            warnings: vec![],
+        }))
+        .unwrap();
+        assert!(app.poll_pr());
+        let wide = render_to_string(&app, 110, 28);
+        for expected in ["#73", "Summary", "SUCCESS  tests", "src/auth.rs:11  [old]"] {
+            assert!(wide.contains(expected), "{wide}");
+        }
+        app.on_resize(40);
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(render_to_string(&app, 40, 10).contains("Path outside"));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(render_to_string(&app, 40, 10).contains("src/auth.rs:11"));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        assert!(matches!(
+            app.diff_rows()[app.diff_cursor],
+            DiffRow::Line {
+                old_line: Some(11),
+                kind: DiffLineKind::Delete,
+                ..
+            }
+        ));
+        app.overlay = Overlay::PullRequest;
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            app.diff_rows()[app.diff_cursor],
+            DiffRow::Line {
+                new_line: Some(11),
+                kind: DiffLineKind::Add,
+                ..
+            }
+        ));
     }
 
     fn sample_app_with_source_file(width: u16) -> (TempDir, App) {
