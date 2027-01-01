@@ -248,6 +248,7 @@ impl Store {
             rex: RexLink::default(),
             threads: Vec::new(),
             reviewed_hashes: BTreeMap::new(),
+            agent_notes: Vec::new(),
             brief: None,
             created_at: now,
             updated_at: now,
@@ -372,6 +373,9 @@ impl Store {
             next.name = disk.name.take();
             next.status = disk.status;
             next.branch = disk.branch.take();
+            // Agents publish between watcher events. A stale pane only owns its review edits.
+            next.agent_notes = std::mem::take(&mut disk.agent_notes);
+            next.brief = disk.brief.take();
             *disk = next;
             Ok(())
         })
@@ -933,6 +937,21 @@ mod tests {
         store
             .mutate(id, |state| {
                 state.name = Some("renamed".into());
+                state.agent_notes.push(crate::model::AgentNote {
+                    id: "N1".into(),
+                    anchor: sample_anchor("a.rs", None, 3, 3),
+                    body: "Removed a redundant check".into(),
+                    kind: crate::model::NoteKind::Rationale,
+                    dismissed: false,
+                });
+                state.brief = Some(crate::model::ReviewBrief {
+                    summary: "Review the parser first".into(),
+                    steps: vec![],
+                    annotations: vec![],
+                    risks: vec![],
+                    checks_run: vec![],
+                    updated_at: 1,
+                });
                 state.status = ReviewStatus::Archived;
                 Ok(())
             })
@@ -941,6 +960,8 @@ mod tests {
         store.save(&stale).unwrap();
         let saved = store.load_by_id(id).unwrap();
         assert_eq!(saved.name.as_deref(), Some("renamed"));
+        assert_eq!(saved.agent_notes[0].id, "N1");
+        assert_eq!(saved.brief.unwrap().summary, "Review the parser first");
         assert_eq!(saved.status, ReviewStatus::Archived);
         assert_eq!(saved.round, stale.round);
         store.delete(id).unwrap();

@@ -554,6 +554,7 @@ mod tests {
             rex: Default::default(),
             threads,
             reviewed_hashes: BTreeMap::new(),
+            agent_notes: Vec::new(),
             brief: None,
             created_at: 1_700_000_000,
             updated_at: 1_700_000_100,

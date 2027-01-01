@@ -5587,6 +5587,7 @@ mod tests {
                 }],
             }],
             reviewed_hashes: BTreeMap::new(),
+            agent_notes: Vec::new(),
             brief: Some(ReviewBrief {
                 summary: "Switched token validation to constant-time compare.".into(),
                 steps: vec![BriefStep {

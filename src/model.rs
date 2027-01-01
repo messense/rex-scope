@@ -295,6 +295,62 @@ impl ThreadAnchor {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoteKind {
+    #[default]
+    Rationale,
+    TradeOff,
+    Risk,
+    Verification,
+}
+
+impl NoteKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rationale => "Rationale",
+            Self::TradeOff => "Trade-off",
+            Self::Risk => "Risk",
+            Self::Verification => "Verification",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentNote {
+    pub id: String,
+    pub anchor: ThreadAnchor,
+    pub kind: NoteKind,
+    pub body: String,
+    #[serde(default)]
+    pub dismissed: bool,
+}
+
+impl AgentNote {
+    pub fn is_stale(&self, file: &FileDiff) -> bool {
+        let anchor = &self.anchor;
+        if file.path != anchor.file {
+            return true;
+        }
+        if anchor.kind == AnchorKind::File {
+            return file.file_sha.is_empty() || anchor.file_sha.as_ref() != Some(&file.file_sha);
+        }
+        if anchor.hunk_hash.is_empty() {
+            return true;
+        }
+        if file.hunks.iter().any(|h| h.hash == anchor.hunk_hash) {
+            return false;
+        }
+        // Whole-symbol notes pin the exact span, including its location.
+        anchor.kind != AnchorKind::Lines || !file.symbols.iter().any(|s| {
+            anchor.symbol_path.as_ref() == Some(&s.id)
+                && s.start_line == anchor.start_line
+                && s.end_line == anchor.end_line
+                && s.span_hash == anchor.hunk_hash
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -460,6 +516,8 @@ pub struct ReviewState {
     pub rex: RexLink,
     #[serde(default)]
     pub threads: Vec<ReviewThread>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_notes: Vec<AgentNote>,
     /// Keyed by `<file>::<symbol_path>` (or `<file>::__file__`), value is the reviewed hunk/span hash.
     #[serde(default)]
     pub reviewed_hashes: BTreeMap<String, String>,
