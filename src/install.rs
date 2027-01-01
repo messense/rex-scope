@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +19,42 @@ pub struct InstallOptions {
     pub key: String,
     pub placement: String,
     pub dry_run: bool,
+}
+
+/// Resolves the default Rex configuration directory across platforms:
+/// `$XDG_CONFIG_HOME/rex`, `%APPDATA%\rex` on Windows, or `$HOME/.config/rex`.
+pub fn default_rex_config_dir() -> Result<PathBuf> {
+    resolve_rex_config_dir(
+        env::var_os("XDG_CONFIG_HOME"),
+        env::var_os("APPDATA"),
+        env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")),
+        cfg!(windows),
+    )
+}
+
+fn resolve_rex_config_dir(
+    xdg_config_home: Option<OsString>,
+    appdata: Option<OsString>,
+    home: Option<OsString>,
+    is_windows: bool,
+) -> Result<PathBuf> {
+    if let Some(xdg) = xdg_config_home
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("rex"));
+    }
+    if is_windows
+        && let Some(dir) = appdata
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir).join("rex"));
+    }
+    if let Some(dir) = home
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir).join(".config").join("rex"));
+    }
+    bail!("could not determine Rex config directory (set XDG_CONFIG_HOME, APPDATA, or HOME)")
 }
 
 pub fn install_rex(opts: &InstallOptions) -> Result<Vec<String>> {
@@ -130,10 +168,13 @@ fn render_init_block(opts: &InstallOptions) -> String {
     } else {
         opts.placement.trim()
     };
-    let key_expr = if opts.key.trim().eq_ignore_ascii_case("false") || opts.key.trim().is_empty() {
-        "false".to_string()
+    let trimmed_key = opts.key.trim();
+    let key_line = if trimmed_key.is_empty() || trimmed_key.eq_ignore_ascii_case("auto") {
+        String::new()
+    } else if trimmed_key.eq_ignore_ascii_case("false") {
+        "  key = false,\n".to_string()
     } else {
-        lua_quote(opts.key.trim())
+        format!("  key = {},\n", lua_quote(trimmed_key))
     };
 
     format!(
@@ -141,12 +182,11 @@ fn render_init_block(opts: &InstallOptions) -> String {
          local rex_scope = require(\"rex_scope\")\n\
          rex_scope.setup({{\n\
          \x20\x20binary = {},\n\
-         \x20\x20key = {},\n\
+         {key_line}\
          \x20\x20placement = {},\n\
          }})\n\
          {END_MARKER}",
         lua_quote(binary),
-        key_expr,
         lua_quote(placement),
     )
 }
@@ -312,5 +352,59 @@ mod tests {
         let path = install_skill_only(&tmp.path().join("agent-skills")).unwrap();
         assert_eq!(path, tmp.path().join("agent-skills/rex-scope/SKILL.md"));
         assert_eq!(fs::read_to_string(&path).unwrap(), AGENT_SKILL);
+    }
+
+    #[test]
+    fn render_init_block_omits_key_for_auto_or_empty_and_preserves_explicit_keys() {
+        let tmp = tempdir().unwrap();
+
+        let auto_block = render_init_block(&test_opts(tmp.path(), "auto", "right", false));
+        assert!(!auto_block.contains("key ="));
+        assert!(auto_block.contains("placement = \"right\""));
+
+        let empty_block = render_init_block(&test_opts(tmp.path(), "", "tab_viewer", false));
+        assert!(!empty_block.contains("key ="));
+        assert!(empty_block.contains("placement = \"tab_viewer\""));
+
+        let disabled_block = render_init_block(&test_opts(tmp.path(), "false", "right", false));
+        assert!(disabled_block.contains("key = false,"));
+
+        let custom_block = render_init_block(&test_opts(tmp.path(), "ctrl+shift+r", "right", false));
+        assert!(custom_block.contains("key = \"ctrl+shift+r\","));
+    }
+
+    #[test]
+    fn resolve_rex_config_dir_handles_xdg_windows_appdata_and_unix_home() {
+        assert_eq!(
+            resolve_rex_config_dir(
+                Some(OsString::from("/xdg")),
+                Some(OsString::from("C:\\AppData")),
+                Some(OsString::from("/home/u")),
+                true,
+            )
+            .unwrap(),
+            PathBuf::from("/xdg/rex")
+        );
+        assert_eq!(
+            resolve_rex_config_dir(
+                None,
+                Some(OsString::from("C:\\Users\\u\\AppData\\Roaming")),
+                Some(OsString::from("C:\\Users\\u")),
+                true,
+            )
+            .unwrap(),
+            PathBuf::from("C:\\Users\\u\\AppData\\Roaming").join("rex")
+        );
+        assert_eq!(
+            resolve_rex_config_dir(
+                None,
+                Some(OsString::from("/ignored-on-unix")),
+                Some(OsString::from("/home/u")),
+                false,
+            )
+            .unwrap(),
+            PathBuf::from("/home/u/.config/rex")
+        );
+        assert!(resolve_rex_config_dir(None, None, None, false).is_err());
     }
 }

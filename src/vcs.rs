@@ -12,6 +12,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_REPO_FILES: usize = 20_000;
+
+/// Lists repository files (tracked + untracked non-ignored), deduplicated, sorted, and capped.
+pub fn list_repo_files(repo: &RepoContext) -> Result<Vec<String>> {
+    let mut files: Vec<String> = match repo.vcs {
+        VcsKind::Git => {
+            let raw = run_cmd_raw(
+                "git",
+                &["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                &repo.root,
+            )?;
+            raw.split(|b| *b == 0)
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| String::from_utf8_lossy(entry).into_owned())
+                .collect()
+        }
+        VcsKind::Jj => {
+            let raw = run_cmd_capture("jj", &["file", "list"], &repo.root, &[])?;
+            raw.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        }
+    };
+    files.sort();
+    files.dedup();
+    files.truncate(MAX_REPO_FILES);
+    Ok(files)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoContext {
@@ -1417,5 +1447,36 @@ deleted file mode 100644
         assert_eq!(found[0].dirty_count, 1);
         assert_eq!(found[1].name, "alpha-clean");
         assert_eq!(found[1].dirty_count, 0);
+    }
+
+    #[test]
+    fn list_repo_files_includes_tracked_and_untracked_and_skips_ignored() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        git(root, &["init", "-b", "main"]);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        fs::write(root.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        git(root, &["add", ".gitignore", "src/lib.rs"]);
+        git(root, &["commit", "-m", "initial"]);
+
+        // Untracked non-ignored file
+        fs::write(root.join("src/untracked.rs"), "pub fn b() {}\n").unwrap();
+        // Ignored files
+        fs::write(root.join("debug.log"), "secret log\n").unwrap();
+        fs::write(root.join("ignored_dir/skipped.txt"), "skip me\n").unwrap();
+
+        let repo = detect_repo(root).unwrap();
+        let files = list_repo_files(&repo).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                ".gitignore".to_string(),
+                "src/lib.rs".to_string(),
+                "src/untracked.rs".to_string(),
+            ]
+        );
     }
 }

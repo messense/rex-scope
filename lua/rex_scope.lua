@@ -3,6 +3,99 @@
 
 local M = {}
 
+local function detect_os()
+  if type(package) == "table" and type(package.config) == "string" and package.config:sub(1, 1) == "\\" then
+    return "windows"
+  end
+  if type(io) == "table" and type(io.open) == "function" then
+    local f = io.open("/System/Library/CoreServices/SystemVersion.plist", "r")
+    if f then
+      f:close()
+      return "macos"
+    end
+  end
+  return "linux"
+end
+
+M.detect_os = detect_os
+
+local function default_keys_for_os(os_name)
+  if os_name == "macos" then
+    return "shift+cmd+r", "alt+cmd+o"
+  end
+  return "ctrl+shift+r", "ctrl+alt+o"
+end
+
+local function resolve_key_bindings(spec, default_key, os_name)
+  if spec == false then
+    return {}
+  end
+  if spec == nil or spec == "" then
+    return { default_key }
+  end
+  if type(spec) == "string" then
+    return { spec }
+  end
+  if type(spec) == "table" then
+    if #spec > 0 then
+      local keys = {}
+      for _, key in ipairs(spec) do
+        if type(key) == "string" and key ~= "" then
+          table.insert(keys, key)
+        end
+      end
+      return keys
+    end
+
+    local platform_val = spec[os_name]
+    if platform_val == nil then
+      platform_val = spec.default
+    end
+    if platform_val == false then
+      return {}
+    end
+    if platform_val == nil or platform_val == "" then
+      return { default_key }
+    end
+    if type(platform_val) == "string" then
+      return { platform_val }
+    end
+    if type(platform_val) == "table" then
+      local keys = {}
+      for _, key in ipairs(platform_val) do
+        if type(key) == "string" and key ~= "" then
+          table.insert(keys, key)
+        end
+      end
+      return keys
+    end
+  end
+  return { default_key }
+end
+
+local function path_basename(path)
+  if type(path) ~= "string" or path == "" then
+    return nil
+  end
+  local cleaned = path:gsub("[/\\]+$", "")
+  if cleaned == "" then
+    return nil
+  end
+  local base = cleaned:match("([^/\\]+)$")
+  if type(base) == "string" and base ~= "" then
+    return base
+  end
+  return nil
+end
+
+local function review_window_label(cwd)
+  local base = path_basename(cwd)
+  if base then
+    return "Review: " .. base
+  end
+  return "Rex Scope"
+end
+
 local function percent_decode(s)
   return (s:gsub("%%(%x%x)", function(hex)
     return string.char(tonumber(hex, 16))
@@ -55,10 +148,14 @@ local function list_session_blocks()
   return {}
 end
 
-local function find_block_by_label(label)
+local function find_rex_scope_block(cfg)
+  local target_label = cfg and cfg.label or "rex-scope"
   for _, block in ipairs(list_session_blocks()) do
-    if block.label == label then
-      return block
+    local label = block.label
+    if type(label) == "string" then
+      if label == target_label or label:sub(1, 8) == "Review: " or label:sub(1, 10) == "rex-scope " then
+        return block
+      end
     end
   end
   return nil
@@ -130,9 +227,20 @@ local function launch_review_block(ctx, cfg, placement, cwd, agent_block, extra)
       layout = block_layout,
       focus = true,
     })
+  elseif mode == "tab_viewer" then
+    local viewer_block = rex.layout.block({
+      flavor = "com.superlogical.viewer.file",
+      label = "rex-scope-viewer",
+      options = {},
+    })
+    return rex.session.new_window({
+      window_label = review_window_label(cwd),
+      layout = rex.layout.horizontal(0.62, block_layout, viewer_block),
+      focus = true,
+    })
   elseif mode == "tab" or mode == "window" then
     return rex.session.new_window({
-      window_label = "Rex Scope",
+      window_label = review_window_label(cwd),
       layout = block_layout,
       focus = true,
     })
@@ -243,7 +351,7 @@ local function resolve_local_repo_cwd(ctx, cfg, cwd)
 end
 
 local function open_or_focus_target(ctx, cfg, cwd, file, symbol)
-  local existing = find_block_by_label(cfg.label)
+  local existing = find_rex_scope_block(cfg)
   local agent_block = ctx and ctx.block_id or nil
   if existing and existing.block_id == agent_block then
     agent_block = nil
@@ -284,7 +392,7 @@ function M.setup(opts)
     },
     run = function(ctx, args)
       args = args or {}
-      local existing = find_block_by_label(cfg.label)
+      local existing = find_rex_scope_block(cfg)
       local has_target = (args.file and args.file ~= "") or (args.symbol and args.symbol ~= "")
       local has_placement = args.placement and args.placement ~= ""
 
@@ -495,6 +603,12 @@ function M.setup(opts)
             subtitle = "Full-width tab in this session",
             icon = "document",
           },
+          {
+            id = "tab_viewer",
+            title = "Review Tab + File Viewer",
+            subtitle = "Dedicated tab with synced native com.superlogical.viewer.file split",
+            icon = "document",
+          },
         },
       })
 
@@ -509,7 +623,7 @@ function M.setup(opts)
       if cancelled then
         return nil
       end
-      local existing = find_block_by_label(cfg.label)
+      local existing = find_rex_scope_block(cfg)
       local agent_block = ctx and ctx.block_id or nil
       if existing and existing.block_id then
         if agent_block == existing.block_id then
@@ -528,19 +642,14 @@ function M.setup(opts)
   rex.bind("scope/z", "pane.zoom")
   rex.bind("scope/escape", "client.mode.exit")
 
-  if opts.key ~= false then
-    local key = opts.key
-    if key == nil or key == "" then
-      key = "shift+cmd+r"
-    end
+  local os_name = detect_os()
+  local default_toggle_key, default_quick_key = default_keys_for_os(os_name)
+
+  for _, key in ipairs(resolve_key_bindings(opts.key, default_toggle_key, os_name)) do
     rex.bind(key, "rex_scope_toggle")
   end
 
-  if opts.quick_open_key ~= false then
-    local quick_key = opts.quick_open_key
-    if quick_key == nil or quick_key == "" then
-      quick_key = "alt+cmd+o"
-    end
+  for _, quick_key in ipairs(resolve_key_bindings(opts.quick_open_key, default_quick_key, os_name)) do
     rex.bind(quick_key, "rex_scope_quick_open")
   end
 end

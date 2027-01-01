@@ -63,13 +63,21 @@ If your environment cannot execute the `rex-scope` CLI, print one plain line per
 
 ## 5. Publish a walkthrough brief for large diffs
 
-Before asking the human to review a large or multi-file change, attach a short walkthrough brief so they can review in the best order:
+Before asking the human to review a large or multi-file change, attach a short walkthrough brief so they know what deserves deep human focus vs mechanical ripple edits (such as caller updates, import adjustments, or repetitive renames):
 
 ```sh
 rex-scope brief \
   --summary "Migrate token validation to constant-time comparison and split middleware." \
   --step "src/auth.rs:verify_token:Core constant-time comparison change" \
   --step "src/middleware.rs:require_auth:Updated error mapping and tests" \
+  --focus "src/auth.rs:verify_token:Core security logic — verify constant-time path and edge cases" \
+  --focus "src/middleware.rs:Error status mapping changed from 403 to 401" \
+  --low "src/routes/admin.rs:Mechanical caller update for new verify_token signature" \
+  --low "tests/auth_fixtures.rs:Test fixture ripple only" \
   --risk "Expired tokens now return 401 instead of 403" \
   --check "cargo test --workspace"
 ```
+
+Salience flags:
+- `--focus "file[:symbol]:reason"` — highlight core behavioral, architectural, or risky changes and explain why they need close human review.
+- `--low "file:reason"` — soften mechanical refactor ripples (like caller updates or plumbing) so the reviewer can skim them quickly without marking them reviewed automatically.

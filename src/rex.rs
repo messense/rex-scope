@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::env;
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -75,20 +76,29 @@ pub fn detect() -> Option<RexClient> {
 }
 
 fn find_rex_binary() -> Option<PathBuf> {
-    let bin_name = if cfg!(windows) { "rex.exe" } else { "rex" };
+    let bin_names: &[&str] = if cfg!(windows) {
+        &["rex.exe", "rex"]
+    } else {
+        &["rex"]
+    };
 
     if let Ok(bin_dir) = env::var("REX_BIN_DIR") {
-        let candidate = PathBuf::from(bin_dir).join(bin_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
+        let dir = PathBuf::from(bin_dir);
+        for bin_name in bin_names {
+            let candidate = dir.join(bin_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
         }
     }
 
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
-            let candidate = dir.join(bin_name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
+            for bin_name in bin_names {
+                let candidate = dir.join(bin_name);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -127,6 +137,10 @@ struct BlockSummary {
     #[serde(default)]
     creator_name: String,
     #[serde(default)]
+    flavor: Option<String>,
+    #[serde(default)]
+    window_id: Option<String>,
+    #[serde(default)]
     ui: Option<Vec<String>>,
 }
 
@@ -139,6 +153,48 @@ impl BlockSummary {
             .as_ref()
             .is_some_and(|kinds| kinds.iter().any(|k| k == "terminal"))
     }
+
+    fn is_file_viewer(&self) -> bool {
+        self.flavor.as_deref() == Some("com.superlogical.viewer.file")
+            || self.creator_name == "com.superlogical.viewer"
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FormatBlockResponse {
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NewSplitResponse {
+    #[serde(default)]
+    block_ids: Vec<Option<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowListEnvelope {
+    #[serde(default)]
+    windows: Vec<WindowSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowSummary {
+    window_id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    layers: Vec<WindowLayerSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowLayerSummary {
+    #[serde(default)]
+    blocks: Vec<WindowLayerBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowLayerBlock {
+    block_id: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -347,6 +403,192 @@ impl RexClient {
         Ok(())
     }
 
+    pub fn query_terminal_palette(&self, block_id: &str) -> Result<String> {
+        let payload = r#"{"area":{"from":{"tag":"active","x":0,"y":0},"to":{"tag":"active","x":1,"y":0}},"format":"vt","extra_palette":true}"#;
+        let raw = self.run_rex(&["block", "call", "-b", block_id, "format", payload])?;
+        let resp: FormatBlockResponse = serde_json::from_str(&raw)
+            .context("failed to parse terminal format palette JSON")?;
+        Ok(resp.content)
+    }
+
+    pub fn find_or_open_viewer(
+        &self,
+        anchor_block_id: &str,
+        existing_viewer_id: Option<&str>,
+        abs_path: &str,
+    ) -> Result<String> {
+        if let Some(id) = existing_viewer_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && self.sync_viewer(id, abs_path).is_ok()
+        {
+            return Ok(id.to_string());
+        }
+
+        if let Ok(raw) = self
+            .run_rex(&["block", "ls", "-s", anchor_block_id, "--json"])
+            .or_else(|_| self.run_rex(&["block", "ls", "--json"]))
+            && let Ok(blocks) = parse_block_list(&raw)
+            && let Some(viewer_id) = find_same_window_viewer(&blocks, anchor_block_id)
+            && self.sync_viewer(&viewer_id, abs_path).is_ok()
+        {
+            return Ok(viewer_id);
+        }
+
+        let payload = json!({
+            "anchor_id": anchor_block_id,
+            "direction": "horizontal",
+            "side": "after",
+            "ratio": 0.42,
+            "focus": false,
+            "layout": {
+                "block": {
+                    "flavor": "com.superlogical.viewer.file",
+                    "label": "rex-scope-viewer",
+                    "options": {
+                        "path": abs_path,
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let raw = self.run_rex(&[
+            "api",
+            "call",
+            "-s",
+            anchor_block_id,
+            "session.new_split",
+            &payload,
+        ])?;
+        let resp: NewSplitResponse =
+            serde_json::from_str(&raw).context("failed to parse session.new_split JSON")?;
+        resp.block_ids
+            .into_iter()
+            .flatten()
+            .find(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("session.new_split returned no block_ids"))
+    }
+
+    pub fn ensure_watcher_running(
+        &self,
+        agent_block: &str,
+        review_block: &str,
+        cwd: &str,
+    ) -> Result<bool> {
+        let Some(watch_script) = find_watcher_script() else {
+            return Ok(false);
+        };
+
+        let pid_path = watcher_pid_path(review_block);
+        if let Ok(existing) = fs::read_to_string(&pid_path)
+            && let Ok(pid) = existing.trim().parse::<u32>()
+            && is_pid_alive(pid)
+        {
+            return Ok(false);
+        }
+
+        let binary = env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "rex-scope".to_string());
+
+        let child = Command::new(&self.rex_bin)
+            .arg("do")
+            .arg(&watch_script)
+            .arg(format!("agent_block={agent_block}"))
+            .arg(format!("review_block={review_block}"))
+            .arg(format!("binary={binary}"))
+            .arg(format!("cwd={cwd}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "failed to spawn rex watcher via {}",
+                    self.rex_bin.display()
+                )
+            })?;
+
+        if let Some(parent) = pid_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&pid_path, format!("{}\n", child.id()));
+        Ok(true)
+    }
+
+    pub fn set_block_label(&self, block_id: &str, label: &str) -> Result<()> {
+        let clamped = clamp_label(label, 128);
+        let payload = json!({
+            "block_id": block_id,
+            "label": clamped,
+        })
+        .to_string();
+        self.run_rex(&[
+            "api",
+            "call",
+            "-s",
+            block_id,
+            "session.set_block_label",
+            &payload,
+        ])?;
+        Ok(())
+    }
+
+    pub fn set_dedicated_window_label(&self, block_id: &str, label: &str) -> Result<()> {
+        let block_window_id = self
+            .run_rex(&["block", "ls", "-s", block_id, "--json"])
+            .or_else(|_| self.run_rex(&["block", "ls", "--json"]))
+            .ok()
+            .and_then(|raw| parse_block_list(&raw).ok())
+            .and_then(|blocks| {
+                blocks
+                    .into_iter()
+                    .find(|b| b.block_id == block_id)
+                    .and_then(|b| b.window_id)
+            });
+
+        let raw_windows = self
+            .run_rex(&["window", "ls", "-s", block_id, "--json"])
+            .or_else(|_| self.run_rex(&["window", "ls", "--json"]))?;
+        let windows = parse_window_list(&raw_windows)?;
+
+        let target_window = windows.iter().find(|w| {
+            if let Some(win_id) = block_window_id.as_deref() {
+                w.window_id == win_id
+            } else {
+                w.layers
+                    .iter()
+                    .flat_map(|l| l.blocks.iter())
+                    .any(|b| b.block_id == block_id)
+            }
+        });
+
+        let Some(window) = target_window else {
+            return Ok(());
+        };
+        if !is_dedicated_review_window_label(&window.label) {
+            return Ok(());
+        }
+
+        let clamped = clamp_label(label, 128);
+        let payload = json!({
+            "window_id": window.window_id,
+            "label": clamped,
+        })
+        .to_string();
+        self.run_rex(&[
+            "api",
+            "call",
+            "-s",
+            block_id,
+            "session.set_window_label",
+            &payload,
+        ])?;
+        Ok(())
+    }
+
     pub fn open_url(&self, url: &str) -> Result<()> {
         self.run_rex(&["open", url])?;
         Ok(())
@@ -358,7 +600,19 @@ impl RexClient {
             pipe_to_command("pbcopy", &[], text.as_bytes())
                 .context("failed to copy to macOS clipboard via pbcopy")
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let candidates: &[(&str, &[&str])] = &[("clip.exe", &[]), ("clip", &[])];
+            let mut last_err = None;
+            for (cmd, args) in candidates {
+                match pipe_to_command(cmd, args, text.as_bytes()) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to copy to Windows clipboard")))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let candidates: &[(&str, &[&str])] = &[
                 ("wl-copy", &[]),
@@ -409,6 +663,171 @@ fn parse_block_list(raw: &str) -> Result<Vec<BlockSummary>> {
         return Ok(env.blocks);
     }
     serde_json::from_str::<Vec<BlockSummary>>(raw).context("failed to parse rex block ls JSON")
+}
+
+fn parse_window_list(raw: &str) -> Result<Vec<WindowSummary>> {
+    if let Ok(env) = serde_json::from_str::<WindowListEnvelope>(raw) {
+        return Ok(env.windows);
+    }
+    serde_json::from_str::<Vec<WindowSummary>>(raw).context("failed to parse rex window ls JSON")
+}
+
+fn find_same_window_viewer(blocks: &[BlockSummary], anchor_block_id: &str) -> Option<String> {
+    let anchor_window = blocks
+        .iter()
+        .find(|b| b.block_id == anchor_block_id)
+        .and_then(|b| b.window_id.as_deref())?;
+
+    let mut fallback = None;
+    for block in blocks {
+        if block.block_id == anchor_block_id
+            || !block.is_file_viewer()
+            || block.window_id.as_deref() != Some(anchor_window)
+        {
+            continue;
+        }
+        if block.label == "rex-scope-viewer" {
+            return Some(block.block_id.clone());
+        }
+        if fallback.is_none() {
+            fallback = Some(block.block_id.clone());
+        }
+    }
+    fallback
+}
+
+fn clamp_label(label: &str, max_chars: usize) -> String {
+    label.chars().take(max_chars).collect()
+}
+
+fn is_dedicated_review_window_label(label: &str) -> bool {
+    label == "Rex Scope" || label.starts_with("Review: ")
+}
+
+fn rex_config_dir_candidates() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(rex_cfg) = env::var_os("REX_CONFIG")
+        && !rex_cfg.is_empty()
+    {
+        let p = PathBuf::from(rex_cfg);
+        if p.is_dir() {
+            dirs.push(p.clone());
+        }
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        dirs.push(PathBuf::from(xdg).join("rex"));
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = env::var_os("APPDATA")
+        && !appdata.is_empty()
+    {
+        dirs.push(PathBuf::from(appdata).join("rex"));
+    }
+    if let Some(home) = env::var_os("HOME")
+        && !home.is_empty()
+    {
+        dirs.push(PathBuf::from(home).join(".config").join("rex"));
+    }
+    #[cfg(windows)]
+    if let Some(profile) = env::var_os("USERPROFILE")
+        && !profile.is_empty()
+    {
+        dirs.push(PathBuf::from(profile).join(".config").join("rex"));
+    }
+    dirs
+}
+
+fn find_watcher_script() -> Option<PathBuf> {
+    for dir in rex_config_dir_candidates() {
+        let candidate = dir.join("rex-scope-watch.lua");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn sanitize_pid_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn watcher_pid_path(review_block: &str) -> PathBuf {
+    let state_base = if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg)
+    } else {
+        #[cfg(windows)]
+        let base = env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        #[cfg(not(windows))]
+        let base: Option<PathBuf> = None;
+
+        base.or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("state"))
+        })
+        .unwrap_or_else(env::temp_dir)
+    };
+
+    state_base
+        .join("rex-scope")
+        .join(format!("watch-{}.pid", sanitize_pid_component(review_block)))
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        let pid_str = pid.to_string();
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid_str}"), "/NH"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).contains(&pid_str)
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 fn classify_program_status(records: &[ProgramStatusRecord]) -> AgentActivity {
@@ -671,5 +1090,90 @@ mod tests {
         assert_eq!(tail_lines("a\nb\nc\nd\n", 2), "c\nd");
         assert_eq!(tail_lines("a\nb", 5), "a\nb");
         assert_eq!(tail_lines("a\nb", 0), "");
+    }
+
+    #[test]
+    fn finds_viewer_only_in_same_window_and_prefers_rex_scope_viewer() {
+        let json = r#"{
+            "blocks": [
+                {
+                    "block_id": "block:anchor",
+                    "label": "rex-scope",
+                    "creator_name": "com.superlogical.terminal",
+                    "flavor": "com.superlogical.terminal.shell",
+                    "window_id": "window:1"
+                },
+                {
+                    "block_id": "block:other_win_viewer",
+                    "label": "rex-scope-viewer",
+                    "creator_name": "com.superlogical.viewer",
+                    "flavor": "com.superlogical.viewer.file",
+                    "window_id": "window:2"
+                },
+                {
+                    "block_id": "block:generic_viewer",
+                    "label": "preview",
+                    "creator_name": "com.superlogical.viewer",
+                    "flavor": "com.superlogical.viewer.file",
+                    "window_id": "window:1"
+                },
+                {
+                    "block_id": "block:named_viewer",
+                    "label": "rex-scope-viewer",
+                    "creator_name": "com.superlogical.viewer",
+                    "flavor": "com.superlogical.viewer.file",
+                    "window_id": "window:1"
+                }
+            ]
+        }"#;
+        let blocks = parse_block_list(json).unwrap();
+        assert_eq!(
+            find_same_window_viewer(&blocks, "block:anchor").as_deref(),
+            Some("block:named_viewer")
+        );
+        assert_eq!(find_same_window_viewer(&blocks, "block:missing"), None);
+    }
+
+    #[test]
+    fn clamps_labels_and_guards_dedicated_window_labels() {
+        let long = "a".repeat(200);
+        assert_eq!(clamp_label(&long, 128).chars().count(), 128);
+        let unicode = "🦀".repeat(150);
+        assert_eq!(clamp_label(&unicode, 128).chars().count(), 128);
+
+        assert!(is_dedicated_review_window_label("Rex Scope"));
+        assert!(is_dedicated_review_window_label("Review: rex-scope"));
+        assert!(!is_dedicated_review_window_label("Window 9a5e847c"));
+        assert!(!is_dedicated_review_window_label("shell"));
+        assert!(!is_dedicated_review_window_label("My Review: foo"));
+
+        assert_eq!(
+            sanitize_pid_component("block:01a2/bc\\d"),
+            "block_01a2_bc_d"
+        );
+    }
+
+    #[test]
+    fn parses_window_list_envelope() {
+        let json = r#"{
+            "windows": [
+                {
+                    "window_id": "window:1",
+                    "label": "Review: demo",
+                    "layers": [
+                        {
+                            "blocks": [
+                                { "block_id": "block:abc" }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let windows = parse_window_list(json).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window_id, "window:1");
+        assert_eq!(windows[0].label, "Review: demo");
+        assert_eq!(windows[0].layers[0].blocks[0].block_id, "block:abc");
     }
 }
