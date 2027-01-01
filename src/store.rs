@@ -409,6 +409,7 @@ pub fn add_thread(
     let id = state.next_thread_id();
     let now = unix_now();
     state.threads.push(ReviewThread {
+        review_note: None,
         id: id.clone(),
         anchor,
         intent,
@@ -476,6 +477,7 @@ pub fn reopen_thread(state: &mut ReviewState, thread_id: &str, note: String) -> 
         .find(|t| t.id.as_str() == thread_id)
         .with_context(|| format!("thread not found: {thread_id}"))?;
     thread.status = ThreadStatus::Reopened;
+    thread.review_note = None;
     if !note.trim().is_empty() {
         thread.replies.push(ThreadReply {
             author: ReplyAuthor::Human,
@@ -1148,6 +1150,7 @@ mod tests {
         fs::write(&file, "line1\nold2\nold3\nline4\n").unwrap();
 
         let thread = ReviewThread {
+            review_note: None,
             id: ThreadId::from_index(1),
             anchor: ThreadAnchor {
                 kind: crate::model::AnchorKind::Lines,

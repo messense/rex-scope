@@ -297,6 +297,8 @@ impl ThreadAnchor {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewThread {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
     pub id: ThreadId,
     pub anchor: ThreadAnchor,
     pub intent: ThreadIntent,

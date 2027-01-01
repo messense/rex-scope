@@ -133,6 +133,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
 
     match &app.overlay {
         Overlay::None => {}
+        Overlay::Preview { scroll, edit } => draw_preview(frame, area, app, *scroll, edit.as_deref()),
         Overlay::Threads { selected } => draw_threads_overlay(frame, area, app, *selected),
         Overlay::Help { scroll } => draw_help_overlay(frame, area, app, *scroll),
         Overlay::ScopeMenu { selected, commits } => {
@@ -4347,6 +4348,70 @@ fn draw_commit_picker_overlay(
     frame.render_widget(List::new(items), chunks[1]);
 }
 
+fn draw_preview(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize, edit: Option<&str>) {
+    let t = &app.theme;
+    let modal = centered_rect(area, 92, area.height.saturating_sub(3).min(34));
+    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
+    frame.render_widget(Clear, modal);
+    let drafts: Vec<_> = app.state.threads.iter().filter(|tr| tr.status.is_pending_send()).collect();
+    let block = Block::bordered()
+        .title(format!(" Review preview · {} pending ", drafts.len()))
+        .border_style(Style::default().fg(t.border_active))
+        .padding(Padding::horizontal(1))
+        .style(modal_block_style(t));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let width = body.width as usize;
+    let mut lines = Vec::new();
+    let mut append = |text: &str, style| {
+        for row in wrap_display_text(text, width, width) {
+            lines.push(Line::styled(row, style));
+        }
+    };
+    let muted = Style::default().fg(t.text_muted);
+    let text = Style::default().fg(t.text);
+    let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    if let Some(input) = edit {
+        append("Overall note", accent);
+        append(&format!("{input}▏"), text);
+    } else {
+        let recipient = app.state.rex.agent_block_id.as_deref().unwrap_or("Clipboard");
+        append(&format!("To  {recipient}"), muted);
+        let note = drafts.iter().find_map(|tr| tr.review_note.as_deref());
+        if let Some(note) = note {
+            append("Overall note", accent);
+            append(note, text);
+        }
+        for tr in drafts {
+            append(" ", muted);
+            append(&format!("{}  {}  ·  {}", tr.id, tr.intent.label(), tr.anchor.location()), accent);
+            append(&tr.body, text);
+            if let Some(change) = &tr.suggestion {
+                append(change, Style::default().fg(t.added_fg));
+            }
+            if tr.status == ThreadStatus::Reopened && let Some(reply) = tr.replies.last() {
+                append(&reply.body, text);
+            }
+            if !tr.anchor.snippet.is_empty() {
+                append(&tr.anchor.snippet, muted);
+            }
+        }
+    }
+    let max = lines.len().saturating_sub(body.height as usize);
+    app.hit_map.borrow_mut().preview_max_scroll = max;
+    let start = if edit.is_some() { max } else { scroll.min(max) };
+    frame.render_widget(Paragraph::new(Text::from(lines.into_iter().skip(start).collect::<Vec<_>>())), body);
+    let hint = if edit.is_some() {
+        "Enter Save   Esc Cancel"
+    } else if inner.width < 55 {
+        "e Note  y Copy  s Paste  S Send"
+    } else {
+        "e Overall note    y Copy    s Paste    S Send    Esc Close"
+    };
+    frame.render_widget(Paragraph::new(hint).style(chip_accent_style(t)), footer);
+}
+
 fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: usize) {
     let t = &app.theme;
     let modal = centered_rect(area, 88, area.height.saturating_sub(4).min(22));
@@ -5464,6 +5529,7 @@ mod tests {
                 ..Default::default()
             },
             threads: vec![ReviewThread {
+                review_note: None,
                 id: ThreadId::from_index(1),
                 anchor: ThreadAnchor {
                     kind: crate::model::AnchorKind::Lines,
@@ -5606,6 +5672,27 @@ mod tests {
         for tr in &threads[1..] {
             assert_eq!(app.diff_rows().iter().filter(|row| matches!(row,
                 DiffRow::ThreadHeader { thread_id } if thread_id == tr.id.as_str())).count(), 1);
+        }
+    }
+
+    #[test]
+    fn preview_note_survives_queue_and_copy() {
+        let (_tmp, mut app) = sample_app(130);
+        app.store = None;
+        app.state.threads[0].status = ThreadStatus::Draft;
+        for ch in "peRun tests".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let output = render_to_string(&app, 70, 20);
+        assert!(output.contains("Run tests"));
+        assert!(output.contains("Reject empty token"));
+        crate::store::mark_threads_queued(&mut app.state, &[ThreadId::from_index(1)], true);
+        let state: ReviewState = serde_json::from_str(&serde_json::to_string(&app.state).unwrap()).unwrap();
+        let refs = [&state.threads[0]];
+        for mode in [crate::agent::DispatchMode::Inline, crate::agent::DispatchMode::Pointer] {
+            let prompt = crate::agent::build_dispatch_prompt(&state, &refs, mode);
+            assert!(prompt.contains("Review note (T1): Run tests"));
         }
     }
 
@@ -6694,6 +6781,7 @@ mod tests {
 
         // 3. Explained instant Explain thread shows reply + clickable `[✕ Dismiss (a)]`.
         app.state.threads.push(ReviewThread {
+            review_note: None,
             id: ThreadId::from_index(99),
             anchor: ThreadAnchor {
                 kind: crate::model::AnchorKind::Lines,

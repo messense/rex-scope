@@ -152,6 +152,7 @@ pub struct QuickSearchState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
+    Preview { scroll: usize, edit: Option<String> },
     None,
     Threads {
         selected: usize,
@@ -539,6 +540,7 @@ pub struct UiHitMap {
     pub brief_area: Option<Rect>,
     pub brief_max_scroll: usize,
     pub max_code_offset: usize,
+    pub preview_max_scroll: usize,
     pub composer_max_scroll: usize,
     pub overlay_modal_area: Option<Rect>,
     pub regions: Vec<(Rect, ClickTarget)>,
@@ -2233,6 +2235,10 @@ impl App {
         }
 
         match self.overlay.clone() {
+            Overlay::Preview { scroll, edit } => {
+                self.handle_preview_key(key, scroll, edit);
+                return;
+            }
             Overlay::Help { scroll } => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
@@ -2651,6 +2657,7 @@ impl App {
                     self.status_message = Some("No cancelled or deleted draft.".into());
                 }
             }
+            KeyCode::Char('p') => self.open_preview(),
             KeyCode::Char('y') => self.copy_review(),
             KeyCode::Char('Q') => self.open_new_composer(ThreadIntent::Question),
             KeyCode::Char('x') => self.instant_explain(false),
@@ -3117,6 +3124,12 @@ impl App {
 
     fn scroll_overlay(&mut self, delta: isize) {
         match self.overlay.clone() {
+            Overlay::Preview { scroll, edit } => {
+                self.overlay = Overlay::Preview {
+                    scroll: scroll.saturating_add_signed(delta).min(self.hit_map.borrow().preview_max_scroll),
+                    edit,
+                };
+            }
             Overlay::Threads { selected } => {
                 let len = self.state.threads.len();
                 if len > 0 {
@@ -3281,7 +3294,7 @@ impl App {
                     ));
                 }
             }
-            Overlay::Help { .. } | Overlay::None => {}
+            Overlay::Help { .. } | Overlay::Preview { .. } | Overlay::None => {}
         }
     }
 
@@ -5273,6 +5286,62 @@ impl App {
         }
     }
 
+    fn open_preview(&mut self) {
+        if self.pending_send_count() == 0 {
+            self.status_message = Some("No pending threads to preview.".into());
+            return;
+        }
+        self.overlay = Overlay::Preview { scroll: 0, edit: None };
+    }
+
+    fn handle_preview_key(&mut self, key: KeyEvent, scroll: usize, edit: Option<String>) {
+        if let Some(mut text) = edit {
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    let note = (!text.trim().is_empty()).then(|| text.trim().to_owned());
+                    for thread in self.state.threads.iter_mut().filter(|t| t.status.is_pending_send()) {
+                        thread.review_note.clone_from(&note);
+                    }
+                    if let Err(e) = self.save_review() {
+                        self.status_message = Some(format!("Could not save note: {e}"));
+                        return;
+                    }
+                }
+                code => {
+                    match code {
+                        KeyCode::Char(c) => text.push(c),
+                        KeyCode::Enter => text.push('\n'),
+                        KeyCode::Backspace => { text.pop(); }
+                        _ => {}
+                    }
+                    self.overlay = Overlay::Preview { scroll, edit: Some(text) };
+                    return;
+                }
+            }
+            self.open_preview();
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 'p') => self.overlay = Overlay::None,
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_overlay(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_overlay(-1),
+            KeyCode::PageDown => self.scroll_overlay(6),
+            KeyCode::PageUp => self.scroll_overlay(-6),
+            KeyCode::Char('e') => {
+                let note = self.state.threads.iter().filter(|t| t.status.is_pending_send())
+                    .find_map(|t| t.review_note.clone()).unwrap_or_default();
+                self.overlay = Overlay::Preview { scroll: 0, edit: Some(note) };
+            }
+            KeyCode::Char('y') => self.copy_review(),
+            KeyCode::Char(c @ ('s' | 'S')) => {
+                self.overlay = Overlay::None;
+                self.dispatch_pending_threads(c == 'S');
+            }
+            _ => {}
+        }
+    }
+
     fn copy_review(&mut self) {
         let drafts: Vec<_> = self.state.threads.iter()
             .filter(|t| t.status.is_pending_send()).collect();
@@ -5292,6 +5361,7 @@ impl App {
         match key.code {
             KeyCode::Char('e') => self.change_draft(selected, false),
             KeyCode::Delete | KeyCode::Char('D') => self.change_draft(selected, true),
+            KeyCode::Char('p') => self.open_preview(),
             KeyCode::Char('y') => self.copy_review(),
             KeyCode::Esc | KeyCode::Char('d') | KeyCode::Char('q') => {
                 self.overlay = Overlay::None;

@@ -48,6 +48,16 @@ pub fn build_dispatch_prompt(
     let mut out = String::new();
     out.push_str(&format!("{}\n\n", format_review_baseline(state)));
 
+    let mut included = HashSet::new();
+    for note in threads.iter().filter_map(|t| t.review_note.as_deref()) {
+        if included.insert(note) {
+            let ids = threads.iter()
+                .filter(|t| t.review_note.as_deref() == Some(note))
+                .map(|t| t.id.as_str()).collect::<Vec<_>>().join(", ");
+            out.push_str(&format!("Review note ({ids}): {note}\n\n"));
+        }
+    }
+
     if resolved_mode == DispatchMode::Pointer {
         out.push_str(&format!(
             "Run `rex-scope agent list --review {}` to inspect all anchored threads, code snippets, and history.\n\n",
@@ -230,6 +240,9 @@ pub fn format_agent_list_markdown(
             format_anchor_location(thread)
         ));
 
+        if let Some(note) = &thread.review_note {
+            out.push_str(&format!("- **Review note:** {note}\n"));
+        }
         if let Some(sym) = &thread.anchor.symbol_path {
             out.push_str(&format!("- **Symbol:** `{sym}`\n"));
         }
@@ -501,6 +514,7 @@ mod tests {
         body: &str,
     ) -> ReviewThread {
         ReviewThread {
+            review_note: None,
             id: ThreadId::from_index(id),
             anchor: ThreadAnchor {
                 kind: crate::model::AnchorKind::Lines,
