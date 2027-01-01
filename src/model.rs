@@ -1,0 +1,467 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReviewId(pub String);
+
+impl ReviewId {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ReviewId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ThreadId(pub String);
+
+impl ThreadId {
+    pub fn from_index(n: u32) -> Self {
+        Self(format!("T{n}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ThreadId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VcsKind {
+    Git,
+    Jj,
+}
+
+impl fmt::Display for VcsKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Git => f.write_str("git"),
+            Self::Jj => f.write_str("jj"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffScope {
+    #[default]
+    Uncommitted,
+    Branch,
+    LastTurn,
+    Interdiff,
+}
+
+impl DiffScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Uncommitted => "uncommitted",
+            Self::Branch => "branch",
+            Self::LastTurn => "last-turn",
+            Self::Interdiff => "interdiff",
+        }
+    }
+
+    pub fn next(self, has_interdiff: bool) -> Self {
+        match self {
+            Self::Uncommitted => Self::Branch,
+            Self::Branch => Self::LastTurn,
+            Self::LastTurn => {
+                if has_interdiff {
+                    Self::Interdiff
+                } else {
+                    Self::Uncommitted
+                }
+            }
+            Self::Interdiff => Self::Uncommitted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadIntent {
+    Fix,
+    Question,
+    Explain,
+    Suggestion,
+    Nit,
+}
+
+impl ThreadIntent {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fix => "fix",
+            Self::Question => "question",
+            Self::Explain => "explain",
+            Self::Suggestion => "suggestion",
+            Self::Nit => "nit",
+        }
+    }
+
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::Question | Self::Explain)
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Fix => Self::Question,
+            Self::Question => Self::Explain,
+            Self::Explain => Self::Suggestion,
+            Self::Suggestion => Self::Nit,
+            Self::Nit => Self::Fix,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Draft,
+    Queued,
+    Sent,
+    InProgress,
+    Addressed,
+    Explained,
+    NeedsHuman,
+    Resolved,
+    Reopened,
+}
+
+impl ThreadStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Queued => "queued",
+            Self::Sent => "sent",
+            Self::InProgress => "in_progress",
+            Self::Addressed => "addressed",
+            Self::Explained => "explained",
+            Self::NeedsHuman => "needs_human",
+            Self::Resolved => "resolved",
+            Self::Reopened => "reopened",
+        }
+    }
+
+    pub fn is_pending_send(self) -> bool {
+        matches!(self, Self::Draft | Self::Reopened)
+    }
+
+    pub fn is_open_for_agent(self) -> bool {
+        matches!(self, Self::Sent | Self::InProgress | Self::Reopened | Self::Queued)
+    }
+
+    pub fn is_waiting_on_human(self) -> bool {
+        matches!(self, Self::Addressed | Self::Explained | Self::NeedsHuman)
+    }
+
+    pub fn can_agent_set(self) -> bool {
+        matches!(
+            self,
+            Self::InProgress | Self::Addressed | Self::Explained | Self::NeedsHuman
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyAuthor {
+    Human,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReply {
+    pub author: ReplyAuthor,
+    pub body: String,
+    pub round: u32,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineDrift {
+    NoChange,
+    LinesChanged,
+    ChangedNearby,
+    FileChanged,
+    AppliedLocally,
+}
+
+impl LineDrift {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoChange => "no change",
+            Self::LinesChanged => "lines changed",
+            Self::ChangedNearby => "changed nearby",
+            Self::FileChanged => "file changed",
+            Self::AppliedLocally => "applied locally",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadAnchor {
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_path: Option<String>,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub hunk_hash: String,
+    pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewThread {
+    pub id: ThreadId,
+    pub anchor: ThreadAnchor,
+    pub intent: ThreadIntent,
+    pub status: ThreadStatus,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<LineDrift>,
+    pub round: u32,
+    pub created_at: u64,
+    #[serde(default)]
+    pub replies: Vec<ThreadReply>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefStep {
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBrief {
+    pub summary: String,
+    #[serde(default)]
+    pub steps: Vec<BriefStep>,
+    #[serde(default)]
+    pub risks: Vec<String>,
+    #[serde(default)]
+    pub checks_run: Vec<String>,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RexLink {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_block_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_block_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_block_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundSnapshot {
+    pub round: u32,
+    /// Git tree SHA (from temporary-index `git write-tree`) or `jj` operation ID.
+    pub ref_id: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewState {
+    pub id: ReviewId,
+    pub vcs: VcsKind,
+    pub repo_root: String,
+    pub scope: DiffScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    pub round: u32,
+    #[serde(default)]
+    pub snapshots: Vec<RoundSnapshot>,
+    #[serde(default)]
+    pub rex: RexLink,
+    #[serde(default)]
+    pub threads: Vec<ReviewThread>,
+    /// Keyed by `<file>::<symbol_path>` (or `<file>::__file__`), value is the reviewed hunk/span hash.
+    #[serde(default)]
+    pub reviewed_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<ReviewBrief>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+impl ReviewState {
+    pub fn next_thread_id(&self) -> ThreadId {
+        let max_num = self
+            .threads
+            .iter()
+            .filter_map(|t| t.id.as_str().strip_prefix('T')?.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0);
+        ThreadId::from_index(max_num + 1)
+    }
+
+    pub fn latest_snapshot(&self) -> Option<&RoundSnapshot> {
+        self.snapshots.last()
+    }
+
+    pub fn mark_reviewed(&mut self, key: impl Into<String>, hash: impl Into<String>) {
+        self.reviewed_hashes.insert(key.into(), hash.into());
+    }
+
+    pub fn unmark_reviewed(&mut self, key: &str) {
+        self.reviewed_hashes.remove(key);
+    }
+
+    pub fn is_reviewed(&self, key: &str, current_hash: &str) -> bool {
+        self.reviewed_hashes
+            .get(key)
+            .is_some_and(|saved| saved == current_hash)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileImportance {
+    Core = 1,
+    Source = 2,
+    Tests = 3,
+    Config = 4,
+    Muted = 99,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineKind {
+    Context,
+    Add,
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub header: String,
+    pub old_start: u32,
+    pub old_count: u32,
+    pub new_start: u32,
+    pub new_count: u32,
+    pub hash: String,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolChange {
+    Added,
+    Changed,
+    Removed,
+    Unchanged,
+}
+
+impl SymbolChange {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Changed => "changed",
+            Self::Removed => "removed",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolNode {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub signature: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub depth: usize,
+    pub change: SymbolChange,
+    pub added: usize,
+    pub deleted: usize,
+    pub span_hash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Untracked,
+}
+
+impl FileStatus {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Added => "A",
+            Self::Modified => "M",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+            Self::Untracked => "?",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: FileStatus,
+    pub importance: FileImportance,
+    pub muted: bool,
+    pub binary: bool,
+    pub added: usize,
+    pub deleted: usize,
+    pub file_sha: String,
+    pub hunks: Vec<DiffHunk>,
+    pub symbols: Vec<SymbolNode>,
+}
+
+impl FileDiff {
+    pub fn changed_symbol_count(&self) -> usize {
+        self.symbols
+            .iter()
+            .filter(|s| s.change != SymbolChange::Unchanged)
+            .count()
+    }
+}
+
+pub fn review_key(file: &str, symbol_path: Option<&str>) -> String {
+    match symbol_path {
+        Some(sym) => format!("{file}::{sym}"),
+        None => format!("{file}::__file__"),
+    }
+}
