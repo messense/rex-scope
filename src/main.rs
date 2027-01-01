@@ -768,11 +768,10 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
                 println!("Round {} · {} threads", state.round, state.threads.len());
                 for thread in &state.threads {
                     println!(
-                        "{}  {}  {}:{}  {}",
+                        "{}  {}  {}  {}",
                         thread.id,
                         thread.status.label(),
-                        thread.anchor.file,
-                        thread.anchor.start_line,
+                        thread.anchor.location(),
                         thread.body
                     );
                 }

@@ -170,14 +170,7 @@ fn format_review_baseline(state: &ReviewState) -> String {
 }
 
 fn format_anchor_location(thread: &ReviewThread) -> String {
-    let range = if thread.anchor.start_line == thread.anchor.end_line {
-        format!("{}:{}", thread.anchor.file, thread.anchor.start_line)
-    } else {
-        format!(
-            "{}:{}-{}",
-            thread.anchor.file, thread.anchor.start_line, thread.anchor.end_line
-        )
-    };
+    let range = thread.anchor.location();
     match thread
         .anchor
         .symbol_path
@@ -261,7 +254,9 @@ pub fn format_agent_list_markdown(
             out.push_str("\n```\n\n");
         }
 
-        let snippet = if !thread.anchor.snippet.trim().is_empty() {
+        let snippet = if thread.anchor.kind == crate::model::AnchorKind::File {
+            None
+        } else if !thread.anchor.snippet.trim().is_empty() {
             Some(thread.anchor.snippet.trim_end().to_string())
         } else {
             extract_diff_snippet(
@@ -508,6 +503,7 @@ mod tests {
         ReviewThread {
             id: ThreadId::from_index(id),
             anchor: ThreadAnchor {
+                kind: crate::model::AnchorKind::Lines,
                 file: "src/auth.rs".into(),
                 symbol_path: Some("verify_token".into()),
                 start_line: 42,

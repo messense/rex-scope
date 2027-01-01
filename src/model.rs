@@ -221,8 +221,19 @@ impl LineDrift {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorKind {
+    #[default]
+    Lines,
+    File,
+    Hunk,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadAnchor {
+    #[serde(default)]
+    pub kind: AnchorKind,
     pub file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_path: Option<String>,
@@ -232,6 +243,56 @@ pub struct ThreadAnchor {
     pub snippet: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_sha: Option<String>,
+}
+
+impl ThreadAnchor {
+    pub fn location(&self) -> String {
+        match self.kind {
+            AnchorKind::File => format!("{} (whole file)", self.file),
+            AnchorKind::Hunk => format!("{}:{}-{} (hunk)", self.file, self.start_line, self.end_line),
+            AnchorKind::Lines if self.start_line == self.end_line => format!("{}:{}", self.file, self.start_line),
+            AnchorKind::Lines => format!("{}:{}-{}", self.file, self.start_line, self.end_line),
+        }
+    }
+
+    pub fn file(file: &FileDiff) -> Self {
+        Self {
+            kind: AnchorKind::File,
+            file: file.path.clone(),
+            symbol_path: None,
+            start_line: 0,
+            end_line: 0,
+            hunk_hash: String::new(),
+            snippet: String::new(),
+            file_sha: Some(file.file_sha.clone()),
+        }
+    }
+
+    pub fn hunk(file: &FileDiff, hunk: &DiffHunk) -> Self {
+        let (start, count) = if hunk.new_count == 0 {
+            (hunk.old_start, hunk.old_count)
+        } else {
+            (hunk.new_start, hunk.new_count)
+        };
+        let mut snippet = hunk.header.clone();
+        for line in &hunk.lines {
+            snippet.push('\n');
+            snippet.push(match line.kind {
+                DiffLineKind::Add => '+',
+                DiffLineKind::Delete => '-',
+                DiffLineKind::Context => ' ',
+            });
+            snippet.push_str(&line.text);
+        }
+        Self {
+            kind: AnchorKind::Hunk,
+            hunk_hash: hunk.hash.clone(),
+            start_line: start,
+            end_line: start.saturating_add(count.saturating_sub(1)),
+            snippet,
+            ..Self::file(file)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

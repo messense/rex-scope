@@ -663,6 +663,24 @@ pub fn recompute_drift(state: &mut ReviewState, diffs: &[FileDiff]) {
             continue;
         }
 
+        match thread.anchor.kind {
+            crate::model::AnchorKind::File => {
+                thread.anchor.file.clone_from(&diff.path);
+                thread.drift = Some(LineDrift::FileChanged);
+                continue;
+            }
+            crate::model::AnchorKind::Hunk => {
+                thread.anchor.file.clone_from(&diff.path);
+                thread.drift = Some(if diff.hunks.iter().any(|h| h.hash == thread.anchor.hunk_hash) {
+                    LineDrift::NoChange
+                } else {
+                    LineDrift::LinesChanged
+                });
+                continue;
+            }
+            crate::model::AnchorKind::Lines => {}
+        }
+
         let orig_span = thread
             .anchor
             .end_line
@@ -736,6 +754,9 @@ pub fn recompute_drift(state: &mut ReviewState, diffs: &[FileDiff]) {
 /// Replaces the anchored 1-indexed inclusive line range in the working-tree file
 /// with `thread.suggestion` atomically.
 pub fn apply_suggestion_to_file(repo_root: &Path, thread: &ReviewThread) -> Result<()> {
+    if thread.anchor.kind != crate::model::AnchorKind::Lines {
+        bail!("Local suggestions require a line selection");
+    }
     let Some(suggestion) = thread.suggestion.as_deref() else {
         bail!("thread {} has no suggestion to apply", thread.id);
     };
@@ -826,6 +847,7 @@ mod tests {
 
     fn sample_anchor(file: &str, symbol_path: Option<&str>, start: u32, end: u32) -> ThreadAnchor {
         ThreadAnchor {
+            kind: crate::model::AnchorKind::Lines,
             file: file.to_string(),
             symbol_path: symbol_path.map(str::to_string),
             start_line: start,
@@ -1005,6 +1027,7 @@ mod tests {
         add_thread(
             &mut state,
             ThreadAnchor {
+                kind: crate::model::AnchorKind::Lines,
                 file: "src/lib.rs".into(),
                 symbol_path: None,
                 start_line: 5,
@@ -1127,6 +1150,7 @@ mod tests {
         let thread = ReviewThread {
             id: ThreadId::from_index(1),
             anchor: ThreadAnchor {
+                kind: crate::model::AnchorKind::Lines,
                 file: "src/demo.rs".into(),
                 symbol_path: None,
                 start_line: 2,
@@ -1262,6 +1286,7 @@ mod tests {
             .unwrap();
 
         let anchor = ThreadAnchor {
+            kind: crate::model::AnchorKind::Lines,
             file: "src/lib.rs".into(),
             symbol_path: Some("foo".into()),
             start_line: 10,

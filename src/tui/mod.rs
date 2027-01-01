@@ -10,7 +10,7 @@ use crate::editor::{self, EditorLaunchRequest, LaunchMode};
 use crate::highlight::{self, FileHighlights};
 use crate::lsp::{HoverInfo, LspLocation, LspManager};
 use crate::model::{
-    DiffHunk, DiffLineKind, DiffScope, FileDiff, FileStatus, LineDrift, ReplyAuthor,
+    AnchorKind, DiffHunk, DiffLineKind, DiffScope, FileDiff, FileStatus, LineDrift, ReplyAuthor,
     ReviewSalience, ReviewState, ReviewThread, RoundSnapshot, SymbolChange, SymbolNode,
     ThreadAnchor, ThreadId, ThreadIntent, ThreadStatus, review_key,
 };
@@ -1367,7 +1367,8 @@ impl App {
                     if let Some(ln) = match_ln {
                         for thread in &sym_threads {
                             if !placed_threads.contains(&thread.id.as_str())
-                                && thread.anchor.end_line == ln
+                                && thread.anchor.kind == AnchorKind::Lines
+                            && thread.anchor.end_line == ln
                             {
                                 placed_threads.push(thread.id.as_str());
                                 push_symbol_thread_rows(&mut rows, sym_idx, thread);
@@ -1766,11 +1767,15 @@ impl App {
         symbol_filter: Option<&SymbolNode>,
     ) -> Vec<DiffRow> {
         if file.binary {
-            return vec![DiffRow::EmptyNotice(format!(
+            let mut rows = vec![DiffRow::EmptyNotice(format!(
                 "Binary file `{}` ({}).",
                 file.path,
                 file.status.code()
             ))];
+            for thread in self.threads_for_file(&file.path) {
+                push_thread_rows(&mut rows, thread);
+            }
+            return rows;
         }
 
         let matching_threads: Vec<&ReviewThread> = match symbol_filter {
@@ -1867,6 +1872,13 @@ impl App {
                 text: hunk.header.clone(),
             });
 
+            for thread in &matching_threads {
+                if thread.anchor.kind == AnchorKind::Hunk && thread.anchor.hunk_hash == hunk.hash {
+                    placed_thread_ids.push(thread.id.as_str());
+                    push_thread_rows(&mut rows, thread);
+                }
+            }
+
             // Compute intra-line emphasis on hunk lines before filtering / interleaving threads.
             let mut hunk_emphases: Vec<Option<Range<usize>>> = vec![None; hunk.lines.len()];
             compute_emphasis_for_diff_lines(&hunk.lines, &mut hunk_emphases);
@@ -1910,6 +1922,7 @@ impl App {
                 if let Some(ln) = match_ln {
                     for thread in &matching_threads {
                         if !placed_thread_ids.contains(&thread.id.as_str())
+                            && thread.anchor.kind == AnchorKind::Lines
                             && thread.anchor.end_line == ln
                         {
                             placed_thread_ids.push(thread.id.as_str());
@@ -1974,6 +1987,7 @@ impl App {
                     });
                     for thread in &matching_threads {
                         if !placed_thread_ids.contains(&thread.id.as_str())
+                            && thread.anchor.kind == AnchorKind::Lines
                             && thread.anchor.end_line == ln
                         {
                             placed_thread_ids.push(thread.id.as_str());
@@ -1994,13 +2008,17 @@ impl App {
             }
         }
 
+        let mut file_threads = Vec::new();
         for thread in &matching_threads {
-            if !placed_thread_ids.contains(&thread.id.as_str()) {
+            if thread.anchor.kind == AnchorKind::File {
+                push_thread_rows(&mut file_threads, thread);
+            } else if !placed_thread_ids.contains(&thread.id.as_str()) {
                 placed_thread_ids.push(thread.id.as_str());
                 push_thread_rows(&mut rows, thread);
             }
         }
 
+        rows.splice(..0, file_threads);
         rows
     }
 
@@ -2045,7 +2063,8 @@ impl App {
                 });
                 for thread in matching_threads {
                     if !placed_thread_ids.contains(&thread.id.as_str())
-                        && thread.anchor.end_line == new_ln
+                        && thread.anchor.kind == AnchorKind::Lines
+                            && thread.anchor.end_line == new_ln
                     {
                         placed_thread_ids.push(thread.id.as_str());
                         push_thread_rows(rows, thread);
@@ -2328,6 +2347,14 @@ impl App {
                     self.move_cursor_top();
                     return;
                 }
+                KeyCode::Char('f') => {
+                    if let Some(file) = self.active_file() {
+                        self.composer = Some(ComposerState::new_thread(
+                            ThreadAnchor::file(file), ThreadIntent::Fix, None,
+                        ));
+                    }
+                    return;
+                }
                 KeyCode::Char('d') => {
                     self.trigger_lsp_definition();
                     return;
@@ -2582,7 +2609,7 @@ impl App {
             }
             KeyCode::Char('g') => {
                 self.pending_g = true;
-                self.status_message = Some("g-  (gg: top · gd: go to definition)".into());
+                self.status_message = Some("g-  (gg: top · gd: definition · gf: file comment)".into());
             }
             KeyCode::Char('G') => {
                 self.clear_selection();
@@ -5705,6 +5732,7 @@ impl App {
                     let sym_path = file.symbols.get(*sym_idx).map(|s| s.id.clone());
                     return Some((
                         ThreadAnchor {
+                            kind: AnchorKind::Lines,
                             file: file.path.clone(),
                             symbol_path: sym_path,
                             start_line: ln,
@@ -5726,6 +5754,7 @@ impl App {
                         .unwrap_or_else(|| sym.span_hash.clone());
                     Some((
                         ThreadAnchor {
+                            kind: AnchorKind::Lines,
                             file: file.path.clone(),
                             symbol_path: Some(sym.id.clone()),
                             start_line: sym.start_line,
@@ -5738,15 +5767,7 @@ impl App {
                     ))
                 } else {
                     Some((
-                        ThreadAnchor {
-                            file: file.path.clone(),
-                            symbol_path: None,
-                            start_line: 1,
-                            end_line: 1,
-                            hunk_hash: file.file_sha.clone(),
-                            snippet: String::new(),
-                            file_sha: Some(file.file_sha.clone()),
-                        },
+                        ThreadAnchor::file(file),
                         None,
                     ))
                 }
@@ -5754,6 +5775,9 @@ impl App {
             ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
                 if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
                     let rows = self.split_diff_rows();
+                    if let Some(SplitRow::Full(DiffRow::HunkHeader { hunk_idx, .. })) = rows.get(self.diff_cursor) {
+                        return Some((ThreadAnchor::hunk(file, file.hunks.get(*hunk_idx)?), None));
+                    }
                     if let Some(SplitRow::Pair { left, right }) = rows.get(self.diff_cursor) {
                         let chosen = if prefer_left_in_split {
                             left.as_ref().or(right.as_ref())
@@ -5769,6 +5793,7 @@ impl App {
                             };
                             return Some((
                                 ThreadAnchor {
+                                    kind: AnchorKind::Lines,
                                     file: file.path.clone(),
                                     symbol_path: sym_path,
                                     start_line: ln,
@@ -5783,6 +5808,9 @@ impl App {
                     }
                 } else {
                     let rows = self.diff_rows();
+                    if let Some(DiffRow::HunkHeader { hunk_idx, .. }) = rows.get(self.diff_cursor) {
+                        return Some((ThreadAnchor::hunk(file, file.hunks.get(*hunk_idx)?), None));
+                    }
                     if let Some(DiffRow::Line {
                         hunk_hash,
                         kind,
@@ -5800,6 +5828,7 @@ impl App {
                         };
                         return Some((
                             ThreadAnchor {
+                                kind: AnchorKind::Lines,
                                 file: file.path.clone(),
                                 symbol_path: sym_path,
                                 start_line: ln,
@@ -5816,6 +5845,7 @@ impl App {
                 if let Some(sym) = self.active_symbol() {
                     Some((
                         ThreadAnchor {
+                            kind: AnchorKind::Lines,
                             file: file.path.clone(),
                             symbol_path: Some(sym.id.clone()),
                             start_line: sym.start_line,
@@ -5828,15 +5858,7 @@ impl App {
                     ))
                 } else {
                     Some((
-                        ThreadAnchor {
-                            file: file.path.clone(),
-                            symbol_path: None,
-                            start_line: 1,
-                            end_line: 1,
-                            hunk_hash: file.file_sha.clone(),
-                            snippet: String::new(),
-                            file_sha: Some(file.file_sha.clone()),
-                        },
+                        ThreadAnchor::file(file),
                         None,
                     ))
                 }
@@ -5953,6 +5975,7 @@ impl App {
 
         Some((
             ThreadAnchor {
+                kind: AnchorKind::Lines,
                 file: file.path.clone(),
                 symbol_path: sym_path,
                 start_line,

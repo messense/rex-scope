@@ -3238,6 +3238,11 @@ fn render_thread_header_line(
         format!("({})", tr.status.label()),
         thread_status_style(t, tr.status),
     );
+    match tr.anchor.kind {
+        crate::model::AnchorKind::File => push("file ".into(), Style::default().fg(t.accent)),
+        crate::model::AnchorKind::Hunk => push("hunk ".into(), Style::default().fg(t.accent)),
+        _ => {}
+    }
     if tr.anchor.end_line > tr.anchor.start_line {
         push(
             format!(" L{}–{}", tr.anchor.start_line, tr.anchor.end_line),
@@ -3789,11 +3794,7 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
             intent,
             line_kind,
         } => {
-            let line_part = if anchor.end_line > anchor.start_line {
-                format!("{}:{}-{}", anchor.file, anchor.start_line, anchor.end_line)
-            } else {
-                format!("{}:{}", anchor.file, anchor.start_line)
-            };
+            let line_part = anchor.location();
             let loc = match &anchor.symbol_path {
                 Some(sym) => format!("{line_part} ({sym})"),
                 None => line_part,
@@ -3802,6 +3803,8 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
                 Some(DiffLineKind::Add) => ("+ added", "+", t.added_fg),
                 Some(DiffLineKind::Delete) => ("- deleted", "-", t.deleted_fg),
                 Some(DiffLineKind::Context) => ("context", " ", t.text_muted),
+                None if anchor.kind == crate::model::AnchorKind::File => ("file", " ", t.accent),
+                None if anchor.kind == crate::model::AnchorKind::Hunk => ("hunk", " ", t.accent),
                 None => ("symbol", " ", t.accent),
             };
             let action = if comp.editing.is_some() { "Edit Draft" } else { "New Thread" };
@@ -4445,14 +4448,7 @@ fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: 
             ClickTarget::OverlayItem(idx),
         );
 
-        let loc = if tr.anchor.end_line > tr.anchor.start_line {
-            format!(
-                "{}:{}-{} ",
-                tr.anchor.file, tr.anchor.start_line, tr.anchor.end_line
-            )
-        } else {
-            format!("{}:{} ", tr.anchor.file, tr.anchor.start_line)
-        };
+        let loc = format!("{} ", tr.anchor.location());
 
         let mut spans = vec![
             Span::styled(
@@ -5470,6 +5466,7 @@ mod tests {
             threads: vec![ReviewThread {
                 id: ThreadId::from_index(1),
                 anchor: ThreadAnchor {
+                    kind: crate::model::AnchorKind::Lines,
                     file: "src/auth.rs".into(),
                     symbol_path: Some("verify_token".into()),
                     start_line: 11,
@@ -5592,6 +5589,24 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.state.threads[1].anchor, original.anchor);
         assert_eq!(app.state.threads[1].body, "AB");
+    }
+
+    #[test]
+    fn file_and_hunk_comments_keep_distinct_targets() {
+        let (_tmp, mut app) = sample_app(130);
+        app.store = None;
+        for c in ['g', 'f', 'a', '\n', ')', 'c', 'b', '\n'] {
+            let code = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        let threads = &app.state.threads;
+        assert_eq!(threads[1].anchor.location(), "src/auth.rs (whole file)");
+        assert_eq!(threads[2].anchor.location(), "src/auth.rs:10-16 (hunk)");
+        assert!(threads[2].anchor.snippet.contains("+    constant_time_eq"));
+        for tr in &threads[1..] {
+            assert_eq!(app.diff_rows().iter().filter(|row| matches!(row,
+                DiffRow::ThreadHeader { thread_id } if thread_id == tr.id.as_str())).count(), 1);
+        }
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {
@@ -6681,6 +6696,7 @@ mod tests {
         app.state.threads.push(ReviewThread {
             id: ThreadId::from_index(99),
             anchor: ThreadAnchor {
+                kind: crate::model::AnchorKind::Lines,
                 file: "src/auth.rs".into(),
                 symbol_path: Some("verify_token".into()),
                 start_line: 10,
@@ -8122,6 +8138,7 @@ while True:
 
         let add_draft = |app: &mut App, line: u32, body: &str| {
             let anchor = ThreadAnchor {
+                kind: crate::model::AnchorKind::Lines,
                 file: "src/auth.rs".into(),
                 file_sha: Some("sha1".into()),
                 symbol_path: Some("verify_token".into()),
@@ -8362,6 +8379,7 @@ while True:
         crate::store::add_thread(
             &mut state,
             ThreadAnchor {
+                kind: crate::model::AnchorKind::Lines,
                 file: "src/app.rs".into(),
                 file_sha: Some(app_diff.file_sha.clone()),
                 symbol_path: Some(second_sym.id.clone()),
