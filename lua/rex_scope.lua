@@ -1,0 +1,472 @@
+-- Rex Scope native Rex plugin
+-- Symbol-first, agent-paired code review inside Rex.
+
+local M = {}
+
+local function percent_decode(s)
+  return (s:gsub("%%(%x%x)", function(hex)
+    return string.char(tonumber(hex, 16))
+  end))
+end
+
+local function parse_file_uri(uri)
+  if type(uri) ~= "string" or uri == "" then
+    return nil
+  end
+  if uri:sub(1, 7) == "file://" then
+    local rest = uri:sub(8)
+    local slash = rest:find("/", 1, true)
+    if not slash then
+      return nil
+    end
+    return percent_decode(rest:sub(slash))
+  end
+  return uri
+end
+
+local function detect_cwd(ctx)
+  local ok, res = pcall(rex.block.call, "com.superlogical.terminal", "pwd")
+  if ok and type(res) == "table" and type(res.pwd) == "string" and res.pwd ~= "" then
+    local path = parse_file_uri(res.pwd)
+    if path and path ~= "" then
+      return path
+    end
+  end
+
+  local pok, pres = pcall(rex.block.call, "com.superlogical.terminal", "process")
+  if pok and type(pres) == "table" and type(pres.foreground) == "table" then
+    local cwd = pres.foreground.cwd
+    if type(cwd) == "string" and cwd ~= "" then
+      return cwd
+    end
+  end
+
+  return nil
+end
+
+local function list_session_blocks()
+  local ok, res = pcall(rex.session.list_blocks)
+  if not ok or type(res) ~= "table" then
+    return {}
+  end
+  if type(res.blocks) == "table" then
+    return res.blocks
+  end
+  return {}
+end
+
+local function find_block_by_label(label)
+  for _, block in ipairs(list_session_blocks()) do
+    if block.label == label then
+      return block
+    end
+  end
+  return nil
+end
+
+local function find_viewer_block()
+  for _, block in ipairs(list_session_blocks()) do
+    if block.label == "rex-scope-viewer" or block.flavor == "com.superlogical.viewer.file" then
+      return block
+    end
+  end
+  return nil
+end
+
+local function close_block(ctx, block_id)
+  local session_id = (ctx and ctx.session_id) or rex.session_id
+  if not session_id or not block_id then
+    return false
+  end
+  local ok = pcall(rex.call, "block.close", {
+    session_id = session_id,
+    block_id = block_id,
+  })
+  return ok
+end
+
+local function build_view_command(binary, cwd, agent_block, extra)
+  local cmd = { binary, "view" }
+  if type(agent_block) == "string" and agent_block ~= "" then
+    table.insert(cmd, "--agent-block")
+    table.insert(cmd, agent_block)
+  end
+  if type(cwd) == "string" and cwd ~= "" then
+    table.insert(cmd, "--cwd")
+    table.insert(cmd, cwd)
+  end
+  if type(extra) == "table" then
+    if type(extra.file) == "string" and extra.file ~= "" then
+      table.insert(cmd, "--file")
+      table.insert(cmd, extra.file)
+    end
+    if type(extra.symbol) == "string" and extra.symbol ~= "" then
+      table.insert(cmd, "--symbol")
+      table.insert(cmd, extra.symbol)
+    end
+  end
+  return cmd
+end
+
+local function launch_review_block(ctx, cfg, placement, cwd, agent_block, extra)
+  local cmd = build_view_command(cfg.binary, cwd, agent_block, extra)
+  local options = {
+    command = cmd,
+  }
+  if type(cwd) == "string" and cwd ~= "" then
+    options.cwd = cwd
+  end
+
+  local block_layout = rex.layout.block({
+    flavor = "com.superlogical.terminal.shell",
+    label = cfg.label,
+    options = options,
+  })
+
+  local mode = placement or cfg.placement or "right"
+  if mode == "layer" or mode == "float" or mode == "floating" then
+    return rex.session.new_layer({
+      bounds = { 0.08, 0.06, 0.84, 0.88 },
+      layout = block_layout,
+      focus = true,
+    })
+  elseif mode == "tab" or mode == "window" then
+    return rex.session.new_window({
+      window_label = "Rex Scope",
+      layout = block_layout,
+      focus = true,
+    })
+  elseif mode == "down" or mode == "bottom" or mode == "below" then
+    return rex.session.new_split({
+      anchor_id = ctx and ctx.block_id or nil,
+      direction = "vertical",
+      side = "after",
+      ratio = cfg.ratio,
+      layout = block_layout,
+      focus = true,
+    })
+  else
+    return rex.session.new_split({
+      anchor_id = ctx and ctx.block_id or nil,
+      direction = "horizontal",
+      side = "after",
+      ratio = cfg.ratio,
+      layout = block_layout,
+      focus = true,
+    })
+  end
+end
+
+local function valid_pick_icon(kind)
+  if kind == "symbol" or kind == "function" or kind == "method" or kind == "struct" or kind == "class" then
+    return "code"
+  elseif kind == "thread" or kind == "tag" or kind == "comment" then
+    return "tag"
+  else
+    return "document"
+  end
+end
+
+local function format_pick_detail(item)
+  if type(item.detail) == "string" and item.detail ~= "" then
+    return item.detail
+  end
+  local added = tonumber(item.added)
+  local deleted = tonumber(item.deleted)
+  if added ~= nil or deleted ~= nil then
+    return string.format("+%d -%d", added or 0, deleted or 0)
+  end
+  return ""
+end
+
+local function open_or_focus_target(ctx, cfg, cwd, file, symbol)
+  local existing = find_block_by_label(cfg.label)
+  local agent_block = ctx and ctx.block_id or nil
+  if existing and existing.block_id == agent_block then
+    agent_block = nil
+  end
+  if existing and existing.block_id then
+    if not file and not symbol then
+      rex.session.focus_block({ block_id = existing.block_id })
+      return existing
+    end
+    close_block(ctx, existing.block_id)
+  end
+  return launch_review_block(ctx, cfg, cfg.placement, cwd, agent_block, {
+    file = file,
+    symbol = symbol,
+  })
+end
+
+function M.setup(opts)
+  opts = opts or {}
+
+  local cfg = {
+    binary = opts.binary or "rex-scope",
+    placement = opts.placement or "right",
+    ratio = opts.ratio or 0.5,
+    label = opts.label or "rex-scope",
+  }
+
+  rex.action({
+    name = "rex_scope_toggle",
+    title = "Toggle Rex Scope",
+    description = "Open or close Rex Scope code review in a split, floating layer, or tab",
+    category = "Rex Scope",
+    keywords = "review diff symbol scope toggle",
+    args = {
+      placement = "string?",
+      file = "string?",
+      symbol = "string?",
+    },
+    run = function(ctx, args)
+      args = args or {}
+      local existing = find_block_by_label(cfg.label)
+      local has_target = (args.file and args.file ~= "") or (args.symbol and args.symbol ~= "")
+      local has_placement = args.placement and args.placement ~= ""
+
+      if existing and existing.block_id and not has_target and not has_placement then
+        close_block(ctx, existing.block_id)
+        return { toggled = "closed", block_id = existing.block_id }
+      end
+
+      local cwd = detect_cwd(ctx)
+      local agent_block = ctx and ctx.block_id or nil
+      if existing and existing.block_id then
+        if agent_block == existing.block_id then
+          agent_block = nil
+        end
+        close_block(ctx, existing.block_id)
+      end
+
+      -- Spawning inside the session's terminal block works for both local
+      -- and remote (ctx.server ~= nil) Rex sessions without running local rex.exec.
+      local res = launch_review_block(ctx, cfg, args.placement or cfg.placement, cwd, agent_block, {
+        file = args.file,
+        symbol = args.symbol,
+      })
+      return { toggled = "opened", result = res }
+    end,
+  })
+
+  rex.action({
+    name = "rex_scope_quick_open",
+    title = "Rex Scope Quick Open",
+    description = "Pick a changed file or symbol and jump straight to it in Rex Scope",
+    category = "Rex Scope",
+    keywords = "review diff symbol file jump quick open",
+    run = function(ctx)
+      local cwd = detect_cwd(ctx)
+
+      -- On remote sessions, rex.exec runs locally on the client machine rather
+      -- than the remote host, so open Rex Scope directly in the remote session.
+      if ctx and ctx.server ~= nil then
+        rex.log("rex-scope: remote session detected; opening Rex Scope directly in session")
+        return open_or_focus_target(ctx, cfg, cwd, nil, nil)
+      end
+
+      local cmd = { cfg.binary, "pick", "--json" }
+      if cwd then
+        table.insert(cmd, "--cwd")
+        table.insert(cmd, cwd)
+      end
+
+      local exec_res = rex.exec(cmd)
+      if not exec_res or not exec_res.ok or type(exec_res.stdout) ~= "string" or exec_res.stdout == "" then
+        rex.log("rex-scope: pick failed; opening Rex Scope directly")
+        return open_or_focus_target(ctx, cfg, cwd, nil, nil)
+      end
+
+      local decoded_ok, decoded = pcall(rex.json.decode, exec_res.stdout)
+      if not decoded_ok or type(decoded) ~= "table" then
+        return open_or_focus_target(ctx, cfg, cwd, nil, nil)
+      end
+
+      local raw_items = decoded.items or decoded
+      local pick_items = {}
+      local lookup = {}
+
+      for idx, entry in ipairs(raw_items) do
+        if type(entry) == "table" then
+          local id = tostring(entry.id or idx)
+          local file = entry.file or entry.path
+          local symbol = entry.symbol or entry.symbol_path
+          local title = entry.title or symbol or file or id
+          local subtitle = entry.subtitle or (symbol and file or "")
+          local icon = valid_pick_icon(entry.kind or (symbol and "symbol" or "file"))
+          local detail = format_pick_detail(entry)
+
+          table.insert(pick_items, {
+            id = id,
+            title = title,
+            subtitle = subtitle,
+            detail = detail,
+            icon = icon,
+          })
+          lookup[id] = { file = file, symbol = symbol }
+        end
+      end
+
+      if #pick_items == 0 then
+        return open_or_focus_target(ctx, cfg, cwd, nil, nil)
+      end
+
+      -- rex.ui.pick MUST be called directly inside run, never inside pcall.
+      local chosen = rex.ui.pick({
+        title = "Rex Scope",
+        placeholder = "Jump to changed file or symbol...",
+        items = pick_items,
+      })
+
+      if not chosen then
+        return nil
+      end
+
+      local chosen_id = type(chosen) == "table" and chosen.id or tostring(chosen)
+      local target = lookup[chosen_id]
+      if target then
+        return open_or_focus_target(ctx, cfg, cwd, target.file, target.symbol)
+      end
+      return open_or_focus_target(ctx, cfg, cwd, nil, nil)
+    end,
+  })
+
+  rex.action({
+    name = "rex_scope_open_viewer",
+    title = "Open Rex File Viewer",
+    description = "Open Rex's native file viewer beside the active pane for full-file context",
+    category = "Rex Scope",
+    keywords = "viewer file preview context scope",
+    args = {
+      path = "string?",
+    },
+    run = function(ctx, args)
+      args = args or {}
+      local path = args.path
+      if type(path) ~= "string" or path == "" then
+        path = detect_cwd(ctx)
+      end
+
+      local existing = find_viewer_block()
+      if existing and existing.block_id then
+        if type(path) == "string" and path ~= "" then
+          pcall(rex.call, "block.method", {
+            session_id = (ctx and ctx.session_id) or rex.session_id,
+            block_id = existing.block_id,
+            method = "open",
+            params = {
+              items = {
+                { kind = "file", path = path },
+              },
+              index = 0,
+            },
+          })
+        end
+        rex.session.focus_block({ block_id = existing.block_id })
+        return { viewer_block_id = existing.block_id }
+      end
+
+      local options = {}
+      if type(path) == "string" and path ~= "" then
+        options.path = path
+      end
+
+      local viewer_layout = rex.layout.block({
+        flavor = "com.superlogical.viewer.file",
+        label = "rex-scope-viewer",
+        options = options,
+      })
+
+      return rex.session.new_split({
+        anchor_id = ctx and ctx.block_id or nil,
+        direction = "horizontal",
+        side = "after",
+        ratio = 0.45,
+        layout = viewer_layout,
+        focus = false,
+      })
+    end,
+  })
+
+  rex.action({
+    name = "rex_scope_choose_placement",
+    title = "Open Rex Scope (Choose Placement)",
+    description = "Choose whether to open Rex Scope in a right split, bottom split, floating layer, or tab",
+    category = "Rex Scope",
+    keywords = "review layout split float layer tab placement",
+    run = function(ctx)
+      -- rex.ui.pick MUST be called directly inside run, never inside pcall.
+      local chosen = rex.ui.pick({
+        title = "Rex Scope Placement",
+        placeholder = "Choose where to open Rex Scope...",
+        items = {
+          {
+            id = "right",
+            title = "Right Split",
+            subtitle = "Side-by-side beside the active pane",
+            icon = "code",
+          },
+          {
+            id = "down",
+            title = "Bottom Split",
+            subtitle = "Stacked below the active pane",
+            icon = "terminal",
+          },
+          {
+            id = "layer",
+            title = "Floating Layer",
+            subtitle = "Centered overlay above the current window",
+            icon = "star",
+          },
+          {
+            id = "tab",
+            title = "Dedicated Tab",
+            subtitle = "Full-width tab in this session",
+            icon = "document",
+          },
+        },
+      })
+
+      if not chosen then
+        return nil
+      end
+
+      local placement = type(chosen) == "table" and chosen.id or tostring(chosen)
+      local cwd = detect_cwd(ctx)
+      local existing = find_block_by_label(cfg.label)
+      local agent_block = ctx and ctx.block_id or nil
+      if existing and existing.block_id then
+        if agent_block == existing.block_id then
+          agent_block = nil
+        end
+        close_block(ctx, existing.block_id)
+      end
+
+      return launch_review_block(ctx, cfg, placement, cwd, agent_block, nil)
+    end,
+  })
+
+  rex.mode("scope", { exclusive = true })
+  rex.bind("scope/o", "rex_scope_quick_open")
+  rex.bind("scope/v", "rex_scope_open_viewer")
+  rex.bind("scope/z", "pane.zoom")
+  rex.bind("scope/escape", "client.mode.exit")
+
+  if opts.key ~= false then
+    local key = opts.key
+    if key == nil or key == "" then
+      key = "shift+cmd+r"
+    end
+    rex.bind(key, "rex_scope_toggle")
+  end
+
+  if opts.quick_open_key ~= false then
+    local quick_key = opts.quick_open_key
+    if quick_key == nil or quick_key == "" then
+      quick_key = "alt+cmd+o"
+    end
+    rex.bind(quick_key, "rex_scope_quick_open")
+  end
+end
+
+return M

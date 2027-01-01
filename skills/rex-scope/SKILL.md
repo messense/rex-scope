@@ -1,0 +1,75 @@
+---
+name: rex-scope
+description: Inspect and respond to symbol-anchored human code review threads in rex-scope, follow read-only vs edit intents, write structured replies, and publish walkthrough briefs.
+---
+
+# Rex Scope Agent Workflow
+
+Use `rex-scope` to read anchored review feedback from the human reviewer and report your progress or answers cleanly back into the review thread.
+
+## 1. Inspect open threads
+
+Run:
+
+```sh
+rex-scope agent list
+```
+
+If given a specific review ID, pass `--review <ID>`. Add `--json` when you need structured fields.
+
+Each thread includes:
+- **ID** (for example `T1`, `T2`)
+- **Intent**: `fix`, `suggestion`, `nit`, `question`, or `explain`
+- **Anchor**: file path, symbol path, line range, and code snippet
+- **History**: prior human and agent replies
+
+## 2. Respect thread intent
+
+- **Read-only intents (`explain`, `question`)**:
+  - **DO NOT edit files.**
+  - Answer the question directly and reply with `--status explained` (or `--status needs_human` if a human decision is needed).
+- **Actionable intents (`fix`, `suggestion`, `nit`)**:
+  - Make the requested code changes.
+  - Run the relevant tests or checks to verify your changes.
+  - Reply with `--status addressed` (or `--status needs_human` if blocked or ambiguous).
+
+## 3. Reply to every thread
+
+Update each thread as you work and once finished:
+
+```sh
+rex-scope reply T1 --status addressed -m "Added nil check in parse_header and covered it in unit tests."
+rex-scope reply T2 --status explained -m "Retry backoff is capped at 30s to keep shutdown within the grace window."
+rex-scope reply T3 --status needs_human -m "Should invalid tokens return 401 or redirect to /login?"
+```
+
+Allowed agent statuses:
+- `in_progress` — started work on the thread
+- `addressed` — code change implemented and verified
+- `explained` — question or explanation answered without editing code
+- `needs_human` — blocked on a decision, clarification, or tradeoff
+
+**Never mark a thread `resolved`.** Only the human reviewer resolves threads after inspecting the updated diff.
+
+## 4. Zero-permission sandbox fallback
+
+If your environment cannot execute the `rex-scope` CLI, print one plain line per thread in your final response using this exact prefix so `rex-scope` can harvest it from terminal output:
+
+```text
+[T1 addressed] Added nil check in parse_header and ran cargo test.
+[T2 explained] Retry backoff is capped at 30s to stay within the shutdown window.
+[T3 needs_human] Should invalid tokens return 401 or redirect to /login?
+```
+
+## 5. Publish a walkthrough brief for large diffs
+
+Before asking the human to review a large or multi-file change, attach a short walkthrough brief so they can review in the best order:
+
+```sh
+rex-scope brief \
+  --summary "Migrate token validation to constant-time comparison and split middleware." \
+  --step "src/auth.rs:verify_token:Core constant-time comparison change" \
+  --step "src/middleware.rs:require_auth:Updated error mapping and tests" \
+  --risk "Expired tokens now return 401 instead of 403" \
+  --check "cargo test --workspace"
+```
