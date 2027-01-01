@@ -1,6 +1,7 @@
 pub mod render;
 
 use crate::agent::{self, DispatchMode};
+use crate::editor::{self, EditorLaunchRequest, LaunchMode};
 use crate::highlight::{self, FileHighlights};
 use crate::lsp::{HoverInfo, LspLocation, LspManager};
 use crate::model::{
@@ -592,6 +593,7 @@ pub struct App {
     pub rex: Option<RexClient>,
     pub linked_agent_label: Option<String>,
     pub pending_paste_submit: Option<PendingPasteSubmit>,
+    pub pending_editor_launch: Option<EditorLaunchRequest>,
     pub theme: Theme,
     pub raw_mode_active: bool,
     pub lsp: LspManager,
@@ -670,6 +672,7 @@ impl App {
             rex,
             linked_agent_label: None,
             pending_paste_submit: None,
+            pending_editor_launch: None,
             theme: Theme::ansi_fallback(),
             raw_mode_active: false,
             lsp: LspManager::new(),
@@ -2475,6 +2478,7 @@ impl App {
             KeyCode::Char('s') => self.dispatch_pending_threads(false),
             KeyCode::Char('S') => self.dispatch_pending_threads(true),
             KeyCode::Char('o') => self.sync_viewer_active_file(),
+            KeyCode::Char('O') => self.request_open_in_editor(),
             KeyCode::Char('r') => self.reload_all(true),
             _ => {}
         }
@@ -6125,6 +6129,183 @@ impl App {
         let _ = rex.sync_viewer(viewer_id, &abs.to_string_lossy());
     }
 
+    pub fn request_open_in_editor(&mut self) {
+        self.request_open_in_editor_with_env(None);
+    }
+
+    pub fn request_open_in_editor_with_env(&mut self, editor_override: Option<&str>) {
+        if self.focus == Focus::FileRail
+            && matches!(
+                self.rail_entries().get(self.rail_index),
+                Some(RailEntry::Folder { .. })
+            )
+        {
+            self.status_message = Some("Folder selected — move to a file to open in $EDITOR.".into());
+            return;
+        }
+
+        let Some(file) = self.active_file().cloned() else {
+            self.status_message = Some("No file selected to open in $EDITOR.".into());
+            return;
+        };
+
+        let line = self.editor_cursor_line(&file);
+        let scope_label = self.scope_pill_label();
+        match editor::prepare_editor_launch(
+            &self.repo.root,
+            &file,
+            line,
+            self.state.scope,
+            &scope_label,
+            editor_override,
+        ) {
+            Ok(req) => {
+                self.pending_editor_launch = Some(req);
+            }
+            Err(err) => {
+                self.status_message = Some(err.to_string());
+            }
+        }
+    }
+
+    fn editor_cursor_line(&self, file: &FileDiff) -> Option<u32> {
+        if self.focus == Focus::FileRail {
+            return Some(1);
+        }
+        match self.view_mode {
+            ViewMode::SymbolTree => {
+                let rows = self.symbol_tree_rows();
+                match rows.get(self.symbol_row_cursor) {
+                    Some(SymbolTreeRow::SymbolHeader { sym_idx, .. }) => {
+                        file.symbols.get(*sym_idx).map(|s| s.start_line)
+                    }
+                    Some(SymbolTreeRow::CodeLine {
+                        new_line, sym_idx, ..
+                    }) => {
+                        if let Some(ln) = *new_line {
+                            return Some(ln);
+                        }
+                        for dist in 1..rows.len() {
+                            for candidate in [
+                                self.symbol_row_cursor.checked_add(dist),
+                                self.symbol_row_cursor.checked_sub(dist),
+                            ] {
+                                if let Some(idx) = candidate
+                                    && let Some(SymbolTreeRow::CodeLine {
+                                        new_line: Some(ln),
+                                        sym_idx: s_idx,
+                                        ..
+                                    }) = rows.get(idx)
+                                    && s_idx == sym_idx
+                                {
+                                    return Some(*ln);
+                                }
+                            }
+                        }
+                        file.symbols.get(*sym_idx).map(|s| s.start_line)
+                    }
+                    _ => self.active_symbol().map(|s| s.start_line).or(Some(1)),
+                }
+            }
+            ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
+                if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
+                    let rows = self.split_diff_rows();
+                    if let Some(SplitRow::Pair {
+                        right: Some(side), ..
+                    }) = rows.get(self.diff_cursor)
+                        && let Some(ln) = side.line_no
+                    {
+                        return Some(ln);
+                    }
+                    for dist in 1..rows.len() {
+                        for candidate in [
+                            self.diff_cursor.checked_add(dist),
+                            self.diff_cursor.checked_sub(dist),
+                        ] {
+                            if let Some(idx) = candidate
+                                && let Some(SplitRow::Pair {
+                                    right: Some(side), ..
+                                }) = rows.get(idx)
+                                && let Some(ln) = side.line_no
+                            {
+                                return Some(ln);
+                            }
+                        }
+                    }
+                    self.active_symbol().map(|s| s.start_line).or(Some(1))
+                } else {
+                    let rows = self.diff_rows();
+                    if let Some(DiffRow::Line {
+                        new_line: Some(ln), ..
+                    }) = rows.get(self.diff_cursor)
+                    {
+                        return Some(*ln);
+                    }
+                    for dist in 1..rows.len() {
+                        for candidate in [
+                            self.diff_cursor.checked_add(dist),
+                            self.diff_cursor.checked_sub(dist),
+                        ] {
+                            if let Some(idx) = candidate
+                                && let Some(DiffRow::Line {
+                                    new_line: Some(ln), ..
+                                }) = rows.get(idx)
+                            {
+                                return Some(*ln);
+                            }
+                        }
+                    }
+                    self.active_symbol().map(|s| s.start_line).or(Some(1))
+                }
+            }
+        }
+    }
+
+    fn restore_diff_cursor_near_line(&mut self, target_line: u32) {
+        if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
+            let rows = self.split_diff_rows();
+            let mut best: Option<(u32, usize)> = None;
+            for (idx, row) in rows.iter().enumerate() {
+                if let SplitRow::Pair {
+                    right: Some(side), ..
+                } = row
+                    && let Some(ln) = side.line_no
+                {
+                    let dist = ln.abs_diff(target_line);
+                    if best.is_none_or(|(b_dist, _)| dist < b_dist) {
+                        best = Some((dist, idx));
+                        if dist == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((_, idx)) = best {
+                self.diff_cursor = idx;
+            }
+        } else {
+            let rows = self.diff_rows();
+            let mut best: Option<(u32, usize)> = None;
+            for (idx, row) in rows.iter().enumerate() {
+                if let DiffRow::Line {
+                    new_line: Some(ln), ..
+                } = row
+                {
+                    let dist = ln.abs_diff(target_line);
+                    if best.is_none_or(|(b_dist, _)| dist < b_dist) {
+                        best = Some((dist, idx));
+                        if dist == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((_, idx)) = best {
+                self.diff_cursor = idx;
+            }
+        }
+    }
+
     fn cycle_scope(&mut self) {
         let has_interdiff = self.state.latest_snapshot().is_some();
         self.state.scope = self.state.scope.next(has_interdiff);
@@ -6148,6 +6329,10 @@ impl App {
 
     pub fn reload_all(&mut self, harvest_replies: bool) {
         let prev_path = self.active_file().map(|f| f.path.clone());
+        let prev_symbol_id = self.active_symbol().map(|s| s.id.clone());
+        let prev_cursor_line = self
+            .active_file()
+            .and_then(|f| self.editor_cursor_line(f));
         let prev_file_sig = self.active_file().map(|f| {
             (
                 f.path.clone(),
@@ -6319,6 +6504,17 @@ impl App {
                 self.view_mode = ViewMode::FullFileDiff;
             }
         } else {
+            if !same_active_file_content
+                && let Some(ref sym_id) = prev_symbol_id
+                && let Some(new_idx) = self
+                    .active_file()
+                    .and_then(|f| f.symbols.iter().position(|s| &s.id == sym_id))
+            {
+                self.symbol_index = new_idx;
+                if self.view_mode == ViewMode::SymbolTree {
+                    self.sync_symbol_row_cursor_to_symbol();
+                }
+            }
             if self.symbol_index >= sym_len {
                 self.symbol_index = sym_len - 1;
             }
@@ -6326,6 +6522,13 @@ impl App {
             if tree_len > 0 && self.symbol_row_cursor >= tree_len {
                 self.symbol_row_cursor = tree_len - 1;
             }
+        }
+
+        if !same_active_file_content
+            && matches!(self.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
+            && let Some(target_line) = prev_cursor_line
+        {
+            self.restore_diff_cursor_near_line(target_line);
         }
 
         self.clamp_diff_cursor();
@@ -6920,7 +7123,7 @@ fn apply_delta(current: usize, delta: isize, len: usize) -> usize {
     next.clamp(0, (len - 1) as isize) as usize
 }
 
-fn should_ignore_watch_path(path: &Path) -> bool {
+pub(crate) fn should_ignore_watch_path(path: &Path) -> bool {
     for comp in path.components() {
         let name = comp.as_os_str().to_string_lossy();
         if matches!(
@@ -6933,7 +7136,14 @@ fn should_ignore_watch_path(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
         && (name.ends_with(".lock")
             || name.starts_with(".tmp-")
-            || name.starts_with(".rex-scope-"))
+            || name.starts_with(".rex-scope-")
+            || name.ends_with(".swp")
+            || name.ends_with(".swo")
+            || name.ends_with(".swx")
+            || name.ends_with('~')
+            || name.starts_with(".#")
+            || (name.starts_with('#') && name.ends_with('#'))
+            || name == "4913")
     {
         return true;
     }
@@ -7196,6 +7406,82 @@ fn emit_raw_osc(seq: &str) {
     let _ = stdout.flush();
 }
 
+/// RAII guard that cleanly hands off the terminal to a blocking external `$EDITOR`
+/// and guarantees full TUI restoration even on spawn failure or early return.
+struct TerminalSuspendGuard<'a> {
+    terminal: &'a mut Terminal<CrosstermBackend<io::Stdout>>,
+    raw_mode_active: &'a mut bool,
+}
+
+impl<'a> TerminalSuspendGuard<'a> {
+    fn enter(
+        terminal: &'a mut Terminal<CrosstermBackend<io::Stdout>>,
+        raw_mode_active: &'a mut bool,
+    ) -> Self {
+        *raw_mode_active = false;
+        let _ = execute!(
+            terminal.backend_mut(),
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
+        let _ = terminal.show_cursor();
+        let _ = disable_raw_mode();
+        let _ = io::stdout().flush();
+        Self {
+            terminal,
+            raw_mode_active,
+        }
+    }
+}
+
+impl Drop for TerminalSuspendGuard<'_> {
+    fn drop(&mut self) {
+        let _ = enable_raw_mode();
+        *self.raw_mode_active = true;
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            EnterAlternateScreen,
+            EnableMouseCapture
+        );
+        let _ = self.terminal.hide_cursor();
+        let _ = self.terminal.clear();
+        let _ = io::stdout().flush();
+    }
+}
+
+fn run_editor_request(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    req: EditorLaunchRequest,
+    watcher_rx: Option<&mpsc::Receiver<WatchKind>>,
+    last_outer_title: &mut String,
+    last_osc7501: &mut String,
+) {
+    match req.launch_mode {
+        LaunchMode::DetachedGui => {
+            let outcome = editor::execute_editor_launch(&req);
+            app.status_message = Some(editor::format_outcome_status(&req, &outcome));
+        }
+        LaunchMode::BlockingTerminal => {
+            let outcome = {
+                let _guard = TerminalSuspendGuard::enter(terminal, &mut app.raw_mode_active);
+                editor::execute_editor_launch(&req)
+            };
+            if let Ok((cols, _)) = crossterm::terminal::size() {
+                app.on_resize(cols);
+            }
+            // Force outer title & OSC 7501 re-emission in case the editor overwrote terminal title.
+            last_outer_title.clear();
+            last_osc7501.clear();
+            if let Some(rx) = watcher_rx {
+                while rx.try_recv().is_ok() {}
+            }
+            app.reload_all(false);
+            app.status_message = Some(editor::format_outcome_status(&req, &outcome));
+        }
+    }
+}
+
 pub fn run_tui(
     repo: RepoContext,
     store: Store,
@@ -7372,6 +7658,17 @@ pub fn run_tui(
                     Event::Resize(cols, _rows) => app.on_resize(cols),
                     _ => {}
                 }
+            }
+
+            if let Some(req) = app.pending_editor_launch.take() {
+                run_editor_request(
+                    &mut terminal,
+                    &mut app,
+                    req,
+                    watcher_rx,
+                    &mut last_outer_title,
+                    &mut last_osc7501,
+                );
             }
         }
         Ok(())

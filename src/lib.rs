@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod editor;
 pub mod highlight;
 pub mod install;
 pub mod lsp;

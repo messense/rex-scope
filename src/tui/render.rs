@@ -3582,6 +3582,8 @@ fn classify_status_severity(msg: &str) -> StatusSeverity {
         || lower.contains("timed out")
         || lower.contains("not found")
         || lower.contains("exited unexpectedly")
+        || lower.contains("exited with status")
+        || lower.contains("terminated unexpectedly")
         || lower.contains("unable to")
     {
         StatusSeverity::Error
@@ -3591,6 +3593,8 @@ fn classify_status_severity(msg: &str) -> StatusSeverity {
         || lower.contains("drift")
         || lower.contains("stale")
         || lower.contains("fallback")
+        || lower.contains("not opening in $editor")
+        || lower.contains("historical scope")
     {
         StatusSeverity::Warning
     } else {
@@ -5117,7 +5121,8 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from(format!(" c Q x        Comment ({send_now_key}=send) / Q / Explain")),
             Line::from(" n N d @      Next-Prev thread / Drawer / Agent"),
             Line::from(" a A R        Resolve / Apply / Reopen thread"),
-            Line::from(" S / s / o r  Send & submit / Paste drafts / Viewer / Reload"),
+            Line::from(" S / s / r    Send & submit / Paste drafts / Reload"),
+            Line::from(" o / O / q    Rex viewer (ro) / Open $EDITOR / Quit"),
             Line::raw(""),
             Line::from(Span::styled("Mouse (Shift/Option drag copies text)", heading)),
             Line::from(" Click header tabs, [Files z], rail & Brief steps"),
@@ -5146,7 +5151,8 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             )),
             Line::from("  n / N / d / @   Next-Prev thread / Threads drawer / Link Agent Picker"),
             Line::from("  a / A / R       Resolve or dismiss / Apply suggestion / Reopen thread"),
-            Line::from("  S / s / o / r   Send & submit / Paste drafts / Rex viewer / Reload   q: Quit"),
+            Line::from("  S / s / r       Send & submit / Paste drafts / Reload"),
+            Line::from("  o / O / q       Rex viewer (read-only) / Open in $EDITOR / Quit"),
             Line::raw(""),
             Line::from(Span::styled(
                 "Mouse  (hold Shift or Option to drag-select native terminal text)",
@@ -7913,5 +7919,228 @@ while True:
             "unexpected status when queueing behind pasted prompt: {:?}",
             app.status_message
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shift_o_editor_entry_preserves_o_viewer_guards_deleted_historical_and_reanchors_after_edit() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(repo_dir.join("src")).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+
+        fs::write(
+            repo_dir.join("src/app.rs"),
+            "pub fn first() -> u32 {\n    1\n}\n\npub fn second(x: u32) -> u32 {\n    x + 1\n}\n",
+        )
+        .unwrap();
+        fs::write(repo_dir.join("src/removed.rs"), "pub fn old() {}\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "initial"]);
+
+        // Working tree edits: modify src/app.rs and delete src/removed.rs.
+        fs::write(
+            repo_dir.join("src/app.rs"),
+            "pub fn first() -> u32 {\n    2\n}\n\npub fn second(x: u32) -> u32 {\n    x + 2\n}\n",
+        )
+        .unwrap();
+        fs::remove_file(repo_dir.join("src/removed.rs")).unwrap();
+
+        let repo = crate::vcs::detect_repo(&repo_dir).unwrap();
+        let store = Store::with_root(tmp.path().join("state"));
+        let diffs = crate::vcs::load_diffs(&repo, DiffScope::Uncommitted, None, None).unwrap();
+        let mut state = store
+            .load_or_create(&repo.root.to_string_lossy(), repo.vcs, DiffScope::Uncommitted)
+            .unwrap();
+        // Attach a thread anchored on `second` (line 6: `    x + 2`).
+        let app_diff = diffs.iter().find(|d| d.path == "src/app.rs").unwrap();
+        let second_sym = app_diff.symbols.iter().find(|s| s.name == "second").unwrap();
+        crate::store::add_thread(
+            &mut state,
+            ThreadAnchor {
+                file: "src/app.rs".into(),
+                file_sha: Some(app_diff.file_sha.clone()),
+                symbol_path: Some(second_sym.id.clone()),
+                start_line: 6,
+                end_line: 6,
+                hunk_hash: app_diff.hunks.first().map(|h| h.hash.clone()).unwrap_or_default(),
+                snippet: "    x + 2".into(),
+            },
+            ThreadIntent::Question,
+            "Check overflow here?".into(),
+            None,
+        );
+        store.save(&state).unwrap();
+
+        let mut app = App::new(repo, store, state, diffs, None, 130, &LaunchOptions::default());
+
+        // 1. Deleted file must be refused cleanly without creating a ghost file.
+        let removed_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "src/removed.rs")
+            .unwrap();
+        app.active_file_idx = removed_idx;
+        app.focus = Focus::Main;
+        app.request_open_in_editor_with_env(Some("vim"));
+        assert!(app.pending_editor_launch.is_none());
+        assert!(!repo_dir.join("src/removed.rs").exists());
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("does not exist in working tree"),
+            "{:?}",
+            app.status_message
+        );
+
+        // 2. Folder row in FileRail must refuse cleanly.
+        app.focus = Focus::FileRail;
+        app.rail_index = 0; // `src/` folder row
+        app.request_open_in_editor_with_env(Some("vim"));
+        assert!(app.pending_editor_launch.is_none());
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Folder selected"),
+            "{:?}",
+            app.status_message
+        );
+
+        // 3. On `src/app.rs` in FullFileDiff positioned on a deleted `-    1` line,
+        //    editor_cursor_line must resolve to a surviving new-file line, not None.
+        let app_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "src/app.rs")
+            .unwrap();
+        app.active_file_idx = app_idx;
+        app.focus = Focus::Main;
+        app.view_mode = ViewMode::FullFileDiff;
+        let del_row = app
+            .diff_rows()
+            .iter()
+            .position(|r| matches!(r, DiffRow::Line { new_line: None, .. }))
+            .expect("expected a deleted diff row");
+        app.diff_cursor = del_row;
+
+        // Prepare a fake editor script that inserts 4 lines above `second`.
+        let fake_ed = tmp.path().join("fake-vim");
+        fs::write(
+            &fake_ed,
+            "#!/bin/sh\n\
+             target=\"$1\"\n\
+             cat > \"$target\" <<'EOF'\n\
+pub fn first() -> u32 {\n\
+    // added line 1\n\
+    // added line 2\n\
+    // added line 3\n\
+    // added line 4\n\
+    2\n\
+}\n\
+\n\
+pub fn second(x: u32) -> u32 {\n\
+    x + 2\n\
+}\n\
+EOF\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_ed).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_ed, perms).unwrap();
+
+        // Position symbol_index on `second` to verify symbol preservation across reload.
+        let second_idx = app.diffs[app_idx]
+            .symbols
+            .iter()
+            .position(|s| s.name == "second")
+            .unwrap();
+        app.symbol_index = second_idx;
+
+        let ed_cmd = format!("\"{}\"", fake_ed.display());
+        app.request_open_in_editor_with_env(Some(&ed_cmd));
+        let req = app
+            .pending_editor_launch
+            .take()
+            .expect("expected pending editor launch request");
+        assert!(req.line.is_some_and(|ln| ln >= 1), "expected surviving line: {:?}", req.line);
+        assert!(req.historical_scope_note.is_none());
+
+        let outcome = crate::editor::execute_editor_launch(&req);
+        assert!(matches!(
+            outcome,
+            crate::editor::EditorExecOutcome::Completed { modified: true, .. }
+        ));
+        app.reload_all(false);
+
+        // Thread on `second` (originally line 6) must re-anchor to line 10 (`x + 2`)!
+        assert_eq!(app.state.threads.len(), 1);
+        assert_eq!(
+            app.state.threads[0].anchor.start_line, 10,
+            "thread anchor should track moved `x + 2` line after edit: {:?}",
+            app.state.threads[0].anchor
+        );
+        assert_eq!(
+            app.active_symbol().map(|s| s.name.as_str()),
+            Some("second"),
+            "active symbol should remain anchored on `second` after reload"
+        );
+
+        // 4. Historical scope attaches explicit working-tree note.
+        app.state.scope = DiffScope::LastCommit;
+        app.reload_all(false);
+        let hist_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "src/app.rs")
+            .unwrap();
+        app.active_file_idx = hist_idx;
+        app.request_open_in_editor_with_env(Some("vim"));
+        let hist_req = app
+            .pending_editor_launch
+            .take()
+            .expect("historical scope should still allow opening existing working-tree file");
+        assert_eq!(hist_req.historical_scope_note.as_deref(), Some("last-commit"));
+
+        // 5. Lowercase `o` still routes to Rex viewer (NOT $EDITOR), and `?` Help shows both `o` and `O`.
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(app.pending_editor_launch.is_none());
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Rex file viewer"),
+            "lowercase `o` must keep pointing to Rex viewer: {:?}",
+            app.status_message
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        let help_screen = render_to_string(&app, 120, 34);
+        assert!(
+            help_screen.contains("Rex viewer (read-only)") && help_screen.contains("Open in $EDITOR"),
+            "Help must clearly document both `o` (Rex viewer) and `O` ($EDITOR):\n{help_screen}"
+        );
+
+        // 6. Editor swap/backup temp files are ignored by fs watcher while real source files are watched.
+        assert!(crate::tui::should_ignore_watch_path(Path::new("/repo/src/.app.rs.swp")));
+        assert!(crate::tui::should_ignore_watch_path(Path::new("/repo/src/app.rs~")));
+        assert!(crate::tui::should_ignore_watch_path(Path::new("/repo/src/.#app.rs")));
+        assert!(crate::tui::should_ignore_watch_path(Path::new("/repo/src/#app.rs#")));
+        assert!(crate::tui::should_ignore_watch_path(Path::new("/repo/src/4913")));
+        assert!(!crate::tui::should_ignore_watch_path(Path::new("/repo/src/app.rs")));
     }
 }
