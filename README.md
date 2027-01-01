@@ -10,7 +10,7 @@ A symbol-first, agent-paired code review TUI and plugin for [Rex](https://www.su
 
 - **Symbol-first navigation.** Inspect changed functions, structs, impls, classes, and Markdown headings in place, expand symbols inline, or switch between Symbol Tree, Symbol Diff, and Full File Diff (`Unified` and `Split`).
 - **Two-way agent review loop.** Pair with coding agents in Rex (`claude`, `codex`, `agy`, `gemini`, `opencode`, `pi`, `crush`, `vibe`, `copilot`), accumulate drafts or send immediately, run read-only Instant Explain, and read wrapped multi-line replies inline.
-- **Safe delivery and draft protection.** Check agent activity via `program_status`, queue threads while the agent is busy or has an unsent draft in its composer, flush queued threads once idle through `rex-scope-watch.lua`, and submit pasted batches without duplicate sends.
+- **Safe delivery and draft protection.** Check agent activity via `program_status`, offer explicit queuing when the agent is busy or has an unsent draft in its composer, flush queued threads once idle through `rex-scope-watch.lua`, and submit pasted batches without duplicate sends.
 - **Agent Review Brief and salience.** Render Markdown briefs with headings, lists, links, and syntax-highlighted fenced code blocks, jump to recommended steps with `1` through `9`, and separate `Focus` and `Low` priority signals from manual reviewed marks.
 - **Search, LSP, and file handoff.** Open any repository file with `Ctrl+P`, search changed files with `/`, inspect LSP hover and references (`K`) or go to definition (`gd` or `F12`), sync Rex's built-in read-only file viewer (`o`), or edit the working-tree file in `$EDITOR` (`O`).
 - **Git and Jujutsu support.** Review `uncommitted`, `branch`, `last-commit`, specific `commit`, `last-turn`, and `interdiff` scopes using private Git index snapshots or `jj` operations without modifying your index or working tree.
@@ -83,8 +83,8 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
    ```
 
 3. Move through files and symbols with `j` and `k` (or click directly). Press `Enter` to expand a symbol in place, `f` or `3` for Full File Diff, and `|` to toggle Unified and Split layouts.
-4. Press `c` to add a `fix` thread, `Q` for a read-only `question`, or `x` for Instant Explain. The editor opens directly below the selected code. Use `Tab` to change intent, `Shift+Enter` for a newline, `Enter` to save a local draft, or `Cmd+Enter` / `Ctrl+Enter` to send immediately.
-5. Batch-send saved drafts with `Shift+S` (send and submit) or `s` (paste into the agent composer first, then press `Shift+S` or `Enter` in the agent pane to submit).
+4. Press `c` to add a `fix` thread, `Q` for a read-only `question`, or `x` for Instant Explain. The editor opens directly below the selected code. Use `Tab` to change intent, `Shift+Enter` for a newline, `Enter` to save a local draft, or `Cmd+Enter` / `Ctrl+Enter` to send to the linked agent. Without a linked agent, the draft opens in Preview.
+5. Press `p` to preview pending feedback. Check the destination, use `Space` to change what’s included, then press `s` to paste or `S` to submit. Use `y` to copy instead.
 
 ## Workflows
 
@@ -121,8 +121,13 @@ Use `n` and `N` to select an inline comment, then `Enter` to jump to its locatio
 
 - **File and hunk comments.** Type `gf` to comment on the whole active file, including a binary. Press `c` on a hunk header to attach the patch. Local suggestion application requires a line or range.
 - **Manage drafts.** Press `d` for the thread drawer, then `e` to edit or `D` to delete the selected unsent draft. Press `U` to recover the last cancelled or deleted draft during this session.
-- **Preview and submit.** Press `p` to inspect pending threads and `e` to add an overall note. Press `Enter` to save the note, or save an empty note to clear it. Notes travel with queued threads. Use `@` to choose an agent in Rex. With a linked agent, `s` pastes and `S` submits. Press `y` to copy a self-contained review and keep the drafts. Outside the preview, sending without an agent falls back to the clipboard and marks drafts sent on success.
-- **Linking an agent pane.** Launching `rex-scope` beside a coding agent links that pane automatically. Press `@` inside the TUI to switch linked agents or flush queued threads (`f`).
+- **Choose a batch.** From the review or Threads, `p`, `s`, and `S` open Preview for pending drafts and reopened threads. Move with `j/k`, toggle inclusion with `Space` or a click, and use `A` for all. After you curate a batch, new drafts start excluded. Selection lasts for this session. `Enter` expands the anchor, snippet, suggestions and history. Page through long content with `PgUp/PgDn`. `D` deletes an unsent draft. `Esc` closes Preview without sending.
+- **Overall note.** Use `e` and `Enter` to save a note on the selected threads. Save an empty note to clear it. Excluded threads keep their existing notes.
+- **Check the destination.** Preview shows the linked agent or local copy mode. Use `@` to choose an agent explicitly. `y` copies selected feedback and keeps the drafts. No clipboard fallback runs on send. GitHub PRs remain read-only.
+- **Deliver.** Inside Preview, `s` pastes the selection and `S` submits it. After a paste, press `S` in the review to submit the verified prompt or press Enter in the agent pane. If the agent is busy or its input is occupied, press `Q` to authorize deferred delivery with the same paste or submit choice. Otherwise the drafts stay local. The watcher retries authorized work when idle. In the agent picker, `f` flushes the linked agent’s queue.
+- **Large batches.** The generated prompt includes `rex-scope agent list --review <id> --threads T1,T3` with the selected thread IDs. Run matching CLI versions in the review and agent panes.
+- **Threads drawer.** Press `d` and select a conversation with `j` / `k` or the mouse wheel. Use `PgUp` / `PgDn` to read longer conversations and `Home` / `End` to reach either end. Click a list row or press `Enter` to jump to the code.
+- **Inline threads.** Press `t` to hide or restore all inline threads for this session. The drawer (`d`), thread counts and agent notes (`ga`) stay available. Resolving a thread folds it to its header. Press `Enter` there to expand or collapse it without changing its status. Use `R` to reopen the discussion. Dismissed explanations remain in the drawer.
 - **Read-only vs. actionable threads.** `explain` and `question` threads instruct the agent to answer without editing files (`--status explained` or `--status needs_human`). `fix`, `suggestion`, and `nit` threads allow code changes (`--status addressed`). Only the human reviewer resolves threads (`a`) or applies suggestions locally (`A`).
 - **Multi-line anchors and re-anchoring.** Hold `Shift+Up`/`Shift+Down` (or `J`), or click and drag the line-number gutter, to anchor a thread to a line range. When the file changes on disk, `rex-scope` recomputes drift and re-anchors threads by symbol and snippet.
 - **Agent Review Brief.** Agents can attach a Markdown walkthrough using `rex-scope brief`. Toggle the expanded Brief with `b`, scroll with `Alt+Up`/`Alt+Down` or the mouse wheel, and jump to steps with `1` through `9` or by clicking. Filter the file list to `Focus` items with `I`.
@@ -183,6 +188,21 @@ Select a thread and press `Enter` to see the request, latest agent reply and mat
 | Rex Quick Open | `Option+Cmd+O` | `Ctrl+Alt+O` | `rex_scope_quick_open` |
 | Choose placement | Command palette | Command palette | `rex_scope_choose_placement` |
 | Open Rex viewer | `scope/v` | `scope/v` | `rex_scope_open_viewer` |
+| Open Threads | Command palette | Command palette | `rex_scope_open_threads` |
+| Toggle Inline Threads | Command palette | Command palette | `rex_scope_toggle_inline_threads` |
+| Toggle Agent Notes | Command palette | Command palette | `rex_scope_toggle_agent_notes` |
+
+Focus a live Scope review and search the Rex command palette for **Rex Scope**.
+The three live actions match `d`, `t`, and `g a`. Threads opens the full TUI drawer.
+Finish any open input, popup, preview, or pending key sequence first.
+Quick Open keeps its native file and symbol picker.
+
+Live actions require the updated Lua plugin and binary in a local macOS or Linux session
+with a shared home directory. Restart older review panes to enable them. The plugin calls
+`rex-scope action --block <block-id> <threads|toggle-threads|toggle-notes>`.
+Only a single live instance in that exact block can accept the request over a private
+Unix socket under `~/.rex-scope-ipc`. The bridge exchanges operation names and status
+only. If the block is missing, ambiguous, remote, or busy, use the TUI shortcuts.
 
 ### TUI shortcuts
 
@@ -191,16 +211,19 @@ Select a thread and press `Enter` to see the request, latest agent reply and mat
 | Navigation | `j` / `k`, `Up` / `Down`, `gg`, `G` | Move cursor, jump to top or bottom |
 | Hierarchy and views | `Enter` / `l`, `h` / `←` / `Backspace`, `f`, `1`, `2`, `3` | Expand or collapse, open file diff, switch view mode |
 | Diff display | `\|`, `e`, `E`, `u`, `[` / `]`, `z`, `M` | Unified or Split, expand gap or all context, unchanged symbols, previous or next visible file in rail order, toggle rail, toggle muted files |
-| Long lines | `w`, `H` / `L`, `0` | Toggle wrap, pan or scroll within an oversized wrapped line, reset |
+| Long lines | `w`, `g~`, `H` / `L`, `0` | Toggle wrap, restore adaptive wrapping, pan or scroll within a tall line, reset |
 | Explore | `4`, `Ctrl+G`, `Ctrl+F`, `:`, `(` / `)`, `m`, `W`, `D`, `P` | All Files, worktree search, find in file, go to line, jump hunks, Markdown, checkouts, diff editor, PR |
+| Test files | `gt` | Show or hide tests in Changes. Saved per repository unless using `--no-persist`. Direct jumps temporarily reveal hidden tests. Progress includes all tests. |
 | Review navigation | `g]` / `g[`, `gA`, `gU`, `g/`, `gb` / `gF` | Unreviewed items, auto-advance, hide reviewed, filter paths, history |
 | Guidance | `gw` / `gW`, `ga`, `gn` / `gN`, `gq`, `gx`, `gR` | Walkthrough, show notes, navigate notes, ask, dismiss, re-review |
 | Drafts | `gf`, `d` then `e` or `D`, `U`, `p`, `y` | File comment, edit or delete draft, recover, preview, copy |
 | Selection | `Shift+Up` / `Shift+Down`, `J`, `Esc` | Extend or clear multi-line range |
 | Search and scopes | `Ctrl+P`, `/`, `}` / `{`, `v`, `B`, `C`, `Shift+Tab` | Quick Open, content search, next or previous match, scope menu, branch, commit, cycle scope |
 | Brief and LSP | `b`, `1`..`9`, `Alt+Up`/`Down`, `I`, `K`, `gd` / `F12`, `Ctrl+T` | Toggle Brief, jump step, scroll Brief, Focus filter, LSP Hover, Go to Definition, jump back |
-| Review and threads | `Space`, `V`, `c`, `Q`, `x`, `n` / `N`, `d`, `a`, `A`, `R` | Mark reviewed, mark file, comment, question, Explain, next or previous thread, drawer, resolve, apply suggestion, reopen |
-| Agent and files | `S`, `s`, `@`, `o`, `O`, `r`, `?`, `q` | Send and submit drafts (or submit pasted prompt), paste drafts, agent picker, Rex viewer, `$EDITOR`, reload, help, quit |
+| Review and threads | `Space`, `V`, `c`, `Q`, `x`, `n` / `N`, `d`, `t`, `a`, `A`, `R` | Mark reviewed, mark file, comment, question, Explain, next or previous thread, drawer, toggle inline threads, resolve, apply suggestion, reopen |
+| Agent and files | `S`, `s`, `@`, `o`, `O`, `r`, `?`, `q` | Preview drafts or submit a pasted prompt, preview drafts, agent picker, Rex viewer, `$EDITOR`, reload, help, quit |
+
+Code wraps automatically in narrow panes. Resizing the rail can switch a split diff to unified until both sides fit again. A manual wrapping choice lasts until `g~` or the session ends.
 
 Mouse support covers clicking header pills, tabs, file rail folders and reviewed marks, Brief steps, inline thread actions, modal buttons, and clicking or dragging the diff line-number gutter. Drag across code to copy visible text. Drag the file rail divider or use `<` and `>` to resize it. Hold `Shift` or `Option` to select native terminal text.
 
