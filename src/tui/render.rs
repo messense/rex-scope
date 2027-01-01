@@ -3956,7 +3956,11 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
                 None => ("symbol", " ", t.accent),
             };
             let action = if comp.editing.is_some() { "Edit Draft" } else { "New Thread" };
-            let title = format!(" {action} [{}] · {loc} [{badge}] ", intent.label());
+            let title = if anchor.kind == crate::model::AnchorKind::Lines {
+                format!(" {action} [{}] · {loc} [{badge}] ", intent.label())
+            } else {
+                format!(" {action} [{}] · {loc} ", intent.label())
+            };
             let line_tag = if anchor.end_line > anchor.start_line {
                 format!("L{}–{}", anchor.start_line, anchor.end_line)
             } else {
@@ -4157,7 +4161,11 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
     } else {
         "[Ctrl+Enter: Send Now]"
     };
-    let add_label = "[Enter: Add Comment]";
+    let add_label = if comp.editing.is_some() {
+        "[Enter: Save Draft]"
+    } else {
+        "[Enter: Add Comment]"
+    };
     let mut act_spans: Vec<Span<'static>> = Vec::new();
     let mut ax = sections[1].x;
     let act_y = sections[1].y;
