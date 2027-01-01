@@ -657,7 +657,7 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                 println!("{}", agent::format_agent_list_json(&state, all)?);
             } else {
                 let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
-                let diffs = vcs::load_diffs(&repo, state.scope, state.base_ref.as_deref(), snap)
+                let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)
                     .unwrap_or_default();
                 print!("{}", agent::format_agent_list_markdown(&state, &diffs, all));
             }
@@ -747,7 +747,7 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
 
             let captured = rex_client.capture_block(&block_id, 250)?;
             let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
-            let diffs = vcs::load_diffs(&repo, state.scope, state.base_ref.as_deref(), snap)
+            let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)
                 .unwrap_or_default();
 
             let applied = store.mutate(state.id.as_str(), |st| {
@@ -862,7 +862,7 @@ fn cmd_status(args: StatusArgs) -> Result<()> {
     let store = Store::new()?;
     let (repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
     let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
-    let diffs = vcs::load_diffs(&repo, state.scope, state.base_ref.as_deref(), snap)?;
+    let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)?;
 
     let files_changed = diffs.iter().filter(|d| !d.muted).count();
     let symbols_changed: usize = diffs
