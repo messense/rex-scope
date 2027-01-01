@@ -242,6 +242,7 @@ pub fn list_recent_commits(repo: &RepoContext, limit: usize) -> Result<Vec<Commi
                 "git",
                 &[
                     "log",
+                    "--topo-order",
                     "-n",
                     &n_arg,
                     "--format=%H\t%h\t%s\t%an\t%cr",

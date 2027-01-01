@@ -177,6 +177,7 @@ pub enum Overlay {
     },
     CommitPicker {
         selected: usize,
+        endpoint: Option<usize>,
         filter: String,
         commits: Vec<CommitInfo>,
     },
@@ -903,6 +904,14 @@ impl App {
         self.diff_layout == DiffLayout::Split && width < SPLIT_MIN_WIDTH
     }
 
+    fn short_commit_ref(&self) -> String {
+        self.state.commit_ref.as_deref().unwrap_or("HEAD")
+            .split("..")
+            .map(|s| s.get(..7).unwrap_or(s))
+            .collect::<Vec<_>>()
+            .join("..")
+    }
+
     pub fn scope_pill_label(&self) -> String {
         match self.state.scope {
             DiffScope::Branch => {
@@ -914,18 +923,7 @@ impl App {
                     .unwrap_or("HEAD");
                 format!("branch:{base}")
             }
-            DiffScope::Commit => {
-                let short = self
-                    .state
-                    .commit_ref
-                    .as_deref()
-                    .map(|s| {
-                        let n = s.len().min(7);
-                        &s[..n]
-                    })
-                    .unwrap_or("HEAD");
-                format!("commit:{short}")
-            }
+            DiffScope::Commit => format!("commit:{}", self.short_commit_ref()),
             other => other.label().to_string(),
         }
     }
@@ -1010,18 +1008,7 @@ impl App {
                     .unwrap_or("HEAD");
                 format!("branch vs {base}")
             }
-            DiffScope::Commit => {
-                let short = self
-                    .state
-                    .commit_ref
-                    .as_deref()
-                    .map(|s| {
-                        let n = s.len().min(7);
-                        &s[..n]
-                    })
-                    .unwrap_or("HEAD");
-                format!("commit {short}")
-            }
+            DiffScope::Commit => format!("commit {}", self.short_commit_ref()),
             DiffScope::LastCommit => "last commit".to_string(),
             DiffScope::LastTurn => "last turn".to_string(),
             DiffScope::Interdiff => format!("round {} interdiff", self.state.round),
@@ -2141,11 +2128,15 @@ impl App {
             .collect()
     }
 
-    pub fn filtered_commits<'a>(commits: &'a [CommitInfo], filter: &str) -> Vec<&'a CommitInfo> {
+    fn filtered_commits<'a>(
+        commits: &'a [CommitInfo],
+        filter: &str,
+    ) -> Vec<(usize, &'a CommitInfo)> {
         let needle = filter.to_ascii_lowercase();
         commits
             .iter()
-            .filter(|c| {
+            .enumerate()
+            .filter(|(_, c)| {
                 needle.is_empty()
                     || c.short_sha.to_ascii_lowercase().contains(&needle)
                     || c.sha.to_ascii_lowercase().contains(&needle)
@@ -2322,12 +2313,8 @@ impl App {
                 self.handle_branch_picker_key(key, selected, filter, branches);
                 return;
             }
-            Overlay::CommitPicker {
-                selected,
-                filter,
-                commits,
-            } => {
-                self.handle_commit_picker_key(key, selected, filter, commits);
+            Overlay::CommitPicker { .. } => {
+                self.handle_commit_picker_key(key);
                 return;
             }
             Overlay::QuickSearch(qs) => {
@@ -3227,6 +3214,7 @@ impl App {
             }
             Overlay::CommitPicker {
                 selected,
+                endpoint,
                 filter,
                 commits,
             } => {
@@ -3234,6 +3222,7 @@ impl App {
                 if len > 0 {
                     self.overlay = Overlay::CommitPicker {
                         selected: apply_delta(selected, delta, len),
+                        endpoint,
                         filter,
                         commits,
                     };
@@ -3321,12 +3310,17 @@ impl App {
                 }
             }
             Overlay::CommitPicker {
-                filter, commits, ..
+                filter, commits, endpoint, ..
             } => {
                 let filtered = Self::filtered_commits(&commits, &filter);
-                if let Some(commit) = filtered.get(idx) {
-                    let commit_owned = (*commit).clone();
-                    self.select_commit_scope(commit_owned);
+                if let Some(&(current, commit)) = filtered.get(idx) {
+                    if let Some(first) = endpoint.filter(|&i| i != current) {
+                        let base = &commits[first.max(current)];
+                        let head = &commits[first.min(current)];
+                        self.select_commit_scope(head, Some(base));
+                    } else {
+                        self.select_commit_scope(commit, None);
+                    }
                 }
             }
             Overlay::QuickSearch(qs) => {
@@ -4394,6 +4388,7 @@ impl App {
         let commits = vcs::list_recent_commits(&self.repo, 40).unwrap_or_default();
         self.overlay = Overlay::CommitPicker {
             selected: 0,
+            endpoint: None,
             filter: String::new(),
             commits,
         };
@@ -4473,7 +4468,7 @@ impl App {
                 self.open_commit_picker();
             }
             ScopeMenuItem::RecentCommit(commit) => {
-                self.select_commit_scope(commit);
+                self.select_commit_scope(&commit, None);
             }
         }
     }
@@ -4487,16 +4482,19 @@ impl App {
         self.status_message = Some(format!("Comparing branch against `{branch_name}`."));
     }
 
-    fn select_commit_scope(&mut self, commit: CommitInfo) {
+    fn select_commit_scope(&mut self, head: &CommitInfo, base: Option<&CommitInfo>) {
         self.overlay = Overlay::None;
-        self.state.commit_ref = Some(commit.sha.clone());
+        self.state.commit_ref = Some(match base {
+            Some(base) => format!("{}..{}", base.sha, head.sha),
+            None => head.sha.clone(),
+        });
         self.state.scope = DiffScope::Commit;
         let _ = self.save_review();
         self.reload_all(false);
-        self.status_message = Some(format!(
-            "Inspecting commit {} — {}",
-            commit.short_sha, commit.subject
-        ));
+        self.status_message = Some(match base {
+            Some(_) => format!("Comparing Git trees {}", self.short_commit_ref()),
+            None => format!("Inspecting commit {} — {}", head.short_sha, head.subject),
+        });
     }
 
     fn handle_branch_picker_key(
@@ -4583,85 +4581,44 @@ impl App {
         }
     }
 
-    fn handle_commit_picker_key(
-        &mut self,
-        key: KeyEvent,
-        selected: usize,
-        mut filter: String,
-        commits: Vec<CommitInfo>,
-    ) {
-        let filtered_len = Self::filtered_commits(&commits, &filter).len();
+    fn handle_commit_picker_key(&mut self, key: KeyEvent) {
+        let Overlay::CommitPicker { selected, filter, commits, endpoint } = &mut self.overlay else {
+            return;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-
-        match key.code {
-            KeyCode::Esc => {
-                self.overlay = Overlay::None;
-            }
-            KeyCode::Char('q') if filter.is_empty() && !ctrl => {
-                self.overlay = Overlay::None;
-            }
+        let filtered = Self::filtered_commits(commits, filter);
+        let code = match key.code {
+            KeyCode::Char('j') if filter.is_empty() || ctrl => KeyCode::Down,
+            KeyCode::Char('k') if filter.is_empty() || ctrl => KeyCode::Up,
+            other => other,
+        };
+        match code {
+            KeyCode::Esc => self.overlay = Overlay::None,
+            KeyCode::Char('q') if filter.is_empty() && !ctrl => self.overlay = Overlay::None,
             KeyCode::Down => {
-                let next = if filtered_len > 0 {
-                    (selected + 1).min(filtered_len - 1)
-                } else {
-                    0
-                };
-                self.overlay = Overlay::CommitPicker {
-                    selected: next,
-                    filter,
-                    commits,
-                };
+                *selected = (*selected + 1).min(filtered.len().saturating_sub(1));
             }
             KeyCode::Up => {
-                self.overlay = Overlay::CommitPicker {
-                    selected: selected.saturating_sub(1),
-                    filter,
-                    commits,
-                };
+                *selected = selected.saturating_sub(1);
             }
-            KeyCode::Char('j') if filter.is_empty() || ctrl => {
-                let next = if filtered_len > 0 {
-                    (selected + 1).min(filtered_len - 1)
-                } else {
-                    0
-                };
-                self.overlay = Overlay::CommitPicker {
-                    selected: next,
-                    filter,
-                    commits,
-                };
-            }
-            KeyCode::Char('k') if filter.is_empty() || ctrl => {
-                self.overlay = Overlay::CommitPicker {
-                    selected: selected.saturating_sub(1),
-                    filter,
-                    commits,
-                };
+            KeyCode::Char(' ') if self.repo.vcs == crate::model::VcsKind::Git
+                && (filter.is_empty() || ctrl) =>
+            {
+                if let Some(&(index, _)) = filtered.get(*selected) {
+                    *endpoint = (*endpoint != Some(index)).then_some(index);
+                }
             }
             KeyCode::Enter => {
-                let filtered = Self::filtered_commits(&commits, &filter);
-                if let Some(commit) = filtered.get(selected) {
-                    let owned = (*commit).clone();
-                    self.select_commit_scope(owned);
-                } else {
-                    self.overlay = Overlay::None;
-                }
+                let idx = *selected;
+                self.activate_overlay_item(idx);
             }
             KeyCode::Backspace => {
                 filter.pop();
-                self.overlay = Overlay::CommitPicker {
-                    selected: 0,
-                    filter,
-                    commits,
-                };
+                *selected = 0;
             }
             KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 filter.push(ch);
-                self.overlay = Overlay::CommitPicker {
-                    selected: 0,
-                    filter,
-                    commits,
-                };
+                *selected = 0;
             }
             _ => {}
         }

@@ -155,7 +155,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             selected,
             filter,
             commits,
-        } => draw_commit_picker_overlay(frame, area, app, *selected, filter, commits),
+            endpoint,
+        } => draw_commit_picker_overlay(frame, area, app, *selected, filter, commits, *endpoint),
         Overlay::QuickSearch(qs) => draw_quick_search_overlay(frame, area, app, qs),
         Overlay::AgentPicker { selected, panes } => {
             draw_agent_picker_overlay(frame, area, app, *selected, panes);
@@ -4375,14 +4376,24 @@ fn draw_commit_picker_overlay(
     selected: usize,
     filter: &str,
     commits: &[CommitInfo],
+    endpoint: Option<usize>,
 ) {
     let t = &app.theme;
     let modal = centered_rect(area, 86, area.height.saturating_sub(4).min(22));
     app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
     frame.render_widget(Clear, modal);
 
+    let pinned = endpoint.and_then(|i| commits.get(i));
+    let title = if let Some(c) = pinned {
+        format!(" Range {} · Enter/click: compare · Esc: cancel ", c.short_sha)
+    } else if app.repo.vcs == crate::model::VcsKind::Git {
+        let key = if filter.is_empty() { "Space" } else { "Ctrl+Space" };
+        format!(" Pick Commit · {key}: range · Enter/click: inspect · Esc: close ")
+    } else {
+        " Pick Commit · Enter/click: inspect · Esc: close ".to_string()
+    };
     let block = Block::default()
-        .title(" Pick Commit [type: filter sha/subject/author  Enter/click: inspect  Esc: close] ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(t.changed_fg))
         .style(modal_block_style(t));
@@ -4422,7 +4433,7 @@ fn draw_commit_picker_overlay(
     let max_w = chunks[1].width as usize;
 
     let mut items = Vec::new();
-    for (vis_idx, (idx, c)) in filtered
+    for (vis_idx, (idx, &(original, c))) in filtered
         .iter()
         .enumerate()
         .skip(scroll)
@@ -4442,7 +4453,7 @@ fn draw_commit_picker_overlay(
             format!("{} · {}", c.author, c.relative_time)
         };
         let line = Line::from(vec![
-            Span::raw(" "),
+            Span::raw(if endpoint == Some(original) { "◆" } else { " " }),
             Span::styled(
                 format!("{} ", c.short_sha),
                 Style::default()
@@ -6786,6 +6797,26 @@ mod tests {
         assert!(app.state.commit_ref.is_some());
         assert_eq!(app.diffs.len(), 1);
         assert_eq!(app.diffs[0].path, "src/tui/mod.rs");
+
+        let commits = vcs::list_recent_commits(&app.repo, 3).unwrap();
+        let expected = format!("{}..{}", commits[2].sha, commits[0].sha);
+        for reverse in [false, true] {
+            app.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE));
+            if reverse {
+                app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+            let picker = render_to_string(&app, 130, 36);
+            assert!(picker.contains("Range "), "{picker}");
+            for ch in if reverse { "render v2" } else { "initial" }.chars() {
+                app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(app.state.active_ref(), Some(expected.as_str()));
+            assert_eq!(app.diffs.len(), 2);
+            assert!(app.scope_pill_label().contains(".."));
+        }
     }
 
     #[test]
