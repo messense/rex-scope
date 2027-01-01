@@ -1,0 +1,332 @@
+use super::*;
+use crate::languages::{LangKind, detect_lang};
+use ratatui::Frame;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Paragraph};
+use std::sync::Arc;
+use unicode_width::UnicodeWidthChar;
+
+#[derive(Default)]
+struct Layout {
+    width: u16,
+    lines: Vec<Line<'static>>,
+    // Each entry is the first visual row for the corresponding source line.
+    starts: Vec<usize>,
+    links: Vec<(usize, Range<u16>, Arc<str>)>,
+    selected: usize,
+    body: Rect,
+}
+
+impl Layout {
+    fn line_number(&self) -> u32 {
+        self.starts
+            .partition_point(|&row| row <= self.selected)
+            .max(1) as u32
+    }
+
+    fn start(&self) -> usize {
+        render::compute_scroll(self.selected, self.lines.len(), self.body.height as usize)
+    }
+
+    fn shift(&mut self, by: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(by)
+            .min(self.lines.len().saturating_sub(1));
+    }
+
+    // The renderer keeps each destination visible as "label (url)". Index the
+    // label and destination together, including links split over visual rows.
+    fn index_links(&mut self, source: &[String]) {
+        self.links.clear();
+        for (i, text) in source.iter().enumerate() {
+            if !text.contains("https://") && !text.contains("http://") {
+                continue;
+            }
+            let first = self.starts[i];
+            let end = self.starts.get(i + 1).copied().unwrap_or(self.lines.len());
+            let mut rendered = String::new();
+            let mut cells = Vec::new();
+            for (row, line) in self.lines.iter().enumerate().take(end).skip(first) {
+                let mut x = 0;
+                for span in &line.spans {
+                    let label = span.style.add_modifier.contains(Modifier::UNDERLINED);
+                    for ch in span.content.chars() {
+                        let w = ch.width().unwrap_or(0) as u16;
+                        if !ch.is_whitespace() {
+                            cells.push((rendered.len(), row, x..x + w, label));
+                            rendered.push(ch);
+                        }
+                        x += w;
+                    }
+                }
+            }
+            let mut consumed = 0;
+            for (pos, _) in text.match_indices("http") {
+                let rest = &text[pos..];
+                if !(rest.starts_with("https://") || rest.starts_with("http://")) {
+                    continue;
+                }
+                let url = rest
+                    .split(|ch: char| ch.is_whitespace() || matches!(ch, ')' | '>' | '"' | '\x60'))
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches(['.', ',', ';']);
+                let Some(offset) = rendered[consumed..].find(url) else {
+                    continue;
+                };
+                let start = consumed + offset;
+                consumed = start + url.len();
+                let mut a = cells.partition_point(|c| c.0 < start);
+                let b = cells.partition_point(|c| c.0 < consumed);
+                if rendered[..start].ends_with('(') && a >= 2 && cells[a - 2].3 {
+                    a -= 1;
+                    while a > 0 && cells[a - 1].3 {
+                        a -= 1;
+                    }
+                }
+                let url: Arc<str> = url.into();
+                while a < b {
+                    let row = cells[a].1;
+                    let left = cells[a].2.start;
+                    a += 1;
+                    while a < b && cells[a].1 == row {
+                        a += 1;
+                    }
+                    self.links
+                        .push((row, left..cells[a - 1].2.end, url.clone()));
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct Preview {
+    path: String,
+    initial_line: u32,
+    layout: RefCell<Layout>,
+}
+
+impl Preview {
+    pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App) {
+        let Some(source) = app.file_lines_cache.get(&self.path) else {
+            return;
+        };
+        let t = &app.theme;
+        let mut layout = self.layout.borrow_mut();
+        let body = Block::default().borders(Borders::TOP).inner(area);
+        layout.body = body;
+        if layout.width != body.width {
+            let line = if layout.starts.is_empty() {
+                self.initial_line
+            } else {
+                layout.line_number()
+            };
+            layout.width = body.width;
+            layout.starts.clear();
+            layout.lines = render::markdown_rows(
+                source.iter().map(String::as_str),
+                body.width as usize,
+                t,
+                Style::default().fg(t.text),
+                |row| layout.starts.push(row),
+            );
+            layout.selected = layout
+                .starts
+                .get(line.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or(0);
+            layout.index_links(source);
+        }
+        let title = format!(
+            " Markdown · {}:{} · m source ",
+            self.path,
+            layout.line_number()
+        );
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(t.border_active));
+        frame.render_widget(block, area);
+        let start = layout.start();
+        for (i, line) in layout
+            .lines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(body.height as usize)
+        {
+            let row = Rect::new(body.x, body.y + (i - start) as u16, body.width, 1);
+            let mut style = Style::default().bg(t.canvas_bg);
+            if i == layout.selected {
+                style = style.bg(t.selected_unfocused_bg);
+            }
+            frame.render_widget(Paragraph::new(line.clone()).style(style), row);
+        }
+    }
+
+    fn source(&self) -> u32 {
+        let layout = self.layout.borrow();
+        if layout.starts.is_empty() {
+            self.initial_line
+        } else {
+            layout.line_number()
+        }
+    }
+}
+
+impl App {
+    fn show_markdown(&mut self) {
+        self.ensure_active_file_cached();
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if detect_lang(&file.path) != Some(LangKind::Markdown) {
+            self.status_message = Some("Preview is available for .md and .markdown files.".into());
+            return;
+        }
+        let Some(source) = self.file_lines_cache.get(&file.path) else {
+            self.status_message = Some("No working file to preview.".into());
+            return;
+        };
+        if source.iter().map(|s| s.len() + 1).sum::<usize>() > 512 * 1024 {
+            self.status_message = Some("Markdown preview is limited to 512 KiB.".into());
+            return;
+        }
+        self.preview = Some(Preview {
+            path: file.path.clone(),
+            initial_line: self.editor_cursor_line(file).unwrap_or(1),
+            layout: RefCell::default(),
+        });
+        self.focus = Focus::Main;
+        self.clear_selection();
+        self.status_message = Some("Markdown · m source · c comment · click link to open".into());
+    }
+
+    fn visit_url(&mut self, url: &str) {
+        if let Err(e) = crate::editor::open_url(url) {
+            self.status_message = Some(format!("Cannot open link: {e}"));
+        }
+    }
+
+    pub(super) fn markdown_key(&mut self, key: KeyEvent) -> bool {
+        let Some(preview) = &mut self.preview else {
+            if key.code == KeyCode::Char('m') && key.modifiers.is_empty() {
+                self.show_markdown();
+                return true;
+            }
+            return false;
+        };
+        let layout = preview.layout.get_mut();
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => layout.shift(1),
+            KeyCode::Char('k') | KeyCode::Up => layout.shift(-1),
+            KeyCode::PageUp => layout.shift(-(layout.body.height as isize)),
+            KeyCode::PageDown => layout.shift(layout.body.height as isize),
+            KeyCode::Char('g') | KeyCode::Home if key.modifiers.is_empty() => layout.selected = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                layout.selected = layout.lines.len().saturating_sub(1)
+            }
+            KeyCode::Enter => {
+                if let Some((_, _, url)) = layout
+                    .links
+                    .iter()
+                    .find(|(row, _, _)| *row == layout.selected)
+                    .cloned()
+                {
+                    self.visit_url(&url);
+                }
+            }
+            KeyCode::Char('c' | 'Q' | 'x') => {
+                let line = preview.source();
+                self.open_in_full_file_at(line);
+                if let Some((anchor, _)) = self.build_anchor_at_cursor(false)
+                    && anchor.start_line == line
+                    && self
+                        .file_lines_cache
+                        .get(&anchor.file)
+                        .and_then(|lines| lines.get(line as usize - 1))
+                        == Some(&anchor.snippet)
+                {
+                    return false;
+                }
+                self.status_message =
+                    Some("This worktree line isn't in the selected revision.".into());
+            }
+            _ => {
+                let line = preview.source();
+                self.preview = None;
+                self.open_in_full_file_at(line);
+                return matches!(key.code, KeyCode::Char('m') | KeyCode::Esc);
+            }
+        }
+        true
+    }
+
+    pub(super) fn markdown_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let Some(preview) = &mut self.preview else {
+            return false;
+        };
+        let layout = preview.layout.get_mut();
+        if !rect_contains(layout.body, mouse.column, mouse.row) {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.preview = None;
+            }
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => layout.shift(-3),
+            MouseEventKind::ScrollDown => layout.shift(3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let i = layout.start() + (mouse.row - layout.body.y) as usize;
+                if i < layout.lines.len() {
+                    layout.selected = i;
+                    if let Some((_, _, url)) = layout
+                        .links
+                        .iter()
+                        .find(|(row, cols, _)| {
+                            *row == i && cols.contains(&(mouse.column - layout.body.x))
+                        })
+                        .cloned()
+                    {
+                        self.visit_url(&url);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_and_wrapped_destinations_have_separate_hit_regions() {
+        let source = ["[测试](https://one.example/path) [Two](https://two.example)".to_owned()];
+        let mut layout = Layout::default();
+        layout.lines = render::markdown_rows(
+            source.iter().map(String::as_str),
+            16,
+            &Theme::ansi_fallback(),
+            Style::default(),
+            |row| layout.starts.push(row),
+        );
+        layout.index_links(&source);
+        assert!(layout.links[0].1.contains(&1) && layout.links[0].1.contains(&4));
+        assert_eq!(&*layout.links[0].2, "https://one.example/path");
+        assert!(
+            layout
+                .links
+                .iter()
+                .any(|(row, _, url)| *row > 0 && url.as_ref() == "https://one.example/path")
+        );
+        assert_eq!(
+            layout.links.last().unwrap().2.as_ref(),
+            "https://two.example"
+        );
+    }
+}

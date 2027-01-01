@@ -1121,11 +1121,22 @@ pub(crate) fn render_markdown_block(
     t: &Theme,
     base_style: Style,
 ) -> Vec<Line<'static>> {
+    markdown_rows(md.lines(), total_w, t, base_style, |_| {})
+}
+
+pub(super) fn markdown_rows<'a>(
+    source: impl Iterator<Item = &'a str>,
+    total_w: usize,
+    t: &Theme,
+    base_style: Style,
+    mut begin_line: impl FnMut(usize),
+) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_fence = false;
     let mut fence_path = String::new();
 
-    for raw_line in md.lines() {
+    for raw_line in source {
+        begin_line(out.len());
         let line = raw_line.trim_end_matches('\r');
         let trimmed = line.trim_start();
 
@@ -1497,6 +1508,10 @@ fn draw_brief_banner(
 fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
     let t = &app.theme;
     app.hit_map.borrow_mut().main_area = Some(area);
+    if let Some(preview) = &app.preview {
+        preview.draw(frame, area, app);
+        return;
+    }
 
     let focused = app.focus == Focus::Main;
     let layout_tag = if matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff) {
@@ -5888,6 +5903,30 @@ mod tests {
         let file = app.active_file().unwrap();
         assert_eq!(file.path, "example.txt");
         assert_eq!(app.current_cursor_line_and_text(file).unwrap().0, 2);
+    }
+
+    #[test]
+    fn preview_comments_follow_wrapped_source_across_resize() {
+        let (tmp, mut app) = sample_app(60);
+        let paragraph = "This is **a long paragraph**. ".repeat(8);
+        fs::write(tmp.path().join("example.md"), format!("# Title\n{paragraph}\nLast line")).unwrap();
+        app.open_repo_file("example.md", Some(1));
+        let press = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        app.handle_key(press('m'));
+        let preview = render_to_string(&app, 60, 24);
+        assert!(preview.contains("Markdown") && !preview.contains("**a long"), "{preview}");
+        app.handle_key(press('j'));
+        app.handle_key(press('j'));
+        assert!(render_to_string(&app, 60, 24).contains("example.md:2"));
+        app.on_resize(120);
+        assert!(render_to_string(&app, 120, 24).contains("example.md:2"));
+        app.handle_key(press('c'));
+        let ComposerMode::NewThread { anchor, .. } = &app.composer.as_ref().unwrap().mode else {panic!()};
+        assert_eq!(anchor.start_line, 2);
+        assert_eq!(anchor.snippet, paragraph);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(press('m'));
+        assert_eq!(app.current_diff_cursor_line(), Some(2));
     }
 
     #[test]

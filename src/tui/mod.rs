@@ -1,6 +1,7 @@
 pub mod render;
 mod display;
 mod browse;
+mod markdown;
 mod repo_search;
 mod watch;
 
@@ -645,6 +646,7 @@ pub struct App {
     pub file_lines_cache: HashMap<String, Vec<String>>,
     pub file_highlights_cache: HashMap<String, FileHighlights>,
     browse: browse::Browser,
+    preview: Option<markdown::Preview>,
     repo_search: Option<repo_search::RepoSearch>,
     pub repo_files_cache: Option<Vec<String>>,
     pub transient_paths: BTreeSet<String>,
@@ -756,6 +758,7 @@ impl App {
             file_lines_cache: HashMap::new(),
             file_highlights_cache: HashMap::new(),
             browse: browse::Browser::default(),
+            preview: None,
             repo_search: None,
             repo_files_cache: None,
             transient_paths: BTreeSet::new(),
@@ -2365,6 +2368,10 @@ impl App {
             return;
         }
 
+        if self.markdown_key(key) {
+            return;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('g') {
             self.repo_search = Some(repo_search::RepoSearch::default());
             self.pending_g = false;
@@ -2798,7 +2805,7 @@ impl App {
             return;
         }
 
-        if self.handle_display_mouse(mouse, rail_area) || self.browse_mouse(mouse, rail_area) {
+        if self.handle_display_mouse(mouse, rail_area) || self.markdown_mouse(mouse) || self.browse_mouse(mouse, rail_area) {
             return;
         }
 
@@ -6947,6 +6954,7 @@ impl App {
             }
         }
 
+        self.preview = None;
         self.file_lines_cache.clear();
         self.file_highlights_cache.clear();
         self.transient_paths.clear();
