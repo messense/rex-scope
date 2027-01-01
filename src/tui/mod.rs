@@ -1,6 +1,7 @@
 pub mod render;
 mod display;
 mod browse;
+mod repo_search;
 mod watch;
 
 #[cfg(test)]
@@ -644,6 +645,7 @@ pub struct App {
     pub file_lines_cache: HashMap<String, Vec<String>>,
     pub file_highlights_cache: HashMap<String, FileHighlights>,
     browse: browse::Browser,
+    repo_search: Option<repo_search::RepoSearch>,
     pub repo_files_cache: Option<Vec<String>>,
     pub transient_paths: BTreeSet<String>,
     pub last_content_matches: Vec<ContentMatch>,
@@ -754,6 +756,7 @@ impl App {
             file_lines_cache: HashMap::new(),
             file_highlights_cache: HashMap::new(),
             browse: browse::Browser::default(),
+            repo_search: None,
             repo_files_cache: None,
             transient_paths: BTreeSet::new(),
             last_content_matches: Vec::new(),
@@ -2246,6 +2249,11 @@ impl App {
             return;
         }
 
+        if self.repo_search.is_some() {
+            self.repo_search_key(key);
+            return;
+        }
+
         match self.overlay.clone() {
             Overlay::Preview { scroll, edit } => {
                 self.handle_preview_key(key, scroll, edit);
@@ -2354,6 +2362,12 @@ impl App {
             }
             self.status_message = Some(format!("Go to line  :{input}▏"));
             self.goto_line = Some(input);
+            return;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('g') {
+            self.repo_search = Some(repo_search::RepoSearch::default());
+            self.pending_g = false;
             return;
         }
 
@@ -2729,6 +2743,11 @@ impl App {
                 },
                 _ => {}
             }
+            return;
+        }
+
+        if self.repo_search.is_some() {
+            self.repo_search_mouse(mouse, modal_area);
             return;
         }
 
@@ -8067,8 +8086,12 @@ pub fn run_tui(
                     }
                 }
 
-                // A timeout only wakes us to check the watcher. Keep the last frame.
-                if watcher_rx.is_some() && !event::poll(Duration::from_millis(120))? {
+                if app.poll_repo_search() {
+                    break;
+                }
+                if (watcher_rx.is_some() || app.repo_search_running())
+                    && !event::poll(Duration::from_millis(120))?
+                {
                     continue;
                 }
                 match event::read()? {

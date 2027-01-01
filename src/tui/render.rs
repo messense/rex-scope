@@ -84,7 +84,7 @@ pub(super) fn list_selection_style(t: &Theme, selected: bool, focused: bool) -> 
     }
 }
 
-fn modal_block_style(t: &Theme) -> Style {
+pub(super) fn modal_block_style(t: &Theme) -> Style {
     with_opt_bg(Style::default().fg(t.text), opt_bg(t.surface_bg))
 }
 
@@ -127,6 +127,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     }
     if !status_visible || separate_status {
         draw_footer(frame, root[3], app);
+    }
+
+    if let Some(search) = &app.repo_search {
+        search.draw(frame, area, app);
     }
 
     if let Some(comp) = &app.composer {
@@ -1687,7 +1691,7 @@ fn clean_symbol_signature(kind: &str, name: &str, signature: &str) -> String {
     }
 }
 
-fn truncate_ellipsis(text: &str, max_width: usize) -> String {
+pub(super) fn truncate_ellipsis(text: &str, max_width: usize) -> String {
     if text.width() <= max_width {
         return text.to_owned();
     }
@@ -5414,7 +5418,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
     );
 }
 
-fn centered_rect(area: Rect, percent_w: u16, height: u16) -> Rect {
+pub(super) fn centered_rect(area: Rect, percent_w: u16, height: u16) -> Rect {
     let effective_pct = if area.width < NARROW_WIDTH_THRESHOLD {
         percent_w.max(94)
     } else {
@@ -5430,7 +5434,7 @@ fn centered_rect(area: Rect, percent_w: u16, height: u16) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-fn compute_scroll(selected: usize, total: usize, visible: usize) -> usize {
+pub(super) fn compute_scroll(selected: usize, total: usize, visible: usize) -> usize {
     if visible == 0 || total <= visible {
         return 0;
     }
@@ -5859,6 +5863,31 @@ mod tests {
         assert_eq!(app.focus, Focus::Main);
         app.handle_key(key(KeyCode::Char('4')));
         assert!(!render_to_string(&app, 120, 25).contains("All Files"));
+    }
+
+    #[test]
+    fn worktree_search_opens_unchanged_text_and_excludes_ignored_and_binary() {
+        let (tmp, mut app) = sample_app(72);
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(tmp.path()).status().unwrap().success());
+        fs::write(tmp.path().join(".gitignore"), "ignored.txt").unwrap();
+        fs::write(tmp.path().join("ignored.txt"), "needle").unwrap();
+        fs::write(tmp.path().join("binary"), "needle\0").unwrap();
+        fs::write(tmp.path().join("example.txt"), "header\nNEEDLE here").unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        for c in "needle".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.poll_repo_search() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let screen = render_to_string(&app, 72, 20);
+        assert!(screen.contains("example.txt:2") && !screen.contains("ignored.txt") && !screen.contains("binary"), "{screen}");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let file = app.active_file().unwrap();
+        assert_eq!(file.path, "example.txt");
+        assert_eq!(app.current_cursor_line_and_text(file).unwrap().0, 2);
     }
 
     #[test]
