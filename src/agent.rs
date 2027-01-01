@@ -515,6 +515,7 @@ mod tests {
             repo_root: "/tmp/repo".into(),
             scope: DiffScope::Uncommitted,
             base_ref: None,
+            commit_ref: None,
             round: 2,
             snapshots: vec![],
             rex: Default::default(),

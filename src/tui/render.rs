@@ -1229,6 +1229,7 @@ mod tests {
             repo_root: tmp.path().to_string_lossy().into_owned(),
             scope: DiffScope::Uncommitted,
             base_ref: None,
+            commit_ref: None,
             round: 1,
             snapshots: vec![],
             rex: RexLink {

@@ -63,6 +63,7 @@ pub enum DiffScope {
     Uncommitted,
     Branch,
     LastCommit,
+    Commit,
     LastTurn,
     Interdiff,
 }
@@ -73,6 +74,7 @@ impl DiffScope {
             Self::Uncommitted => "uncommitted",
             Self::Branch => "branch",
             Self::LastCommit => "last-commit",
+            Self::Commit => "commit",
             Self::LastTurn => "last-turn",
             Self::Interdiff => "interdiff",
         }
@@ -82,7 +84,7 @@ impl DiffScope {
         match self {
             Self::Uncommitted => Self::Branch,
             Self::Branch => Self::LastCommit,
-            Self::LastCommit => Self::LastTurn,
+            Self::LastCommit | Self::Commit => Self::LastTurn,
             Self::LastTurn => {
                 if has_interdiff {
                     Self::Interdiff
@@ -297,6 +299,8 @@ pub struct ReviewState {
     pub scope: DiffScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_ref: Option<String>,
     pub round: u32,
     #[serde(default)]
     pub snapshots: Vec<RoundSnapshot>,
@@ -326,6 +330,13 @@ impl ReviewState {
 
     pub fn latest_snapshot(&self) -> Option<&RoundSnapshot> {
         self.snapshots.last()
+    }
+
+    pub fn active_ref(&self) -> Option<&str> {
+        match self.scope {
+            DiffScope::Commit => self.commit_ref.as_deref(),
+            _ => self.base_ref.as_deref(),
+        }
     }
 
     pub fn mark_reviewed(&mut self, key: impl Into<String>, hash: impl Into<String>) {

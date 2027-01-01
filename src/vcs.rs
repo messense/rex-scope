@@ -29,6 +29,176 @@ pub struct DiscoveredRepo {
     pub dirty_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BranchInfo {
+    pub name: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub author: String,
+    pub relative_time: String,
+}
+
+/// Lists local and remote branches (or Jujutsu bookmarks) for the repository.
+pub fn list_branches(repo: &RepoContext) -> Result<Vec<BranchInfo>> {
+    match repo.vcs {
+        VcsKind::Git => {
+            let raw = run_cmd_capture(
+                "git",
+                &[
+                    "for-each-ref",
+                    "--sort=-committerdate",
+                    "--format=%(HEAD)\t%(refname:short)\t%(refname)\t%(contents:subject)",
+                    "refs/heads",
+                    "refs/remotes",
+                ],
+                &repo.root,
+                &[],
+            )
+            .unwrap_or_default();
+            let mut branches = Vec::new();
+            let mut seen = HashSet::new();
+            for line in raw.lines() {
+                let mut parts = line.splitn(4, '\t');
+                let head = parts.next().unwrap_or("").trim();
+                let short = parts.next().unwrap_or("").trim();
+                let full = parts.next().unwrap_or("").trim();
+                let subject = parts.next().unwrap_or("").trim();
+                if short.is_empty() || short.ends_with("/HEAD") || !seen.insert(short.to_string()) {
+                    continue;
+                }
+                branches.push(BranchInfo {
+                    name: short.to_string(),
+                    is_current: head == "*",
+                    is_remote: full.starts_with("refs/remotes/"),
+                    subject: subject.to_string(),
+                });
+            }
+            Ok(branches)
+        }
+        VcsKind::Jj => {
+            let raw = run_cmd_capture(
+                "jj",
+                &[
+                    "bookmark",
+                    "list",
+                    "-T",
+                    "name ++ \"\t\" ++ if(present, \"local\", \"remote\") ++ \"\n\"",
+                ],
+                &repo.root,
+                &[],
+            )
+            .unwrap_or_default();
+            let mut branches = Vec::new();
+            for line in raw.lines() {
+                let mut parts = line.splitn(2, '\t');
+                let name = parts.next().unwrap_or("").trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let kind = parts.next().unwrap_or("").trim();
+                branches.push(BranchInfo {
+                    name: name.to_string(),
+                    is_current: false,
+                    is_remote: kind == "remote",
+                    subject: String::new(),
+                });
+            }
+            Ok(branches)
+        }
+    }
+}
+
+/// Lists up to `limit` recent commits (or Jujutsu revisions) newest-first.
+pub fn list_recent_commits(repo: &RepoContext, limit: usize) -> Result<Vec<CommitInfo>> {
+    let n_arg = limit.max(1).to_string();
+    match repo.vcs {
+        VcsKind::Git => {
+            if !git_has_head(&repo.root) {
+                return Ok(Vec::new());
+            }
+            let raw = run_cmd_capture(
+                "git",
+                &[
+                    "log",
+                    "-n",
+                    &n_arg,
+                    "--format=%H\t%h\t%s\t%an\t%cr",
+                ],
+                &repo.root,
+                &[],
+            )
+            .unwrap_or_default();
+            let mut out = Vec::new();
+            for line in raw.lines() {
+                let mut parts = line.splitn(5, '\t');
+                let sha = parts.next().unwrap_or("").trim();
+                if sha.is_empty() {
+                    continue;
+                }
+                let short_sha = parts.next().unwrap_or("").trim();
+                let subject = parts.next().unwrap_or("").trim();
+                let author = parts.next().unwrap_or("").trim();
+                let relative_time = parts.next().unwrap_or("").trim();
+                out.push(CommitInfo {
+                    sha: sha.to_string(),
+                    short_sha: short_sha.to_string(),
+                    subject: subject.to_string(),
+                    author: author.to_string(),
+                    relative_time: relative_time.to_string(),
+                });
+            }
+            Ok(out)
+        }
+        VcsKind::Jj => {
+            let raw = run_cmd_capture(
+                "jj",
+                &[
+                    "log",
+                    "--no-graph",
+                    "-n",
+                    &n_arg,
+                    "-T",
+                    "commit_id ++ \"\t\" ++ change_id.short(8) ++ \"\t\" ++ description.first_line() ++ \"\t\" ++ author.name() ++ \"\n\"",
+                ],
+                &repo.root,
+                &[],
+            )
+            .unwrap_or_default();
+            let mut out = Vec::new();
+            for line in raw.lines() {
+                let mut parts = line.splitn(4, '\t');
+                let sha = parts.next().unwrap_or("").trim();
+                if sha.is_empty() {
+                    continue;
+                }
+                let short_sha = parts.next().unwrap_or("").trim();
+                let subject = parts.next().unwrap_or("").trim();
+                let author = parts.next().unwrap_or("").trim();
+                out.push(CommitInfo {
+                    sha: sha.to_string(),
+                    short_sha: short_sha.to_string(),
+                    subject: if subject.is_empty() {
+                        "(no description)".to_string()
+                    } else {
+                        subject.to_string()
+                    },
+                    author: author.to_string(),
+                    relative_time: String::new(),
+                });
+            }
+            Ok(out)
+        }
+    }
+}
+
 fn should_skip_scan_dir(name: &str) -> bool {
     name.starts_with('.')
         || matches!(
@@ -519,6 +689,26 @@ fn load_git_diffs(
             )?;
             Ok(parse_unified_diff(&raw))
         }
+        DiffScope::Commit => {
+            if !git_has_head(&repo.root) {
+                return Ok(Vec::new());
+            }
+            let target = base_ref.unwrap_or("HEAD");
+            let raw = run_cmd_capture(
+                "git",
+                &[
+                    "show",
+                    "--format=",
+                    "--find-renames",
+                    "--no-color",
+                    "-U3",
+                    target,
+                ],
+                &repo.root,
+                &[],
+            )?;
+            Ok(parse_unified_diff(&raw))
+        }
         DiffScope::LastTurn | DiffScope::Interdiff => {
             let Some(snap) = snapshot_ref else {
                 return if scope == DiffScope::Interdiff {
@@ -656,6 +846,10 @@ fn load_jj_diffs(
         }
         DiffScope::LastCommit => {
             run_cmd_capture("jj", &["diff", "--git", "-r", "@-"], &repo.root, &[])?
+        }
+        DiffScope::Commit => {
+            let rev = base_ref.unwrap_or("@");
+            run_cmd_capture("jj", &["diff", "--git", "-r", rev], &repo.root, &[])?
         }
         DiffScope::LastTurn | DiffScope::Interdiff => {
             let Some(snap) = snapshot_ref else {

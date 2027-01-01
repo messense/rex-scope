@@ -250,6 +250,7 @@ impl Store {
             repo_root: repo_root.to_string(),
             scope,
             base_ref: None,
+            commit_ref: None,
             round: 1,
             snapshots: Vec::new(),
             rex: RexLink::default(),

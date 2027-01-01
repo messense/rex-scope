@@ -64,6 +64,7 @@ enum ScopeArg {
     Branch,
     #[value(name = "last-commit")]
     LastCommit,
+    Commit,
     #[value(name = "last-turn")]
     LastTurn,
     Interdiff,
@@ -75,6 +76,7 @@ impl From<ScopeArg> for DiffScope {
             ScopeArg::Uncommitted => DiffScope::Uncommitted,
             ScopeArg::Branch => DiffScope::Branch,
             ScopeArg::LastCommit => DiffScope::LastCommit,
+            ScopeArg::Commit => DiffScope::Commit,
             ScopeArg::LastTurn => DiffScope::LastTurn,
             ScopeArg::Interdiff => DiffScope::Interdiff,
         }
@@ -602,18 +604,18 @@ fn cmd_pick(args: PickArgs) -> Result<()> {
     let store = Store::new()?;
     let repo_root = repo.root.to_string_lossy().into_owned();
     let active = store.list_for_repo(&repo_root)?.into_iter().next();
-    let (scope, base_ref, snap) = match &active {
+    let (scope, active_ref, snap) = match &active {
         Some(st) => (
             st.scope,
-            st.base_ref.as_deref(),
+            st.active_ref(),
             st.latest_snapshot().map(|s| s.ref_id.as_str()),
         ),
         None => (DiffScope::Uncommitted, None, None),
     };
 
-    let mut diffs = vcs::load_diffs(&repo, scope, base_ref, snap)?;
+    let mut diffs = vcs::load_diffs(&repo, scope, active_ref, snap)?;
     if diffs.is_empty() && scope == DiffScope::Uncommitted {
-        let branch_diffs = vcs::load_diffs(&repo, DiffScope::Branch, base_ref, None)?;
+        let branch_diffs = vcs::load_diffs(&repo, DiffScope::Branch, active_ref, None)?;
         if !branch_diffs.is_empty() {
             diffs = branch_diffs;
         } else {
