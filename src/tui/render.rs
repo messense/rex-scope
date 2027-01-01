@@ -2955,7 +2955,7 @@ fn render_unified_code_line(
     let styled = highlight_code_line(app, file_path, kind, new_line, text, emphasis);
     let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
     let code_area = Rect::new(area.x + gutter_chars as u16, row_y, code_budget as u16, limit as u16);
-    let mut rows = code_rows(app, spans, code_spans, code_area, base_bg, false, selected);
+    let mut rows = code_rows(app, spans, code_spans, code_area, base_bg, false, selected, text);
     if let Some((comment_target, explain_target)) = chips {
         let chip_x = area.x.saturating_add((gutter_chars + code_budget) as u16);
         push_inline_action_chips(
@@ -3082,9 +3082,10 @@ fn render_split_side(
         Span::styled(format!("{sigil} "), sigil_style),
     ];
     let code_area = Rect::new(area.x + gutter_w as u16, area.y, code_w as u16, area.height);
-    code_rows(app, spans, code_spans, code_area, base_bg, is_left, selected)
+    code_rows(app, spans, code_spans, code_area, base_bg, is_left, selected, &s.text)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn code_rows(
     app: &App,
     mut spans: Vec<Span<'static>>,
@@ -3093,7 +3094,9 @@ fn code_rows(
     base_bg: Option<Color>,
     left: bool,
     selected: bool,
+    text: &str,
 ) -> Vec<Vec<Span<'static>>> {
+    let source = text.contains("http").then(|| std::sync::Arc::<str>::from(text.replace('\t', "    ")));
     let width = area.width as usize;
     let height = area.height as usize;
     let gutter_w = spans.iter().map(Span::width).sum();
@@ -3106,6 +3109,8 @@ fn code_rows(
             area: Rect::new(x, area.y, area.right().saturating_sub(x), 1),
             left,
             continuation: false,
+            source,
+            source_column: app.code_offset,
             text,
         });
         spans.extend(body);
@@ -3114,7 +3119,7 @@ fn code_rows(
 
     let skip = if selected { app.display.wrap_offset } else { 0 };
     let ahead = if selected { height.min(8) } else { 0 };
-    let mut rows = wrap_spans(code_spans, width, height + ahead, skip);
+    let (mut rows, mut source_column) = wrap_spans(code_spans, width, height + ahead, skip);
     if rows.len() > height {
         let mut map = app.hit_map.borrow_mut();
         map.wrap_extra = map.wrap_extra.max(rows.len() - height);
@@ -3122,7 +3127,8 @@ fn code_rows(
     }
     for (i, row) in rows.iter_mut().enumerate() {
         let text: String = row.iter().map(|s| s.content.as_ref()).collect();
-        let padding = width.saturating_sub(text.width());
+        let used = text.width();
+        let padding = width.saturating_sub(used);
         if padding > 0 {
             row.push(Span::styled(" ".repeat(padding), fill));
         }
@@ -3130,8 +3136,11 @@ fn code_rows(
             area: Rect { y: area.y + i as u16, height: 1, ..area },
             left,
             continuation: i > 0,
+            source: source.clone(),
+            source_column,
             text,
         });
+        source_column += used;
     }
     rows.resize_with(height, || vec![Span::styled(" ".repeat(width), fill)]);
     for (i, row) in rows.iter_mut().enumerate() {
@@ -6325,6 +6334,25 @@ mod tests {
             app.quick_file_hits("unit199.rs")[0],
             FileSearchHit::ChangedFile { file_idx: 199, .. }
         ));
+    }
+
+    #[test]
+    fn source_links_follow_display_columns_after_panning_and_wrapping() {
+        let (_tmp, mut app) = sample_app(60);
+        app.view_mode = ViewMode::FullFileDiff;
+        app.state.brief = None;
+        app.state.threads.clear();
+        let url = "https://example.org/path/to/a/long/document?query=123";
+        app.diffs[0].hunks[0].lines[2].text = format!("界\tlet u = \"{url}\";");
+        for wrap in [false, true] {
+            app.display.wrap = wrap;
+            app.code_offset = if wrap { 0 } else { 23 };
+            render_to_string(&app, 60, 32);
+            let map = app.hit_map.borrow();
+            let row = map.code_rows.iter().find(|r| r.text.contains("document")).unwrap();
+            let prefix = row.text.split_once("document").unwrap().0;
+            assert_eq!(row.url_at(row.area.x + prefix.width() as u16), Some(url));
+        }
     }
 
     #[test]

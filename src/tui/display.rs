@@ -1,6 +1,7 @@
 use ratatui::Frame;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
@@ -75,6 +76,14 @@ impl App {
                     .iter()
                     .find(|r| rect_contains(r.area, mouse.column, mouse.row))
                 {
+                    if mouse.modifiers.contains(super::KeyModifiers::CONTROL)
+                        && let Some(url) = code.url_at(mouse.column)
+                    {
+                        if let Err(err) = crate::editor::open_url(url) {
+                            self.status_message = Some(format!("Opening link failed: {err}"));
+                        }
+                        return true;
+                    }
                     self.display.drag = Some(Drag::Text {
                         start: position,
                         end: position,
@@ -175,6 +184,34 @@ pub(super) struct CodeRow {
     pub left: bool,
     pub continuation: bool,
     pub text: String,
+    pub source: Option<Arc<str>>,
+    pub source_column: usize,
+}
+
+impl CodeRow {
+    pub(super) fn url_at(&self, column: u16) -> Option<&str> {
+        let source = self.source.as_deref()?;
+        let local = column.checked_sub(self.area.x)? as usize;
+        if local >= self.text.width() {
+            return None;
+        }
+        let target = self.source_column + local;
+        for (offset, _) in source.match_indices("http") {
+            let rest = &source[offset..];
+            if !rest.starts_with("http://") && !rest.starts_with("https://") {
+                continue;
+            }
+            let url = rest
+                .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
+                .next()?
+                .trim_end_matches(['.', ',', ';', ')', ']', '}']);
+            let start = source[..offset].width();
+            if (start..start + url.width()).contains(&target) {
+                return Some(url);
+            }
+        }
+        None
+    }
 }
 
 pub(super) fn select(
@@ -267,7 +304,8 @@ pub(super) fn wrap_spans(
     width: usize,
     limit: usize,
     mut skip: usize,
-) -> Vec<Vec<Span<'static>>> {
+) -> (Vec<Vec<Span<'static>>>, usize) {
+    let mut first_column = 0;
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut col = 0;
@@ -280,11 +318,12 @@ pub(super) fn wrap_spans(
                     row.push(Span::styled(std::mem::take(&mut fragment), span.style));
                 }
                 if skip > 0 {
+                    first_column += col;
                     skip -= 1;
                 } else {
                     rows.push(std::mem::take(&mut row));
                     if rows.len() == limit {
-                        return rows;
+                        return (rows, first_column);
                     }
                 }
                 col = 0;
@@ -301,5 +340,5 @@ pub(super) fn wrap_spans(
     if skip == 0 {
         rows.push(row);
     }
-    rows
+    (rows, first_column)
 }
