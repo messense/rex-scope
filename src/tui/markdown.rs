@@ -3,7 +3,7 @@ use crate::languages::{LangKind, detect_lang};
 use ratatui::Frame;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, ListItem};
 use std::sync::Arc;
 use unicode_width::UnicodeWidthChar;
 
@@ -116,7 +116,8 @@ impl Preview {
         let t = &app.theme;
         let mut layout = self.layout.borrow_mut();
         let body = Block::default().borders(Borders::TOP).inner(area);
-        layout.body = body;
+        let mut inline = render::InlineLayout::new(app, body);
+        layout.body = Rect { height: inline.visible_rows() as u16, ..body };
         if layout.width != body.width {
             let line = if layout.starts.is_empty() {
                 self.initial_line
@@ -150,20 +151,24 @@ impl Preview {
             .border_style(Style::default().fg(t.border_active));
         frame.render_widget(block, area);
         let start = layout.start();
+        let mut rows = Vec::new();
         for (i, line) in layout
             .lines
             .iter()
             .enumerate()
             .skip(start)
-            .take(body.height as usize)
+            .take(inline.visible_rows())
         {
-            let row = Rect::new(body.x, body.y + (i - start) as u16, body.width, 1);
             let mut style = Style::default().bg(t.canvas_bg);
             if i == layout.selected {
                 style = style.bg(t.selected_unfocused_bg);
             }
-            frame.render_widget(Paragraph::new(line.clone()).style(style), row);
+            rows.push(ListItem::new(line.clone()).style(style));
+            if i == layout.selected {
+                inline.place_after(rows.len(), rows.len());
+            }
         }
+        inline.draw(frame, app, rows);
     }
 
     fn source(&self) -> u32 {

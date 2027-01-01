@@ -83,7 +83,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
    ```
 
 3. Move through files and symbols with `j` and `k` (or click directly). Press `Enter` to expand a symbol in place, `f` or `3` for Full File Diff, and `|` to toggle Unified and Split layouts.
-4. Press `c` to add a `fix` thread, `Q` for a read-only `question`, or `x` for Instant Explain. Press `Enter` in the composer to save a local draft, or `Cmd+Enter` / `Ctrl+Enter` to send immediately.
+4. Press `c` to add a `fix` thread, `Q` for a read-only `question`, or `x` for Instant Explain. The editor opens directly below the selected code. Use `Tab` to change intent, `Shift+Enter` for a newline, `Enter` to save a local draft, or `Cmd+Enter` / `Ctrl+Enter` to send immediately.
 5. Batch-send saved drafts with `Shift+S` (send and submit) or `s` (paste into the agent composer first, then press `Shift+S` or `Enter` in the agent pane to submit).
 
 ## Workflows

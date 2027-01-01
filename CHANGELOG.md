@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Write comments inline below the selected code. Use Backspace or Left Arrow to go back while navigating.
 - Explore All Files, search the worktree, preview Markdown and switch Git worktrees or initialized submodules.
 - Compare Git commit ranges, open an external diff, wrap code, resize the rail and jump to lines or hunks.
 - Comment on files and hunks, manage drafts, preview a batch, add a note and copy a review.

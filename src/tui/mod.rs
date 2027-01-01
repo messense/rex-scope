@@ -1262,7 +1262,14 @@ impl App {
 
     pub fn on_resize(&mut self, width: u16) {
         self.display.wrap_offset = 0;
+        let reflow = self.composer.is_some()
+            && self.view_mode != ViewMode::SymbolTree
+            && self.effective_diff_layout(self.last_width) != self.effective_diff_layout(width);
+        let line = reflow.then(|| self.current_diff_cursor_line()).flatten();
         self.last_width = width;
+        if let Some(line) = line {
+            self.position_diff_cursor_at_line(line);
+        }
         self.pr.resize(width, &self.theme);
         if !self.is_rail_visible(width) && self.focus == Focus::FileRail {
             self.focus = Focus::Main;
@@ -2753,10 +2760,27 @@ impl App {
             }
             KeyCode::Char('c') => self.open_new_composer(ThreadIntent::Fix),
             KeyCode::Char('U') => {
-                self.composer = self.recoverable.take();
-                if self.composer.is_none() {
+                let Some(comp) = self.recoverable.take() else {
                     self.status_message = Some("No cancelled or deleted draft.".into());
+                    return;
+                };
+                match &comp.mode {
+                    ComposerMode::NewThread { anchor, .. } => {
+                        if self.build_anchor_at_cursor(false).is_none_or(|(here, _)| here != *anchor)
+                            && self.diffs.iter().any(|file| file.path == anchor.file)
+                        {
+                            self.open_repo_file(&anchor.file, Some(anchor.end_line));
+                        }
+                    }
+                    ComposerMode::ReopenThread { thread_id } => {
+                        if let Some(thread) = self.state.threads.iter()
+                            .find(|t| t.id.as_str() == thread_id).cloned()
+                        {
+                            self.jump_to_thread(&thread);
+                        }
+                    }
                 }
+                self.composer = Some(comp);
             }
             KeyCode::Char('p') => self.open_preview(),
             KeyCode::Char('y') => self.copy_review(),
@@ -5259,6 +5283,12 @@ impl App {
                     comp.scroll = None;
                 }
             }
+            KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => {
+                if let Some(comp) = &mut self.composer {
+                    comp.current_buffer_mut().push('\n');
+                    comp.scroll = None;
+                }
+            }
             KeyCode::Enter => {
                 let send_now = key
                     .modifiers
@@ -5383,6 +5413,7 @@ impl App {
             self.status_message = Some(format!("Deleted draft {} · U to recover", removed.id));
         } else {
             comp.editing = Some(thread.id.clone());
+            self.jump_to_thread(&thread.clone());
             self.composer = Some(comp);
         }
     }
@@ -5521,6 +5552,7 @@ impl App {
                     .map(|t| t.id.as_str().to_string())
                 {
                     self.overlay = Overlay::None;
+                    self.jump_to_thread(&self.state.threads[selected].clone());
                     self.composer = Some(ComposerState::reopen(tid));
                 }
             }
@@ -6176,6 +6208,16 @@ impl App {
             self.status_message = Some("No file selected to comment on.".into());
             return;
         };
+        // Keep the input below the last row even when the selection was made upwards.
+        if let Some((lo, hi)) = self.active_selection_range()
+            && self.selection_anchor == Some(hi) && hi != lo
+        {
+            self.selection_anchor = Some(lo);
+            match self.view_mode {
+                ViewMode::SymbolTree => self.set_symbol_row_cursor(hi),
+                _ => self.diff_cursor = hi,
+            }
+        }
         self.composer = Some(ComposerState::new_thread(anchor, intent, line_kind));
     }
 

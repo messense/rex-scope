@@ -1,3 +1,5 @@
+mod composer;
+
 use super::display::{CodeRow, split_gutter, unified_gutter, wrap_spans};
 use crate::highlight::{self, StyledSpan, TokenKind};
 use crate::lsp::{HoverInfo, LspLocation};
@@ -101,7 +103,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         return;
     }
 
-    let status_visible = app.status_message.is_some();
+    let status_visible = app.composer.is_none() && app.status_message.is_some();
     let separate_status = status_visible && area.height >= 20;
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -116,7 +118,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     draw_header(frame, root[0], app);
     draw_body(frame, root[1], app, area.width);
     app.highlight_drag(frame);
-    if let Some(message) = &app.status_message {
+    if let Some(message) = &app.status_message && status_visible {
         draw_status(
             frame,
             if separate_status { root[2] } else { root[3] },
@@ -137,12 +139,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         search.draw(frame, area, app);
     }
 
-    if app.composer.is_some() || app.overlay != Overlay::None {
+    if app.composer.is_some() {
+        app.hit_map.borrow_mut().regions.retain(|(_, target)| {
+            matches!(target, ClickTarget::ComposerAddDraft | ClickTarget::ComposerSendNow)
+        });
+    } else if app.overlay != Overlay::None {
         app.hit_map.borrow_mut().regions.clear();
-    }
-
-    if let Some(comp) = &app.composer {
-        draw_composer_modal(frame, area, app, comp);
     }
 
     match &app.overlay {
@@ -878,6 +880,9 @@ fn push_stat_spans(spans: &mut Vec<Span<'static>>, parts: Vec<(String, Style)>) 
 
 fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
     let brief_height = app.state.brief.as_ref().map_or(0, |brief| {
+        if app.composer.is_some() && area.height < 12 {
+            return 0;
+        }
         if app.brief_expanded {
             let max_h = (area.height * 55 / 100).max(6).min(area.height.saturating_sub(5));
             let inner_w = area.width.saturating_sub(2).max(16) as usize;
@@ -1563,12 +1568,16 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
     frame.render_widget(block, area);
 
     if app.diffs.is_empty() {
+        if app.composer.is_some() {
+            InlineLayout::new(app, inner).draw(frame, app, Vec::new());
+            return;
+        }
         draw_empty_state_card(frame, inner, app);
         return;
     }
 
     let content_area = if let Some((prio, reason)) = app.active_salience_banner()
-        && inner.height >= 4
+        && inner.height >= 4 && app.composer.is_none()
     {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -1803,6 +1812,10 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     };
 
     if file.symbols.is_empty() {
+        if app.composer.is_some() {
+            InlineLayout::new(app, area).draw(frame, app, Vec::new());
+            return;
+        }
         frame.render_widget(
             Paragraph::new(" No symbols extracted. Press `3` for Full Diff.")
                 .style(Style::default().fg(t.text_muted)),
@@ -1817,7 +1830,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     let range_info = active_multiline_range(app);
 
     // Bottom preview ONLY when the active symbol is NOT currently expanded in place.
-    let show_preview = area.width >= 60
+    let show_preview = app.composer.is_none() && area.width >= 60
         && area.height >= 16
         && app.active_symbol().is_some()
         && !app.is_active_symbol_expanded();
@@ -1834,9 +1847,10 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
         (area, None)
     };
 
-    let visible_height = tree_area.height as usize;
+    let mut layout = InlineLayout::new(app, tree_area);
+    let visible_height = layout.visible_rows();
     let total_w = tree_area.width as usize;
-    let scroll_budget = if range_info.is_some() {
+    let scroll_budget = if range_info.is_some() && app.composer.is_none() {
         visible_height.saturating_sub(1).max(1)
     } else {
         visible_height.max(1)
@@ -1855,7 +1869,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
-    let mut range_bar_rendered = false;
+    let mut range_bar_rendered = app.composer.is_some();
 
     for (row_idx, row) in rows.iter().enumerate().skip(scroll) {
         if screen_row >= visible_height {
@@ -2068,7 +2082,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     );
                 }
 
-                let chips = if !app.display.wrap && selected && focused && range_info.is_none() && total_w >= 82 {
+                let chips = if app.composer.is_none() && !app.display.wrap && selected && focused && range_info.is_none() && total_w >= 82 {
                     Some((
                         ClickTarget::SymbolCodeLineComment { row_idx },
                         ClickTarget::SymbolCodeLineExplain { row_idx },
@@ -2196,8 +2210,12 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
         }
 
         screen_row += item_h;
+        if selected {
+            layout.place_after(items.len(), screen_row);
+        }
 
         if let Some((_, hi, start_ln, end_ln)) = range_info
+            && !range_bar_rendered
             && row_idx == hi
             && screen_row < visible_height
         {
@@ -2223,7 +2241,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
         items.push(ListItem::new(strip));
     }
 
-    frame.render_widget(List::new(items), tree_area);
+    layout.draw(frame, app, items);
 
     if let (Some(p_area), Some(sym)) = (preview_area, app.active_symbol()) {
         let preview_title = format!(" Preview · {} ", sym.name);
@@ -2302,7 +2320,8 @@ fn draw_diff_row_slice(
 ) {
     let record_hits = cursor.is_some();
     let t = &app.theme;
-    let visible_height = area.height as usize;
+    let mut layout = InlineLayout::new(app, area);
+    let visible_height = layout.visible_rows();
     let space_hunks = visible_height >= 22;
     let range_info = if record_hits {
         active_multiline_range(app)
@@ -2310,7 +2329,7 @@ fn draw_diff_row_slice(
         None
     };
     let total_w = area.width as usize;
-    let scroll_budget = if range_info.is_some() {
+    let scroll_budget = if range_info.is_some() && app.composer.is_none() {
         visible_height.saturating_sub(1).max(1)
     } else {
         visible_height.max(1)
@@ -2332,7 +2351,7 @@ fn draw_diff_row_slice(
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
-    let mut range_bar_rendered = false;
+    let mut range_bar_rendered = app.composer.is_some();
 
     for (idx, row) in rows.iter().enumerate().skip(scroll) {
         let row_idx = first + idx;
@@ -2426,7 +2445,7 @@ fn draw_diff_row_slice(
                         },
                     );
                 }
-                let chips = if !app.display.wrap && record_hits && selected && focused && range_info.is_none() && total_w >= 82 {
+                let chips = if app.composer.is_none() && !app.display.wrap && record_hits && selected && focused && range_info.is_none() && total_w >= 82 {
                     Some((
                         ClickTarget::DiffLineComment { row_idx },
                         ClickTarget::DiffLineExplain { row_idx },
@@ -2533,8 +2552,12 @@ fn draw_diff_row_slice(
         }
 
         screen_row += item_h;
+        if selected {
+            layout.place_after(items.len(), screen_row);
+        }
 
         if let Some((_, hi, start_ln, end_ln)) = range_info
+            && !range_bar_rendered
             && row_idx == hi
             && screen_row < visible_height
         {
@@ -2561,7 +2584,7 @@ fn draw_diff_row_slice(
         items.push(ListItem::new(strip));
     }
 
-    frame.render_widget(List::new(items), area);
+    layout.draw(frame, app, items);
 }
 
 fn draw_split_diff_rows(
@@ -2574,7 +2597,8 @@ fn draw_split_diff_rows(
     first: usize,
 ) {
     let t = &app.theme;
-    let visible_height = area.height as usize;
+    let mut layout = InlineLayout::new(app, area);
+    let visible_height = layout.visible_rows();
     let space_hunks = visible_height >= 22;
     let range_info = active_multiline_range(app);
     let sep_w: usize = 3; // " │ "
@@ -2582,7 +2606,7 @@ fn draw_split_diff_rows(
     let left_w = total_w.saturating_sub(sep_w) / 2;
     let right_w = total_w.saturating_sub(sep_w + left_w);
 
-    let scroll_budget = if range_info.is_some() {
+    let scroll_budget = if range_info.is_some() && app.composer.is_none() {
         visible_height.saturating_sub(1).max(1)
     } else {
         visible_height.max(1)
@@ -2611,7 +2635,7 @@ fn draw_split_diff_rows(
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
-    let mut range_bar_rendered = false;
+    let mut range_bar_rendered = app.composer.is_some();
 
     for (idx, row) in rows.iter().enumerate().skip(scroll) {
         let row_idx = first + idx;
@@ -2792,7 +2816,7 @@ fn draw_split_diff_rows(
                     true,
                 );
 
-                let show_chips = !app.display.wrap && selected && focused && range_info.is_none() && right_w >= 34;
+                let show_chips = app.composer.is_none() && !app.display.wrap && selected && focused && range_info.is_none() && right_w >= 34;
                 let labels = if right_w >= 48 {
                     INLINE_ACTION_LABELS
                 } else {
@@ -2838,8 +2862,12 @@ fn draw_split_diff_rows(
         }
 
         screen_row += item_h;
+        if selected {
+            layout.place_after(items.len(), screen_row);
+        }
 
         if let Some((_, hi, start_ln, end_ln)) = range_info
+            && !range_bar_rendered
             && row_idx == hi
             && screen_row < visible_height
         {
@@ -2865,7 +2893,7 @@ fn draw_split_diff_rows(
         items.push(ListItem::new(strip));
     }
 
-    frame.render_widget(List::new(items), area);
+    layout.draw(frame, app, items);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3860,6 +3888,17 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App, message: &str, show
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let t = &app.theme;
+    if let Some(comp) = &app.composer {
+        let hint = match &comp.mode {
+            ComposerMode::ReopenThread { .. } if area.width < 32 => " Esc cancel",
+            _ if area.width < 44 => " Tab intent  Esc cancel",
+            ComposerMode::ReopenThread { .. } => " Esc cancel  Shift+Enter newline",
+            _ if comp.is_suggestion() => " Tab intent  ↑/↓ field  Esc cancel",
+            _ => " Tab intent  Esc cancel  Shift+Enter newline",
+        };
+        frame.render_widget(Paragraph::new(hint).style(Style::default().fg(t.text_dim)), area);
+        return;
+    }
     let rail_visible = app.is_rail_visible(area.width);
     let actions = match (app.focus, app.view_mode, rail_visible) {
         (Focus::FileRail, _, true) if app.browse.tree.is_some() => [
@@ -3908,296 +3947,50 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &ComposerState) {
-    let t = &app.theme;
-    let extra_snip_lines = match &comp.mode {
-        ComposerMode::NewThread { anchor, .. } => {
-            anchor.snippet.lines().count().clamp(1, 3).saturating_sub(1) as u16
+/// Keep the draft out of logical row indices so selecting and saving still use source rows.
+pub(super) struct InlineLayout {
+    editor: Option<composer::InlineComposer>,
+    area: Rect,
+    after: (usize, u16),
+}
+
+impl InlineLayout {
+    pub(super) fn new(app: &App, area: Rect) -> Self {
+        Self {
+            editor: app.composer.as_ref().map(|c| composer::InlineComposer::new(app, c, area)),
+            area,
+            after: (0, 0),
         }
-        ComposerMode::ReopenThread { .. } => 0,
-    };
-    let base_h = (if comp.is_suggestion() { 15 } else { 12 }) + extra_snip_lines;
-    // Grow modal height smoothly for long drafts while staying bounded inside the viewport.
-    let est_extra = ((comp.body.len() + comp.suggestion.len()) / 60).min(8) as u16;
-    let desired_h = (base_h + est_extra).min(area.height.saturating_sub(2).max(8));
-    let modal = centered_rect(area, 84, desired_h);
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
-    let (title, quote_lines, hint) = match &comp.mode {
-        ComposerMode::NewThread {
-            anchor,
-            intent,
-            line_kind,
-        } => {
-            let line_part = anchor.location();
-            let loc = match &anchor.symbol_path {
-                Some(sym) => format!("{line_part} ({sym})"),
-                None => line_part,
-            };
-            let (badge, prefix, badge_color) = match line_kind {
-                Some(DiffLineKind::Add) => ("+ added", "+", t.added_fg),
-                Some(DiffLineKind::Delete) => ("- deleted", "-", t.deleted_fg),
-                Some(DiffLineKind::Context) => ("context", " ", t.text_muted),
-                None if anchor.kind == crate::model::AnchorKind::File => ("file", " ", t.accent),
-                None if anchor.kind == crate::model::AnchorKind::Hunk => ("hunk", " ", t.accent),
-                None => ("symbol", " ", t.accent),
-            };
-            let action = if comp.editing.is_some() { "Edit Draft" } else { "New Thread" };
-            let title = if anchor.kind == crate::model::AnchorKind::Lines {
-                format!(" {action} [{}] · {loc} [{badge}] ", intent.label())
-            } else {
-                format!(" {action} [{}] · {loc} ", intent.label())
-            };
-            let line_tag = if anchor.end_line > anchor.start_line {
-                format!("L{}–{}", anchor.start_line, anchor.end_line)
-            } else {
-                format!("L{}", anchor.start_line)
-            };
-            let max_snip = (modal.width as usize)
-                .saturating_sub(14 + line_tag.len())
-                .max(12);
-            let mut q_lines = Vec::new();
-            let raw_lines: Vec<&str> = anchor.snippet.lines().collect();
-            if anchor.kind == crate::model::AnchorKind::File {
-                q_lines.push(Line::styled(format!("Whole file · {}", anchor.file), Style::default().fg(t.accent)));
-            } else if raw_lines.is_empty() {
-                q_lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("> {line_tag}: "),
-                        Style::default().fg(t.text_muted),
-                    ),
-                    Span::styled(
-                        format!("{prefix} "),
-                        Style::default()
-                            .fg(badge_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("(empty line)", Style::default().fg(t.text_dim)),
-                ]));
-            } else {
-                for (i, raw_ln) in raw_lines.iter().take(3).enumerate() {
-                    let tag = if i == 0 {
-                        format!("> {line_tag}: ")
-                    } else {
-                        format!("> {:width$}  ", "", width = line_tag.len())
-                    };
-                    q_lines.push(Line::from(vec![
-                        Span::styled(tag, Style::default().fg(t.text_muted)),
-                        Span::styled(
-                            format!("{prefix} "),
-                            Style::default()
-                                .fg(badge_color)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            truncate_ellipsis(raw_ln.trim_end(), max_snip),
-                            Style::default().fg(t.text),
-                        ),
-                    ]));
-                }
-            }
-            let hint = if *intent == ThreadIntent::Suggestion {
-                "Tab: cycle intent · ↑/↓: comment/replacement · Esc: cancel"
-            } else {
-                "Tab: cycle intent (fix/question/explain/suggestion/nit) · Esc: cancel"
-            };
-            (title, q_lines, hint)
-        }
-        ComposerMode::ReopenThread { thread_id } => (
-            format!(" Reopen {thread_id} with follow-up "),
-            Vec::new(),
-            "Esc: cancel",
-        ),
-    };
-
-    let inner_w = modal.width.saturating_sub(2).max(16) as usize;
-    let inner_h = modal.height.saturating_sub(2);
-    let editor_h = inner_h.saturating_sub(2).max(3) as usize;
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if !quote_lines.is_empty() {
-        lines.extend(quote_lines);
-        lines.push(Line::raw(""));
     }
 
-    // Wrap body and cursor explicitly using Unicode display widths so we know exact visual rows
-    // and can auto-scroll to keep the active cursor & tail visible for 1000+ char drafts.
-    let body_prefix = if comp.active_field == ComposerField::Body {
-        "Comment > "
-    } else {
-        "Comment:  "
-    };
-    let body_cont = "          ";
-    let body_with_cursor = if comp.active_field == ComposerField::Body {
-        format!("{}▏", comp.body)
-    } else {
-        comp.body.clone()
-    };
-    let body_first_w = inner_w
-        .saturating_sub(UnicodeWidthStr::width(body_prefix))
-        .max(10);
-    let body_cont_w = inner_w
-        .saturating_sub(UnicodeWidthStr::width(body_cont))
-        .max(10);
-    let wrapped_body = wrap_display_text(&body_with_cursor, body_first_w, body_cont_w);
-    let body_last_idx = wrapped_body.len().saturating_sub(1);
-    for (idx, seg) in wrapped_body.into_iter().enumerate() {
-        let pref = if idx == 0 { body_prefix } else { body_cont };
-        let mut row_spans = vec![Span::styled(pref.to_string(), Style::default().fg(t.accent))];
-        if comp.active_field == ComposerField::Body
-            && idx == body_last_idx
-            && let Some(before_cursor) = seg.strip_suffix('▏')
-        {
-            row_spans.push(Span::styled(
-                before_cursor.to_string(),
-                Style::default().fg(t.text),
-            ));
-            row_spans.push(Span::styled("▏", Style::default().fg(t.changed_fg)));
-        } else {
-            row_spans.push(Span::styled(seg, Style::default().fg(t.text)));
-        }
-        lines.push(Line::from(row_spans));
+    pub(super) fn visible_rows(&self) -> usize {
+        let reserved = self.editor.as_ref().map_or(0, |editor| editor.height());
+        usize::from(self.area.height.saturating_sub(reserved))
     }
 
-    if comp.is_suggestion() {
-        lines.push(Line::raw(""));
-        let sugg_prefix = if comp.active_field == ComposerField::Suggestion {
-            "Replace > "
-        } else {
-            "Replace:  "
+    pub(super) fn place_after(&mut self, items: usize, rows: usize) {
+        if self.editor.as_ref().is_some_and(|editor| !editor.whole_file) {
+            self.after = (items, rows as u16);
+        }
+    }
+
+    pub(super) fn draw(self, frame: &mut Frame<'_>, app: &App, mut items: Vec<ListItem<'_>>) {
+        let Some(editor) = self.editor else {
+            frame.render_widget(List::new(items), self.area);
+            return;
         };
-        let sugg_cont = "          ";
-        let sugg_with_cursor = if comp.active_field == ComposerField::Suggestion {
-            format!("{}▏", comp.suggestion)
-        } else {
-            comp.suggestion.clone()
-        };
-        let sugg_first_w = inner_w
-            .saturating_sub(UnicodeWidthStr::width(sugg_prefix))
-            .max(10);
-        let sugg_cont_w = inner_w
-            .saturating_sub(UnicodeWidthStr::width(sugg_cont))
-            .max(10);
-        let wrapped_sugg = wrap_display_text(&sugg_with_cursor, sugg_first_w, sugg_cont_w);
-        let sugg_last_idx = wrapped_sugg.len().saturating_sub(1);
-        for (idx, seg) in wrapped_sugg.into_iter().enumerate() {
-            let pref = if idx == 0 { sugg_prefix } else { sugg_cont };
-            let mut row_spans = vec![Span::styled(
-                pref.to_string(),
-                Style::default().fg(t.added_fg),
-            )];
-            if comp.active_field == ComposerField::Suggestion
-                && idx == sugg_last_idx
-                && let Some(before_cursor) = seg.strip_suffix('▏')
-            {
-                row_spans.push(Span::styled(
-                    before_cursor.to_string(),
-                    Style::default().fg(t.text),
-                ));
-                row_spans.push(Span::styled("▏", Style::default().fg(t.changed_fg)));
-            } else {
-                row_spans.push(Span::styled(seg, Style::default().fg(t.text)));
-            }
-            lines.push(Line::from(row_spans));
-        }
+        let (index, above) = self.after;
+        let below = items.split_off(index);
+        let area = self.area;
+        let field = Rect::new(area.x, area.y + above, area.width, editor.height());
+        frame.render_widget(List::new(items), Rect { height: above, ..area });
+        frame.render_widget(
+            List::new(below),
+            Rect::new(area.x, field.bottom(), area.width, area.bottom().saturating_sub(field.bottom())),
+        );
+        app.hit_map.borrow_mut().overlay_modal_area = Some(field);
+        editor.draw(frame, app, field);
     }
-
-    let max_scroll = lines.len().saturating_sub(editor_h);
-    app.hit_map.borrow_mut().composer_max_scroll = max_scroll;
-    let effective_scroll = match comp.scroll {
-        None => max_scroll,
-        Some(s) => s.min(max_scroll),
-    };
-
-    let full_title = if max_scroll > 0 {
-        format!(
-            "{}[scroll {}/{} · ↑/↓/PgUp/PgDn/End/wheel] ",
-            title,
-            effective_scroll + 1,
-            max_scroll + 1
-        )
-    } else {
-        title
-    };
-
-    let block = Block::default()
-        .title(full_title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.changed_fg))
-        .style(modal_block_style(t));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(3),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    frame.render_widget(
-        Paragraph::new(lines).scroll((effective_scroll as u16, 0)),
-        sections[0],
-    );
-
-    // Clickable dual-submit action row.
-    let send_now_label = if cfg!(target_os = "macos") {
-        "[Cmd/Ctrl+Enter: Send Now]"
-    } else {
-        "[Ctrl+Enter: Send Now]"
-    };
-    let add_label = if comp.editing.is_some() {
-        "[Enter: Save Draft]"
-    } else {
-        "[Enter: Add Comment]"
-    };
-    let mut act_spans: Vec<Span<'static>> = Vec::new();
-    let mut ax = sections[1].x;
-    let act_y = sections[1].y;
-
-    let mut push_btn = |text: String, style: Style, target: Option<ClickTarget>| {
-        let w = text.chars().count() as u16;
-        if let Some(tg) = target
-            && ax < sections[1].x.saturating_add(sections[1].width)
-        {
-            let clamped = w.min(
-                sections[1]
-                    .x
-                    .saturating_add(sections[1].width)
-                    .saturating_sub(ax),
-            );
-            app.hit_map
-                .borrow_mut()
-                .push(Rect::new(ax, act_y, clamped, 1), tg);
-        }
-        ax = ax.saturating_add(w);
-        act_spans.push(Span::styled(text, style));
-    };
-
-    push_btn(" ".into(), Style::default(), None);
-    push_btn(
-        add_label.to_string(),
-        chip_positive_style(t),
-        Some(ClickTarget::ComposerAddDraft),
-    );
-    push_btn("  ".into(), Style::default(), None);
-    push_btn(
-        send_now_label.to_string(),
-        chip_accent_style(t),
-        Some(ClickTarget::ComposerSendNow),
-    );
-
-    frame.render_widget(Paragraph::new(Line::from(act_spans)), sections[1]);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!(" {hint}"),
-            Style::default().fg(t.text_muted),
-        ))),
-        sections[2],
-    );
 }
 
 fn draw_scope_menu_overlay(
@@ -6095,6 +5888,7 @@ mod tests {
         app.handle_key(press(KeyCode::Down));
         assert!(app.is_active_symbol_expanded());
         app.handle_key(press(KeyCode::Char('c')));
+        assert!(render_to_string(&app, 120, 24).contains("Write a comment…"));
         app.handle_key(press(KeyCode::Char('x')));
         app.handle_key(press(KeyCode::Backspace));
         assert!(app.composer.as_ref().unwrap().body.is_empty());
@@ -6103,6 +5897,40 @@ mod tests {
         app.handle_key(press(KeyCode::Backspace));
         assert!(!app.is_active_symbol_expanded());
         assert_eq!(app.symbol_row_cursor, 0);
+    }
+
+    #[test]
+    fn inline_draft_follows_code_across_layouts_and_saves_by_click() {
+        let (_tmp, mut app) = sample_app(120);
+        app.focus = Focus::Main;
+        app.view_mode = ViewMode::FullFileDiff;
+        app.diff_layout = DiffLayout::Split;
+        app.state.brief = None;
+        app.position_diff_cursor_at_line(12);
+        let press = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        app.handle_key(press('c'));
+        app.handle_key(press('a'));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.handle_key(press('b'));
+        for width in [120, 42, 120] {
+            app.on_resize(width);
+            let screen = render_to_string(&app, width, 14);
+            let rows: Vec<_> = screen.lines().collect();
+            let i = rows.iter().position(|row| row.contains("fix · L12")).unwrap_or_else(|| panic!("{screen}"));
+            assert!(rows[i - 1].contains('}'), "{screen}");
+            assert!(rows[i + 1].contains("│ a") && rows[i + 2].contains("│ b▏"), "{screen}");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.position_diff_cursor_at_line(10);
+        app.handle_key(press('U'));
+        assert_eq!(app.current_diff_cursor_line(), Some(12));
+        assert!(render_to_string(&app, 120, 14).contains("│ b▏"));
+        let save = find_hit_rect(&app, |t| matches!(t, ClickTarget::ComposerAddDraft));
+        app.handle_mouse(click_left(save.x + 1, save.y));
+        assert!(app.composer.is_none());
+        let draft = app.state.threads.last().unwrap();
+        assert_eq!(draft.body, "a\nb");
+        assert_eq!(draft.anchor.start_line, 12);
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {
@@ -6223,6 +6051,7 @@ mod tests {
         let ComposerMode::NewThread { anchor, .. } = &app.composer.as_ref().unwrap().mode else {panic!()};
         assert_eq!(anchor.start_line, 2);
         assert_eq!(anchor.snippet, paragraph);
+        assert!(render_to_string(&app, 120, 24).contains("Write a comment…"));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.handle_key(press('m'));
         assert_eq!(app.current_diff_cursor_line(), Some(2));
@@ -6328,30 +6157,13 @@ mod tests {
         }
 
         let composer_screen = render_to_string(&app, 120, 35);
-        assert!(
-            composer_screen.contains("New Thread [question]"),
-            "expected composer modal with cycled intent:\n{composer_screen}"
-        );
-        assert!(
-            composer_screen.contains("[+ added]"),
-            "expected added badge in composer:\n{composer_screen}"
-        );
-        assert!(
-            composer_screen.contains("> L11: +"),
-            "expected quoted anchored code line in composer:\n{composer_screen}"
-        );
-        assert!(
-            composer_screen.contains("[Enter: Add Comment]"),
-            "expected dual-submit Add Comment button:\n{composer_screen}"
-        );
-        assert!(
-            composer_screen.contains("Send Now]"),
-            "expected dual-submit Send Now button:\n{composer_screen}"
-        );
-        assert!(
-            composer_screen.contains("Why this secret?"),
-            "expected typed text in composer:\n{composer_screen}"
-        );
+        let rows: Vec<_> = composer_screen.lines().collect();
+        let code = rows.iter().position(|row| row.contains("constant_time_eq")).unwrap();
+        assert_eq!(composer_screen.matches("constant_time_eq").count(), 1);
+        assert!(rows[code + 1].contains("question · L11"), "{composer_screen}");
+        assert!(rows[code + 2].contains("Why this secret?▏"));
+        assert!(rows[code + 3].contains("Enter Save") && rows[code + 3].contains("Enter Send"));
+        assert!(rows[code + 4].contains("[T1]"));
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.composer.is_none());
@@ -7184,7 +6996,7 @@ mod tests {
             } if anchor.start_line == 11
         ));
 
-        // Render composer modal, then dismiss by clicking outside modal, then click `[x:Explain]` chip for instant Explain!
+        // Click outside the inline editor to dismiss it, then click Explain.
         let _ = render_to_string(&app, 130, 36);
         app.handle_mouse(click_left(0, 0));
         assert!(app.composer.is_none());
@@ -7342,6 +7154,15 @@ mod tests {
             .position(|r| matches!(r, DiffRow::Line { new_line: Some(12), .. }))
             .unwrap();
 
+        app.focus = Focus::Main;
+        app.diff_cursor = row_l10;
+        app.selection_anchor = Some(row_l12);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.diff_cursor, row_l12);
+        assert_eq!(app.selected_line_span(), Some((10, 12)));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.clear_selection();
+
         // 1. Keyboard Shift+Down range selection across L10..L12.
         app.focus = Focus::Main;
         app.diff_cursor = row_l10;
@@ -7360,7 +7181,7 @@ mod tests {
             "expected clickable range action buttons:\n{range_screen}"
         );
 
-        // Open composer via clicking `[c: Comment]` in range strip -> title must show `src/auth.rs:10-12`!
+        // The editor replaces the action strip below the selected range.
         let range_comment = find_hit_rect(&app, |t| matches!(t, ClickTarget::RangeComment));
         app.handle_mouse(click_left(range_comment.x + 1, range_comment.y));
         assert!(app.composer.is_some());
@@ -7368,14 +7189,11 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         let comp_screen = render_to_string(&app, 130, 36);
-        assert!(
-            comp_screen.contains("src/auth.rs:10-12"),
-            "composer title must display start-end range:\n{comp_screen}"
-        );
-        assert!(
-            comp_screen.contains("> L10–12:"),
-            "composer quote must show multi-line range:\n{comp_screen}"
-        );
+        let rows: Vec<_> = comp_screen.lines().collect();
+        let field = rows.iter().position(|row| row.contains("fix · L10–12")).unwrap();
+        assert!(rows[field - 1].contains("12"), "{comp_screen}");
+        assert!(rows[field + 1].contains("Check whole verify_token body.▏"));
+        assert!(!comp_screen.contains("[c: Comment]"));
 
         // Submit with Enter -> saved as Draft (NOT sent yet).
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
