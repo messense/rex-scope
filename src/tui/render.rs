@@ -240,18 +240,6 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
-    if app.store.is_none() {
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            "[In memory] ".into(),
-            bar_style.fg(t.accent),
-            app,
-            None,
-        );
-    }
-
     if !rail_visible {
         push_header_span(
             &mut spans,
