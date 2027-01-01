@@ -1183,7 +1183,7 @@ fn strip_input_prompt_prefix(line: &str) -> Option<&str> {
 
 fn is_placeholder_input_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let placeholders = [
+    let prefixes = [
         "type a message",
         "type your message",
         "ask anything",
@@ -1194,14 +1194,22 @@ fn is_placeholder_input_text(text: &str) -> bool {
         "press ? for",
         "what would you like",
         "type /",
+        "type @",
         "add a follow-up",
         "message claude",
         "message codex",
         "message gemini",
         "ask a question",
         "write a prompt",
+        "auto mode:",
+        "plan mode:",
+        "safe mode:",
+        "ask mode:",
+        "review mode:",
     ];
-    placeholders.iter().any(|p| lower.starts_with(p))
+    prefixes.iter().any(|p| lower.starts_with(p))
+        || lower.contains("(shift+tab to cycle)")
+        || lower.contains("auto-approved (shift+tab")
 }
 
 /// Detects whether the bottom input prompt of a captured Rex coding-agent pane already contains
@@ -1526,6 +1534,13 @@ mod tests {
 > Type a message...
 ──────────────────────────────────────────────────";
         assert!(!pane_has_unsent_draft(agy_placeholder));
+
+        let agy_auto_mode_placeholder = "\
+────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                        auto · Gemini Neon · high";
+        assert!(!pane_has_unsent_draft(agy_auto_mode_placeholder));
 
         let agy_draft = "\
 ──────────────────────────────────────────────────
