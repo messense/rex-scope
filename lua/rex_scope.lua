@@ -179,6 +179,69 @@ local function format_pick_detail(item)
   return ""
 end
 
+local function resolve_local_repo_cwd(ctx, cfg, cwd)
+  if (ctx and ctx.server ~= nil) or type(cwd) ~= "string" or cwd == "" then
+    return cwd, false
+  end
+
+  local exec_res = rex.exec({ cfg.binary, "repos", "--cwd", cwd, "--json" })
+  if not exec_res or not exec_res.ok or type(exec_res.stdout) ~= "string" or exec_res.stdout == "" then
+    return cwd, false
+  end
+
+  local ok, decoded = pcall(rex.json.decode, exec_res.stdout)
+  if not ok or type(decoded) ~= "table" then
+    return cwd, false
+  end
+
+  if decoded.inside_repo then
+    return decoded.repo_root or cwd, false
+  end
+
+  local repos = decoded.repos
+  if type(repos) ~= "table" or #repos == 0 then
+    return cwd, false
+  end
+  if #repos == 1 and type(repos[1]) == "table" and type(repos[1].path) == "string" then
+    return repos[1].path, false
+  end
+
+  local items = {}
+  local lookup = {}
+  for idx, repo in ipairs(repos) do
+    if type(repo) == "table" and type(repo.path) == "string" then
+      local id = tostring(idx)
+      local dirty = tonumber(repo.dirty_count) or 0
+      local detail = dirty > 0 and string.format("%d changed", dirty) or "clean"
+      table.insert(items, {
+        id = id,
+        title = repo.rel_path or repo.name or repo.path,
+        subtitle = repo.path,
+        detail = detail,
+        icon = "folder",
+      })
+      lookup[id] = repo.path
+    end
+  end
+
+  if #items == 0 then
+    return cwd, false
+  end
+
+  -- rex.ui.pick MUST be called directly on the action call stack, never inside pcall.
+  local chosen = rex.ui.pick({
+    title = "Pick Repository for Rex Scope",
+    placeholder = "Filter repositories (dirty repos first)...",
+    items = items,
+  })
+  if not chosen then
+    return nil, true
+  end
+
+  local chosen_id = type(chosen) == "table" and chosen.id or tostring(chosen)
+  return lookup[chosen_id] or cwd, false
+end
+
 local function open_or_focus_target(ctx, cfg, cwd, file, symbol)
   local existing = find_block_by_label(cfg.label)
   local agent_block = ctx and ctx.block_id or nil
@@ -231,6 +294,12 @@ function M.setup(opts)
       end
 
       local cwd = detect_cwd(ctx)
+      local cancelled
+      cwd, cancelled = resolve_local_repo_cwd(ctx, cfg, cwd)
+      if cancelled then
+        return { toggled = "cancelled" }
+      end
+
       local agent_block = ctx and ctx.block_id or nil
       if existing and existing.block_id then
         if agent_block == existing.block_id then
@@ -263,6 +332,12 @@ function M.setup(opts)
       if ctx and ctx.server ~= nil then
         rex.log("rex-scope: remote session detected; opening Rex Scope directly in session")
         return open_or_focus_target(ctx, cfg, cwd, nil, nil)
+      end
+
+      local cancelled
+      cwd, cancelled = resolve_local_repo_cwd(ctx, cfg, cwd)
+      if cancelled then
+        return nil
       end
 
       local cmd = { cfg.binary, "pick", "--json" }
@@ -429,6 +504,11 @@ function M.setup(opts)
 
       local placement = type(chosen) == "table" and chosen.id or tostring(chosen)
       local cwd = detect_cwd(ctx)
+      local cancelled
+      cwd, cancelled = resolve_local_repo_cwd(ctx, cfg, cwd)
+      if cancelled then
+        return nil
+      end
       local existing = find_block_by_label(cfg.label)
       local agent_block = ctx and ctx.block_id or nil
       if existing and existing.block_id then

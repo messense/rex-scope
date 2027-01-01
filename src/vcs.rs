@@ -20,6 +20,134 @@ pub struct RepoContext {
     pub default_branch: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DiscoveredRepo {
+    pub path: String,
+    pub name: String,
+    pub rel_path: String,
+    pub vcs: VcsKind,
+    pub dirty_count: usize,
+}
+
+fn should_skip_scan_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "target" | "node_modules" | "dist" | "build" | "vendor" | "__pycache__" | "venv"
+        )
+}
+
+fn collect_repo_candidates(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<(PathBuf, String, VcsKind)>,
+) {
+    if depth > max_depth || out.len() >= 200 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if should_skip_scan_dir(&name) {
+            continue;
+        }
+        if path.join(".jj").is_dir() {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            out.push((path, rel, VcsKind::Jj));
+            continue;
+        }
+        if path.join(".git").exists() {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            out.push((path, rel, VcsKind::Git));
+            continue;
+        }
+        if depth < max_depth {
+            collect_repo_candidates(base, &path, depth + 1, max_depth, out);
+        }
+    }
+}
+
+fn count_repo_dirty_files(root: &Path, vcs: VcsKind) -> usize {
+    match vcs {
+        VcsKind::Git => run_cmd_capture("git", &["status", "--porcelain"], root, &[])
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0),
+        VcsKind::Jj => run_cmd_capture("jj", &["diff", "--summary"], root, &[])
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0),
+    }
+}
+
+/// Scans subdirectories of `start_dir` (up to `max_depth`) for Git or Jujutsu repositories,
+/// checks dirty counts in parallel, and sorts dirty repositories first.
+pub fn discover_repos(start_dir: &Path, max_depth: usize) -> Result<Vec<DiscoveredRepo>> {
+    let base = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    let mut candidates = Vec::new();
+    collect_repo_candidates(&base, &base, 1, max_depth, &mut candidates);
+
+    let chunk_size = (candidates.len() / 8).max(1);
+    let mut discovered: Vec<DiscoveredRepo> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(path, rel, vcs)| {
+                            let dirty_count = count_repo_dirty_files(path, *vcs);
+                            let name = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(rel.as_str())
+                                .to_string();
+                            DiscoveredRepo {
+                                path: path.to_string_lossy().into_owned(),
+                                name,
+                                rel_path: rel.clone(),
+                                vcs: *vcs,
+                                dirty_count,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(candidates.len());
+        for handle in handles {
+            if let Ok(mut part) = handle.join() {
+                all.append(&mut part);
+            }
+        }
+        all
+    });
+
+    discovered.sort_by(|a, b| {
+        (a.dirty_count == 0)
+            .cmp(&(b.dirty_count == 0))
+            .then_with(|| b.dirty_count.cmp(&a.dirty_count))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    Ok(discovered)
+}
+
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -1046,5 +1174,32 @@ deleted file mode 100644
         assert_eq!(deleted.symbols.len(), 1);
         assert_eq!(deleted.symbols[0].name, "greet");
         assert_eq!(deleted.symbols[0].change, SymbolChange::Removed);
+    }
+
+    #[test]
+    fn discover_repos_sorts_dirty_first() {
+        let workspace = tempfile::tempdir().unwrap();
+        let clean = workspace.path().join("alpha-clean");
+        let dirty = workspace.path().join("zeta-dirty");
+        fs::create_dir_all(&clean).unwrap();
+        fs::create_dir_all(&dirty).unwrap();
+
+        for repo in [&clean, &dirty] {
+            git(repo, &["init", "-b", "main"]);
+            git(repo, &["config", "user.email", "test@example.com"]);
+            git(repo, &["config", "user.name", "Test"]);
+            fs::write(repo.join("README.md"), "hi\n").unwrap();
+            git(repo, &["add", "-A"]);
+            git(repo, &["commit", "-m", "init"]);
+        }
+
+        fs::write(dirty.join("new.txt"), "changed\n").unwrap();
+
+        let found = discover_repos(workspace.path(), 2).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "zeta-dirty");
+        assert_eq!(found[0].dirty_count, 1);
+        assert_eq!(found[1].name, "alpha-clean");
+        assert_eq!(found[1].dirty_count, 0);
     }
 }

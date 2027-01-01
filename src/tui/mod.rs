@@ -1885,3 +1885,170 @@ pub fn run_tui(
 
     run_result
 }
+
+/// Interactive fallback repository picker used when `rex-scope view` is started in a
+/// workspace directory above repositories (for example `~/Projects`).
+pub fn run_repo_picker(
+    base_dir: &Path,
+    repos: Vec<crate::vcs::DiscoveredRepo>,
+) -> Result<Option<std::path::PathBuf>> {
+    use ratatui::layout::{Constraint, Direction, Layout};
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+
+    let mut filter = String::new();
+    let mut selected: usize = 0;
+
+    enable_raw_mode().context("failed to enable raw terminal mode")?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend).context("failed to initialize ratatui terminal")?;
+
+    let pick_result = (|| -> Result<Option<std::path::PathBuf>> {
+        loop {
+            let needle = filter.to_lowercase();
+            let filtered: Vec<&crate::vcs::DiscoveredRepo> = repos
+                .iter()
+                .filter(|r| {
+                    needle.is_empty()
+                        || r.rel_path.to_lowercase().contains(&needle)
+                        || r.name.to_lowercase().contains(&needle)
+                })
+                .collect();
+
+            if selected >= filtered.len() {
+                selected = filtered.len().saturating_sub(1);
+            }
+
+            terminal.draw(|frame| {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(3),
+                        Constraint::Min(3),
+                        Constraint::Length(1),
+                    ])
+                    .split(frame.area());
+
+                let header = Paragraph::new(Line::from(vec![
+                    Span::styled("Filter: ", Style::default().fg(Color::Cyan)),
+                    Span::raw(if filter.is_empty() {
+                        "(type to filter repositories)"
+                    } else {
+                        filter.as_str()
+                    }),
+                ]))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(format!(" rex-scope — pick repository in {} ", base_dir.display())),
+                );
+                frame.render_widget(header, chunks[0]);
+
+                let items: Vec<ListItem> = filtered
+                    .iter()
+                    .map(|repo| {
+                        let status = if repo.dirty_count > 0 {
+                            Span::styled(
+                                format!("  {} changed", repo.dirty_count),
+                                Style::default()
+                                    .fg(Color::Yellow)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            Span::styled("  clean", Style::default().fg(Color::DarkGray))
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                format!("[{}] ", repo.vcs),
+                                Style::default().fg(Color::Blue),
+                            ),
+                            Span::raw(repo.rel_path.clone()),
+                            status,
+                        ]))
+                    })
+                    .collect();
+
+                let mut list_state = ListState::default();
+                if !filtered.is_empty() {
+                    list_state.select(Some(selected));
+                }
+                let list = List::new(items)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(format!(" Repositories ({}) ", filtered.len())),
+                    )
+                    .highlight_style(
+                        Style::default()
+                            .bg(Color::DarkGray)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol("> ");
+                frame.render_stateful_widget(list, chunks[1], &mut list_state);
+
+                let footer = Paragraph::new(
+                    "j/k or arrows: move  Enter: open repo  type: filter  Esc/q: quit",
+                )
+                .style(Style::default().fg(Color::DarkGray));
+                frame.render_widget(footer, chunks[2]);
+            })?;
+
+            if event::poll(Duration::from_millis(120))?
+                && let Event::Key(key) = event::read()?
+            {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Esc => return Ok(None),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Ok(None);
+                    }
+                    KeyCode::Char('q') if filter.is_empty() => return Ok(None),
+                    KeyCode::Down => {
+                        if !filtered.is_empty() {
+                            selected = (selected + 1).min(filtered.len() - 1);
+                        }
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('j') if filter.is_empty() => {
+                        if !filtered.is_empty() {
+                            selected = (selected + 1).min(filtered.len() - 1);
+                        }
+                    }
+                    KeyCode::Char('k') if filter.is_empty() => {
+                        selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Enter => {
+                        if let Some(repo) = filtered.get(selected) {
+                            return Ok(Some(std::path::PathBuf::from(&repo.path)));
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        selected = 0;
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        filter.push(ch);
+                        selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })();
+
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+    pick_result
+}

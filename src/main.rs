@@ -34,6 +34,8 @@ enum Commands {
     View(ViewArgs),
     /// List changed files and changed symbols for Rex Quick Open
     Pick(PickArgs),
+    /// Discover Git/jj repositories under a directory (dirty repos first)
+    Repos(ReposArgs),
     /// Agent workflow helpers (list, start, flush-queued, harvest, status)
     Agent {
         #[command(subcommand)]
@@ -138,6 +140,16 @@ struct ViewArgs {
 struct PickArgs {
     #[arg(long)]
     cwd: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReposArgs {
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long, default_value_t = 2)]
+    depth: usize,
     #[arg(long)]
     json: bool,
 }
@@ -510,9 +522,68 @@ struct AgentStatusReport<'a> {
     threads: ThreadCounts,
 }
 
+#[derive(Debug, Serialize)]
+struct ReposOutput {
+    inside_repo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo_root: Option<String>,
+    repos: Vec<vcs::DiscoveredRepo>,
+}
+
+fn cmd_repos(args: ReposArgs) -> Result<()> {
+    let dir = resolve_cwd(args.cwd.as_deref())?;
+    let output = match vcs::detect_repo(&dir) {
+        Ok(repo) => ReposOutput {
+            inside_repo: true,
+            repo_root: Some(repo.root.to_string_lossy().into_owned()),
+            repos: Vec::new(),
+        },
+        Err(_) => ReposOutput {
+            inside_repo: false,
+            repo_root: None,
+            repos: vcs::discover_repos(&dir, args.depth)?,
+        },
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else if let Some(root) = output.repo_root {
+        println!("inside repo: {root}");
+    } else if output.repos.is_empty() {
+        println!("No Git or jj repositories found under {}", dir.display());
+    } else {
+        for r in output.repos {
+            let status = if r.dirty_count > 0 {
+                format!("{} changed", r.dirty_count)
+            } else {
+                "clean".to_string()
+            };
+            println!("[{}] {} ({})", r.vcs, r.rel_path, status);
+        }
+    }
+    Ok(())
+}
+
 fn cmd_view(args: ViewArgs) -> Result<()> {
     let store = Store::new()?;
-    let (repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
+    let (repo, state) = match load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())
+    {
+        Ok(ctx) => ctx,
+        Err(err) if args.review.is_none() => {
+            let dir = resolve_cwd(args.cwd.as_deref())?;
+            let repos = vcs::discover_repos(&dir, 2)?;
+            let chosen = match repos.len() {
+                0 => return Err(err),
+                1 => PathBuf::from(&repos[0].path),
+                _ => match tui::run_repo_picker(&dir, repos)? {
+                    Some(path) => path,
+                    None => return Ok(()),
+                },
+            };
+            load_review_context(&store, Some(&chosen), None)?
+        }
+        Err(err) => return Err(err),
+    };
     let launch = LaunchOptions {
         file: args.file,
         symbol: args.symbol,
@@ -888,6 +959,7 @@ fn main() -> Result<()> {
         None => cmd_view(ViewArgs::default()),
         Some(Commands::View(args)) => cmd_view(args),
         Some(Commands::Pick(args)) => cmd_pick(args),
+        Some(Commands::Repos(args)) => cmd_repos(args),
         Some(Commands::Agent { command }) => cmd_agent(command),
         Some(Commands::Reply(args)) => cmd_reply(args),
         Some(Commands::Brief(args)) => cmd_brief(args),
