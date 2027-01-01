@@ -140,10 +140,39 @@ Mouse support covers clicking header pills, tabs, file rail folders and reviewed
 Run the interactive TUI (default subcommand):
 
 ```sh
-rex-scope view [--cwd DIR] [--agent-block BLOCK] [--file PATH] [--symbol NAME] [--scope SCOPE]
+rex-scope view [--cwd DIR] [--agent-block BLOCK] [--file PATH] [--symbol NAME] [--scope SCOPE] [--review ID]
+rex-scope view --no-persist [--cwd DIR] [--scope SCOPE]
 ```
 
-Inspect review state, list repositories, or output Quick Open items:
+### Manage reviews
+
+`view` resumes the most recently updated active review for the current checkout and branch. If you specify `--scope`, the scope must also match. Reviews saved before branch tracking count as active and serve as a fallback. If nothing matches, `view` creates a review. Use `review create` to start a separate review even when one already matches.
+
+Git uses the branch name or the commit ID for a detached HEAD. Jujutsu uses local bookmarks on the working copy or its change ID.
+
+```sh
+rex-scope review create --name "Auth refactor" --scope branch --base main
+rex-scope review create --scope commit --commit HEAD --json
+rex-scope review list [--cwd DIR] [--json]
+rex-scope review list --all-repos [--json]
+rex-scope review show ID [--json]
+rex-scope view --review ID
+rex-scope review edit ID --name "Auth follow-up"
+rex-scope review complete ID
+rex-scope review archive ID
+rex-scope review reopen ID
+rex-scope review delete ID
+```
+
+Replace `ID` with the review ID from `review list`. The list includes completed and archived reviews. Both stay available by ID. Use `reopen` to make a review active again. Changing the review status leaves thread statuses and reviewed marks intact. Deletion permanently removes the saved review.
+
+`review create` defaults to uncommitted changes. `--base REF` selects branch scope, and `--commit REF` pins a specific commit. Use `--cwd DIR` to create a review in another checkout.
+
+`review show --json` prints the saved record, including threads and reviewed hashes. `status` calculates progress against the current diff. Without an explicit ID, `status`, `agent list` and `agent status` report an error when no active review matches. These queries never create a review.
+
+Use `view --no-persist` for a fresh, in-memory session. Quitting discards its marks and comments. Agent integration requires a saved review, so this flag conflicts with `--agent-block` and `--review`.
+
+### Inspect reviews and repositories
 
 ```sh
 rex-scope status [--cwd DIR] [--review ID] [--json]

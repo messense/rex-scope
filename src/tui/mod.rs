@@ -591,7 +591,7 @@ pub struct PendingPasteSubmit {
 
 pub struct App {
     pub repo: RepoContext,
-    pub store: Store,
+    pub store: Option<Store>,
     pub state: ReviewState,
     pub diffs: Vec<FileDiff>,
     pending_hashes: HashSet<String>,
@@ -670,7 +670,7 @@ impl App {
     ) -> Self {
         Self::from_view(
             repo,
-            store,
+            Some(store),
             state,
             vcs::ViewDiffs {
                 files: diffs,
@@ -684,7 +684,7 @@ impl App {
 
     fn from_view(
         repo: RepoContext,
-        store: Store,
+        store: Option<Store>,
         mut state: ReviewState,
         view: vcs::ViewDiffs,
         rex: Option<RexClient>,
@@ -2980,7 +2980,7 @@ impl App {
             }
             ClickTarget::DismissThread(tid) => {
                 if store::resolve_thread(&mut self.state, &tid).is_ok() {
-                    let _ = self.store.save(&self.state);
+                    let _ = self.save_review();
                     self.status_message = Some(format!("Dismissed {tid}."));
                 }
             }
@@ -3731,7 +3731,25 @@ impl App {
         }
     }
 
+    fn save_review(&self) -> Result<()> {
+        if let Some(store) = &self.store {
+            store.save(&self.state)?;
+        }
+        Ok(())
+    }
+
+    fn agent_disabled(&mut self) -> bool {
+        if self.store.is_some() {
+            return false;
+        }
+        self.status_message = Some("Agent actions are disabled with --no-persist.".into());
+        true
+    }
+
     pub fn open_agent_picker(&mut self) {
+        if self.agent_disabled() {
+            return;
+        }
         let self_block = self.review_block_id().map(str::to_string);
         let panes: Vec<AgentPane> = self
             .rex
@@ -3762,7 +3780,7 @@ impl App {
         }
         self.state.rex.agent_block_id = Some(pane.block_id.clone());
         self.linked_agent_label = Some(display.clone());
-        let _ = self.store.save(&self.state);
+        let _ = self.save_review();
         self.overlay = Overlay::None;
         self.status_message = Some(format!(
             "Linked agent {} ({}).",
@@ -4261,35 +4279,35 @@ impl App {
             ScopeMenuItem::Branch { .. } => {
                 self.overlay = Overlay::None;
                 self.state.scope = DiffScope::Branch;
-                let _ = self.store.save(&self.state);
+                let _ = self.save_review();
                 self.reload_all(false);
                 self.status_message = Some(format!("Diff scope: {}", self.scope_pill_label()));
             }
             ScopeMenuItem::Uncommitted => {
                 self.overlay = Overlay::None;
                 self.state.scope = DiffScope::Uncommitted;
-                let _ = self.store.save(&self.state);
+                let _ = self.save_review();
                 self.reload_all(false);
                 self.status_message = Some("Diff scope: uncommitted".into());
             }
             ScopeMenuItem::LastCommit => {
                 self.overlay = Overlay::None;
                 self.state.scope = DiffScope::LastCommit;
-                let _ = self.store.save(&self.state);
+                let _ = self.save_review();
                 self.reload_all(false);
                 self.status_message = Some("Diff scope: last-commit".into());
             }
             ScopeMenuItem::LastTurn => {
                 self.overlay = Overlay::None;
                 self.state.scope = DiffScope::LastTurn;
-                let _ = self.store.save(&self.state);
+                let _ = self.save_review();
                 self.reload_all(false);
                 self.status_message = Some("Diff scope: last-turn".into());
             }
             ScopeMenuItem::Interdiff => {
                 self.overlay = Overlay::None;
                 self.state.scope = DiffScope::Interdiff;
-                let _ = self.store.save(&self.state);
+                let _ = self.save_review();
                 self.reload_all(false);
                 self.status_message = Some("Diff scope: interdiff".into());
             }
@@ -4309,7 +4327,7 @@ impl App {
         self.overlay = Overlay::None;
         self.state.base_ref = Some(branch_name.clone());
         self.state.scope = DiffScope::Branch;
-        let _ = self.store.save(&self.state);
+        let _ = self.save_review();
         self.reload_all(false);
         self.status_message = Some(format!("Comparing branch against `{branch_name}`."));
     }
@@ -4318,7 +4336,7 @@ impl App {
         self.overlay = Overlay::None;
         self.state.commit_ref = Some(commit.sha.clone());
         self.state.scope = DiffScope::Commit;
-        let _ = self.store.save(&self.state);
+        let _ = self.save_review();
         self.reload_all(false);
         self.status_message = Some(format!(
             "Inspecting commit {} — {}",
@@ -5062,9 +5080,12 @@ impl App {
                 };
                 let tid = store::add_thread(&mut self.state, anchor, intent, body, suggestion);
                 self.clear_selection();
-                match self.store.save(&self.state) {
+                match self.save_review() {
                     Ok(()) => {
-                        if send_now {
+                        if self.store.is_none() {
+                            self.status_message =
+                                Some(format!("Draft {tid} kept in memory only. Agent disabled."));
+                        } else if send_now {
                             self.dispatch_thread_ids(vec![tid], true);
                         } else {
                             self.status_message = Some(format!(
@@ -5080,9 +5101,13 @@ impl App {
             }
             ComposerMode::ReopenThread { thread_id } => {
                 match store::reopen_thread(&mut self.state, &thread_id, body) {
-                    Ok(()) => match self.store.save(&self.state) {
+                    Ok(()) => match self.save_review() {
                         Ok(()) => {
-                            if send_now {
+                            if self.store.is_none() {
+                                self.status_message = Some(format!(
+                                    "Reopened {thread_id} in memory only. Agent disabled."
+                                ));
+                            } else if send_now {
                                 self.dispatch_thread_ids(vec![ThreadId(thread_id)], true);
                             } else {
                                 self.status_message = Some(format!(
@@ -5142,7 +5167,7 @@ impl App {
                     .map(|t| t.id.as_str().to_string())
                     && store::resolve_thread(&mut self.state, &tid).is_ok()
                 {
-                    let _ = self.store.save(&self.state);
+                    let _ = self.save_review();
                     self.status_message = Some(format!("Resolved {tid}."));
                 }
             }
@@ -5406,7 +5431,7 @@ impl App {
         let now_reviewed = !self.is_file_reviewed(file);
         self.set_file_reviewed_state(file_idx, now_reviewed);
         let file = &self.diffs[file_idx];
-        match self.store.save(&self.state) {
+        match self.save_review() {
             Ok(()) => {
                 self.status_message = Some(if now_reviewed {
                     format!("Marked `{}` reviewed.", file.path)
@@ -5438,7 +5463,7 @@ impl App {
         for &idx in &files {
             self.set_file_reviewed_state(idx, mark);
         }
-        match self.store.save(&self.state) {
+        match self.save_review() {
             Ok(()) => {
                 self.status_message = Some(if mark {
                     format!("Marked `{folder_key}/` ({} files) reviewed.", files.len())
@@ -5499,7 +5524,7 @@ impl App {
             true
         };
 
-        match self.store.save(&self.state) {
+        match self.save_review() {
             Ok(()) => {
                 self.status_message = Some(if now_reviewed {
                     format!("Marked `{label}` reviewed.")
@@ -5817,6 +5842,9 @@ impl App {
     }
 
     pub fn instant_explain(&mut self, prefer_left: bool) {
+        if self.agent_disabled() {
+            return;
+        }
         let Some((anchor, _line_kind)) = self.build_anchor_at_cursor(prefer_left) else {
             self.status_message = Some("No file selected to explain.".into());
             return;
@@ -5829,7 +5857,7 @@ impl App {
             None,
         );
         self.clear_selection();
-        if let Err(e) = self.store.save(&self.state) {
+        if let Err(e) = self.save_review() {
             self.status_message = Some(format!("Failed to save explain thread: {e}"));
             return;
         }
@@ -5931,7 +5959,7 @@ impl App {
             return;
         };
         match store::resolve_thread(&mut self.state, &tid) {
-            Ok(()) => match self.store.save(&self.state) {
+            Ok(()) => match self.save_review() {
                 Ok(()) => self.status_message = Some(format!("Resolved {tid}.")),
                 Err(e) => self.status_message = Some(format!("Failed to save resolve: {e}")),
             },
@@ -5959,7 +5987,7 @@ impl App {
             t.status = ThreadStatus::Resolved;
             t.drift = Some(LineDrift::AppliedLocally);
         }
-        if let Err(e) = self.store.save(&self.state) {
+        if let Err(e) = self.save_review() {
             self.status_message = Some(format!("Applied file change, but failed saving state: {e}"));
             return;
         }
@@ -6014,7 +6042,7 @@ impl App {
             })?;
         self.state.rex.agent_block_id = Some(chosen.block_id.clone());
         self.linked_agent_label = Some(chosen.display_name());
-        let _ = self.store.save(&self.state);
+        let _ = self.save_review();
         Some(chosen.block_id.clone())
     }
 
@@ -6108,7 +6136,7 @@ impl App {
     }
 
     fn dispatch_thread_ids(&mut self, pending_ids: Vec<ThreadId>, submit: bool) {
-        if pending_ids.is_empty() {
+        if self.agent_disabled() || pending_ids.is_empty() {
             return;
         }
 
@@ -6131,7 +6159,9 @@ impl App {
         let count = pending_ids.len();
 
         let agent_block = self.resolve_agent_block();
-        if let (Some(rex), Some(block_id)) = (self.rex.as_ref(), agent_block) {
+        if let (Some(store), Some(rex), Some(block_id)) =
+            (&self.store, self.rex.as_ref(), agent_block)
+        {
             let review_block = self.review_block_id().map(str::to_string);
             let agent_busy = matches!(
                 rex.agent_status(&block_id),
@@ -6141,9 +6171,14 @@ impl App {
 
             if agent_busy || has_draft {
                 store::mark_threads_queued(&mut self.state, &pending_ids, submit);
-                let _ = self.store.save(&self.state);
+                let _ = self.save_review();
                 if let Some(ref rev_blk) = review_block {
-                    let _ = rex.ensure_watcher_running(&block_id, rev_blk, &self.state.repo_root);
+                    let _ = rex.ensure_watcher_running(
+                        &block_id,
+                        rev_blk,
+                        self.state.id.as_str(),
+                        &self.state.repo_root,
+                    );
                 }
                 self.status_message = Some(if has_draft {
                     if self
@@ -6167,7 +6202,7 @@ impl App {
 
             // Atomically claim the threads under store lock before sending so a background
             // watcher cannot race and duplicate-send the same thread(s).
-            let claimed_ids: Vec<ThreadId> = match self.store.mutate(self.state.id.as_str(), |st| {
+            let claimed_ids: Vec<ThreadId> = match store.mutate(self.state.id.as_str(), |st| {
                 let mut claimed = Vec::new();
                 for t in &mut st.threads {
                     if pending_ids.contains(&t.id)
@@ -6204,14 +6239,19 @@ impl App {
 
             if let Err(e) = rex.send_to_block(&block_id, &claimed_prompt, submit) {
                 store::mark_threads_queued(&mut self.state, &claimed_ids, submit);
-                let _ = self.store.save(&self.state);
+                let _ = self.save_review();
                 self.status_message = Some(format!("Failed to send to Rex pane (queued): {e}"));
                 return;
             }
             store::mark_threads_sent(&mut self.state, &claimed_ids, false);
-            let _ = self.store.save(&self.state);
+            let _ = self.save_review();
             if let Some(ref rev_blk) = review_block {
-                let _ = rex.ensure_watcher_running(&block_id, rev_blk, &self.state.repo_root);
+                let _ = rex.ensure_watcher_running(
+                    &block_id,
+                    rev_blk,
+                    self.state.id.as_str(),
+                    &self.state.repo_root,
+                );
             }
             if submit {
                 self.pending_paste_submit = None;
@@ -6235,14 +6275,14 @@ impl App {
         match RexClient::copy_to_clipboard(&prompt) {
             Ok(()) => {
                 store::mark_threads_sent(&mut self.state, &pending_ids, false);
-                let _ = self.store.save(&self.state);
+                let _ = self.save_review();
                 self.status_message = Some(format!(
                     "No Rex agent pane — copied {count} thread(s) prompt to clipboard."
                 ));
             }
             Err(e) => {
                 store::mark_threads_sent(&mut self.state, &pending_ids, false);
-                let _ = self.store.save(&self.state);
+                let _ = self.save_review();
                 self.status_message = Some(format!(
                     "No Rex agent pane and clipboard copy failed: {e}"
                 ));
@@ -6273,7 +6313,7 @@ impl App {
             ) {
                 Ok(viewer_id) => {
                     self.state.rex.viewer_block_id = Some(viewer_id);
-                    let _ = self.store.save(&self.state);
+                    let _ = self.save_review();
                     self.status_message =
                         Some(format!("Synced `{file_path}` to Rex viewer (auto-sync active)."));
                 }
@@ -6505,16 +6545,21 @@ impl App {
     fn cycle_scope(&mut self) {
         let has_interdiff = self.state.latest_snapshot().is_some();
         self.state.scope = self.state.scope.next(has_interdiff);
-        let _ = self.store.save(&self.state);
+        let _ = self.save_review();
         self.reload_all(false);
         self.status_message = Some(format!("Diff scope: {}", self.scope_pill_label()));
     }
 
     pub fn disk_shared_state_differs(&self) -> bool {
-        let Ok(disk) = self.store.load_by_id(self.state.id.as_str()) else {
+        let Some(store) = &self.store else {
             return false;
         };
-        disk.threads != self.state.threads
+        let Ok(disk) = store.load_by_id(self.state.id.as_str()) else {
+            return false;
+        };
+        disk.status != self.state.status
+            || disk.name != self.state.name
+            || disk.threads != self.state.threads
             || disk.reviewed_hashes != self.state.reviewed_hashes
             || disk.brief != self.state.brief
             || disk.round != self.state.round
@@ -6551,7 +6596,11 @@ impl App {
 
         // Merge only shared review collaboration data from disk so a second rex-scope
         // instance on the same repo never clobbers this pane's active scope or block ID.
-        if let Ok(fresh_state) = self.store.load_by_id(self.state.id.as_str()) {
+        if let Some(store) = &self.store
+            && let Ok(fresh_state) = store.load_by_id(self.state.id.as_str())
+        {
+            self.state.name = fresh_state.name;
+            self.state.status = fresh_state.status;
             self.state.threads = fresh_state.threads;
             self.state.reviewed_hashes = fresh_state.reviewed_hashes;
             self.state.brief = fresh_state.brief;
@@ -6663,7 +6712,7 @@ impl App {
         // Only persist back to disk when drift recomputation or reply harvesting actually
         // changed review state, preventing a self-triggering fs-watcher loop.
         if harvested > 0 || self.state.threads != threads_before {
-            let _ = self.store.save(&self.state);
+            let _ = self.save_review();
         }
 
         if let Some(prev) = prev_path
@@ -7580,11 +7629,11 @@ fn run_editor_request(
 
 pub fn run_tui(
     repo: RepoContext,
-    store: Store,
+    store: Option<Store>,
     mut state: ReviewState,
     launch: LaunchOptions,
 ) -> Result<()> {
-    let rex = crate::rex::detect();
+    let rex = store.as_ref().and_then(|_| crate::rex::detect());
 
     let mut state_dirty = false;
     if let Some(scope) = launch.scope {
@@ -7602,8 +7651,8 @@ pub fn run_tui(
         state.rex.review_block_id = Some(cur.clone());
         state_dirty = true;
     }
-    if state_dirty {
-        let _ = store.save(&state);
+    if state_dirty && let Some(store) = &store {
+        store.save(&state)?;
     }
 
     let mut diffs = vcs::load_view_diffs(&repo, &state, state.scope, &mut [])?;
@@ -7635,11 +7684,13 @@ pub fn run_tui(
         app.status_message = Some(msg);
     }
 
-    let osc7577_token = std::env::var("OSC7577_TOKEN")
-        .ok()
+    let osc7577_token = app
+        .store
+        .as_ref()
+        .and_then(|_| std::env::var("OSC7577_TOKEN").ok())
         .filter(|s| !s.is_empty());
 
-    let state_dir = Store::default_dir().ok();
+    let state_dir = app.store.as_ref().and_then(|_| Store::default_dir().ok());
     let _watcher_guard = start_fs_watcher(&repo, state_dir.as_deref());
     let watcher_rx = _watcher_guard.as_ref().map(|(_, rx)| rx);
 

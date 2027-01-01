@@ -223,6 +223,18 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
+    if app.store.is_none() {
+        push_header_span(
+            &mut spans,
+            &mut x,
+            area,
+            "[In memory] ".into(),
+            bar_style.fg(t.accent),
+            app,
+            None,
+        );
+    }
+
     if !rail_visible {
         push_header_span(
             &mut spans,
@@ -299,7 +311,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             app,
             None,
         );
-        if pending_drafts > 0 {
+        if app.store.is_some() && pending_drafts > 0 {
             push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
             push_header_span(
                 &mut spans,
@@ -495,7 +507,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
     }
 
-    if pending_drafts > 0 {
+    if app.store.is_some() && pending_drafts > 0 {
         push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
         let label = if pending_drafts == 1 {
             "[1 draft · Send All]".to_string()
@@ -549,7 +561,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 Some(ClickTarget::OpenAgentPicker),
             );
         }
-    } else if area.width >= 96 && remain >= 17 {
+    } else if app.store.is_some() && area.width >= 96 && remain >= 17 {
         push_header_span(
             &mut spans,
             &mut x,
@@ -5437,6 +5449,9 @@ mod tests {
         ];
 
         let state = ReviewState {
+            name: None,
+            branch: None,
+            status: Default::default(),
             id: ReviewId::new("rev_test01"),
             vcs: VcsKind::Git,
             repo_root: tmp.path().to_string_lossy().into_owned(),
@@ -5492,7 +5507,7 @@ mod tests {
             created_at: 1_700_000_000,
             updated_at: 1_700_000_010,
         };
-        store.save(&state).unwrap();
+        store.create(&state).unwrap();
 
         let app = App::new(
             repo,
@@ -5755,7 +5770,12 @@ mod tests {
         // Toggle file reviewed mark from FileRail with Space and verify persistence + progress 100%.
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(app.review_progress(), (1, 1, 100));
-        let reloaded = app.store.load_by_id(app.state.id.as_str()).unwrap();
+        let reloaded = app
+            .store
+            .as_ref()
+            .unwrap()
+            .load_by_id(app.state.id.as_str())
+            .unwrap();
         assert!(reloaded.is_reviewed("src/auth.rs::verify_token", "span-verify"));
 
         // Open Threads overlay (`d`), render it, and jump to T1 via Enter.
@@ -6227,7 +6247,12 @@ mod tests {
         let store_tmp = TempDir::new().unwrap();
         let store = Store::with_root(store_tmp.path().join("state"));
         let state = store
-            .load_or_create(&root.to_string_lossy(), repo.vcs, DiffScope::Uncommitted)
+            .load_or_create(
+                &root.to_string_lossy(),
+                repo.vcs,
+                None,
+                Some(DiffScope::Uncommitted),
+            )
             .unwrap();
         let diffs = vcs::load_diffs(&repo, DiffScope::Uncommitted, None, None).unwrap();
         let mut app = App::new(repo, store, state, diffs, None, 130, &LaunchOptions::default());
@@ -6938,7 +6963,12 @@ mod tests {
         let state_tmp = tempfile::tempdir().unwrap();
         let store = Store::with_root(state_tmp.path().to_path_buf());
         let mut state = store
-            .load_or_create(&root.to_string_lossy(), VcsKind::Git, DiffScope::LastCommit)
+            .load_or_create(
+                &root.to_string_lossy(),
+                VcsKind::Git,
+                None,
+                Some(DiffScope::LastCommit),
+            )
             .unwrap();
         state.scope = DiffScope::LastCommit;
         store.save(&state).unwrap();
@@ -7050,7 +7080,12 @@ mod tests {
         let state_dir = state_tmp.path().to_path_buf();
         let store = Store::with_root(state_dir.clone());
         let state = store
-            .load_or_create(&root.to_string_lossy(), VcsKind::Git, DiffScope::LastCommit)
+            .load_or_create(
+                &root.to_string_lossy(),
+                VcsKind::Git,
+                None,
+                Some(DiffScope::LastCommit),
+            )
             .unwrap();
         let review_id = state.id.as_str().to_string();
         let diffs = crate::vcs::load_diffs(&repo, DiffScope::LastCommit, None, None).unwrap();
@@ -7075,14 +7110,14 @@ mod tests {
 
         // A mark from another viewer must invalidate the displayed progress.
         assert_eq!(app.review_progress(), (0, 1, 0));
-        let mut external = app.store.load_by_id(&review_id).unwrap();
+        let mut external = app.store.as_ref().unwrap().load_by_id(&review_id).unwrap();
         let file = app.active_file().unwrap();
         let sym = &file.symbols[0];
         external.mark_reviewed(
             crate::model::review_key(&file.path, Some(&sym.id)),
             sym.span_hash.clone(),
         );
-        app.store.save(&external).unwrap();
+        app.store.as_ref().unwrap().save(&external).unwrap();
         app.reload_all(false);
         assert_eq!(app.review_progress(), (1, 1, 100));
 
@@ -7171,7 +7206,12 @@ mod tests {
         let state_tmp = tempfile::tempdir().unwrap();
         let store = Store::with_root(state_tmp.path().to_path_buf());
         let mut state = store
-            .load_or_create(&root.to_string_lossy(), VcsKind::Git, DiffScope::LastCommit)
+            .load_or_create(
+                &root.to_string_lossy(),
+                VcsKind::Git,
+                None,
+                Some(DiffScope::LastCommit),
+            )
             .unwrap();
         state.scope = DiffScope::LastCommit;
         state.rex.review_block_id = Some("block:pane-A".into());
@@ -7194,10 +7234,15 @@ mod tests {
         let repo_name = root.file_name().unwrap().to_string_lossy().to_string();
 
         // Simulate a second temporary rex-scope instance overwriting review_block_id & scope on disk.
-        let mut disk = app.store.load_by_id(app.state.id.as_str()).unwrap();
+        let mut disk = app
+            .store
+            .as_ref()
+            .unwrap()
+            .load_by_id(app.state.id.as_str())
+            .unwrap();
         disk.rex.review_block_id = Some("block:dead-temp-B".into());
         disk.scope = DiffScope::Branch;
-        app.store.save(&disk).unwrap();
+        app.store.as_ref().unwrap().save(&disk).unwrap();
 
         app.reload_all(false);
         assert_eq!(
@@ -7306,7 +7351,12 @@ mod tests {
         let state_tmp = tempfile::tempdir().unwrap();
         let store = Store::with_root(state_tmp.path().to_path_buf());
         let state = store
-            .load_or_create(&root.to_string_lossy(), VcsKind::Git, DiffScope::LastCommit)
+            .load_or_create(
+                &root.to_string_lossy(),
+                VcsKind::Git,
+                None,
+                Some(DiffScope::LastCommit),
+            )
             .unwrap();
         let diffs = crate::vcs::load_diffs(&repo, DiffScope::LastCommit, None, None).unwrap();
         let mut app = App::new(repo, store, state, diffs, None, 130, &LaunchOptions::default());
@@ -8022,7 +8072,7 @@ while True:
         });
         app.state.threads.clear();
         app.state.rex.agent_block_id = Some("block:agent-1".into());
-        app.store.save(&app.state).unwrap();
+        app.store.as_ref().unwrap().save(&app.state).unwrap();
 
         let add_draft = |app: &mut App, line: u32, body: &str| {
             let anchor = ThreadAnchor {
@@ -8041,7 +8091,7 @@ while True:
                 body.into(),
                 None,
             );
-            app.store.save(&app.state).unwrap();
+            app.store.as_ref().unwrap().save(&app.state).unwrap();
         };
 
         // 1. Two drafts -> press `s` pastes WITHOUT --submit, shows actionable hint & header pill.
@@ -8253,7 +8303,12 @@ while True:
         let store = Store::with_root(tmp.path().join("state"));
         let diffs = crate::vcs::load_diffs(&repo, DiffScope::Uncommitted, None, None).unwrap();
         let mut state = store
-            .load_or_create(&repo.root.to_string_lossy(), repo.vcs, DiffScope::Uncommitted)
+            .load_or_create(
+                &repo.root.to_string_lossy(),
+                repo.vcs,
+                None,
+                Some(DiffScope::Uncommitted),
+            )
             .unwrap();
         // Attach a thread anchored on `second` (line 6: `    x + 2`).
         let app_diff = diffs.iter().find(|d| d.path == "src/app.rs").unwrap();

@@ -1,6 +1,6 @@
 -- Companion `rex do` event watcher for rex-scope.
 -- Usage:
---   rex do rex-scope-watch.lua agent_block=<BLOCK_ID> review_block=<BLOCK_ID> [binary=rex-scope] [cwd=<PATH>]
+--   rex do rex-scope-watch.lua agent_block=<BLOCK_ID> review_block=<BLOCK_ID> review=<REVIEW_ID> [binary=rex-scope] [cwd=<PATH>]
 
 local args = rex.args or {}
 local target_agent = args.agent_block
@@ -14,6 +14,10 @@ local function run_scope_cmd(subargs)
   local cmd = { binary }
   for _, a in ipairs(subargs) do
     table.insert(cmd, a)
+  end
+  if type(args.review) == "string" and args.review ~= "" then
+    table.insert(cmd, "--review")
+    table.insert(cmd, args.review)
   end
   if type(cwd) == "string" and cwd ~= "" then
     table.insert(cmd, "--cwd")

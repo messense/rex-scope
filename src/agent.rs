@@ -530,6 +530,9 @@ mod tests {
 
     fn sample_state(threads: Vec<ReviewThread>) -> ReviewState {
         ReviewState {
+            name: None,
+            branch: None,
+            status: Default::default(),
             id: ReviewId::new("rev-42"),
             vcs: VcsKind::Git,
             repo_root: "/tmp/repo".into(),

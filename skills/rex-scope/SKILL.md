@@ -15,7 +15,7 @@ Run:
 rex-scope agent list
 ```
 
-If given a specific review ID, pass `--review <ID>`. Add `--json` when you need structured fields.
+If given a specific review ID, pass `--review <ID>` to every agent command, reply and brief. Use `rex-scope review list --json` to find saved reviews and `rex-scope review show <ID> --json` to inspect one. Without an ID, `agent list` selects the latest matching active review and fails if none exists.
 
 Each thread includes:
 - **ID** (for example `T1`, `T2`)

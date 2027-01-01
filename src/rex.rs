@@ -605,13 +605,14 @@ impl RexClient {
         &self,
         agent_block: &str,
         review_block: &str,
+        review_id: &str,
         cwd: &str,
     ) -> Result<bool> {
         let Some(watch_script) = find_watcher_script() else {
             return Ok(false);
         };
 
-        let pid_path = watcher_pid_path(review_block);
+        let pid_path = watcher_pid_path(&format!("{review_block}-{review_id}"));
         if let Ok(existing) = fs::read_to_string(&pid_path)
             && let Ok(pid) = existing.trim().parse::<u32>()
             && is_pid_alive(pid)
@@ -629,6 +630,7 @@ impl RexClient {
             .arg(&watch_script)
             .arg(format!("agent_block={agent_block}"))
             .arg(format!("review_block={review_block}"))
+            .arg(format!("review={review_id}"))
             .arg(format!("binary={binary}"))
             .arg(format!("cwd={cwd}"))
             .stdin(Stdio::null())

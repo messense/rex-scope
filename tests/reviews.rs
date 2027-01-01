@@ -1,0 +1,194 @@
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn git(repo: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn init(repo: &Path) {
+    fs::create_dir_all(repo).unwrap();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["commit", "--allow-empty", "-m", "initial"]);
+}
+
+fn run(repo: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rex-scope"))
+        .current_dir(repo)
+        .env("XDG_STATE_HOME", repo.parent().unwrap().join("state"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ok(repo: &Path, args: &[&str]) -> Vec<u8> {
+    let out = run(repo, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+fn json(repo: &Path, args: &[&str]) -> Value {
+    serde_json::from_slice(&ok(repo, args)).unwrap()
+}
+
+#[test]
+fn lifecycle_and_lookup_are_independent_of_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let r = repo.as_path();
+    init(r);
+    for args in [
+        &["status", "--json"][..],
+        &["agent", "list"],
+        &["agent", "status"],
+    ] {
+        assert!(!run(r, args).status.success());
+    }
+    assert_eq!(
+        json(r, &["review", "list", "--json"]),
+        serde_json::json!([])
+    );
+    assert!(!tmp.path().join("state").exists());
+
+    let first = json(r, &["review", "create", "--name", "First", "--json"]);
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(first["branch"], "main");
+    assert_eq!(first["status"], "active");
+    let second = json(r, &["review", "create", "--json"]);
+    let other = second["id"].as_str().unwrap();
+    assert_ne!(id, other);
+    assert_eq!(json(r, &["status", "--json"])["review_id"], other);
+    ok(r, &["review", "edit", id, "--name", "Renamed"]);
+    assert_eq!(
+        json(r, &["review", "show", id, "--json"])["name"],
+        "Renamed"
+    );
+    ok(r, &["review", "complete", id]);
+    assert_eq!(
+        json(r, &["status", "--review", id, "--json"])["status"],
+        "completed"
+    );
+    assert_eq!(json(r, &["status", "--json"])["review_id"], other);
+    ok(r, &["review", "archive", other]);
+    assert!(!run(r, &["status"]).status.success());
+    assert_eq!(
+        json(r, &["review", "list", "--json"])
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    ok(r, &["review", "reopen", id]);
+    let status = json(r, &["status", "--json"]);
+    assert_eq!(status["review_id"], id);
+    assert_eq!(status["name"], "Renamed");
+    ok(r, &["review", "delete", id]);
+    assert!(!run(r, &["review", "show", id]).status.success());
+    assert_eq!(
+        json(r, &["review", "list", "--json"])[0]["status"],
+        "archived"
+    );
+}
+
+#[test]
+fn reviews_are_selected_by_checkout_and_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    init(&a);
+    init(&b);
+    let main = json(&a, &["review", "create", "--json"]);
+    git(&a, &["checkout", "-b", "feature"]);
+    assert!(!run(&a, &["status"]).status.success());
+    let feature = json(
+        &a,
+        &[
+            "review", "create", "--scope", "commit", "--commit", "HEAD", "--json",
+        ],
+    );
+    assert_eq!(feature["scope"], "commit");
+    assert!(feature["commit_ref"].is_string());
+    git(&a, &["checkout", "main"]);
+    assert_eq!(json(&a, &["status", "--json"])["review_id"], main["id"]);
+    ok(&b, &["review", "create"]);
+    assert_eq!(
+        json(&b, &["review", "list", "--json"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        json(&b, &["review", "list", "--all-repos", "--json"])
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn legacy_json_without_lifecycle_fields_still_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    let mut old = json(&repo, &["review", "create", "--json"]);
+    let dir = fs::read_dir(tmp.path().join("state/rex-scope"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let file = dir.join(format!("{}.json", old["id"].as_str().unwrap()));
+    for key in ["name", "branch", "status"] {
+        old.as_object_mut().unwrap().remove(key);
+    }
+    let bytes = serde_json::to_vec(&old).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    let status = json(&repo, &["status", "--json"]);
+    assert_eq!(status["review_id"], old["id"]);
+    assert_eq!(status["status"], "active");
+    assert_eq!(fs::read(file).unwrap(), bytes);
+}
+
+#[test]
+fn invalid_arguments_leave_no_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    for args in [
+        &["view", "--no-persist", "--review", "rev_12345678"][..],
+        &["view", "--no-persist", "--agent-block", "agent"],
+        &["review", "create", "--scope", "branch", "--commit", "HEAD"],
+        &["review", "create", "--commit=--help"],
+        &["review", "create", "--commit", "missing-revision"],
+    ] {
+        assert!(!run(&repo, args).status.success(), "{args:?}");
+    }
+    assert_eq!(
+        json(&repo, &["review", "list", "--json"]),
+        serde_json::json!([])
+    );
+}

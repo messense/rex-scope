@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Manage named reviews with `rex-scope review`. Create, list, inspect, rename, complete, archive, reopen or delete a review by ID.
+- Resume active reviews by branch and scope, or use `view --no-persist` for an in-memory review.
+- Run `status`, `agent list` and `agent status` without creating a review. These commands now fail when no review matches.
+
 ## 1.0.2
 
 - Navigate symbols and highlight CUDA code in `.cu` and `.cuh` files.

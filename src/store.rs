@@ -1,5 +1,5 @@
 use crate::model::{
-    DiffLineKind, DiffScope, FileDiff, LineDrift, ReplyAuthor, ReviewId, ReviewState,
+    DiffLineKind, DiffScope, FileDiff, LineDrift, ReplyAuthor, ReviewId, ReviewState, ReviewStatus,
     ReviewThread, RexLink, SymbolChange, ThreadAnchor, ThreadId, ThreadIntent, ThreadReply,
     ThreadStatus, VcsKind,
 };
@@ -210,42 +210,34 @@ impl Store {
             bail!("review not found: {review_id}");
         }
 
+        let direct = self.root.join(&target_name);
+        let mut found = direct.is_file().then_some(direct);
         for entry in fs::read_dir(&self.root)
             .with_context(|| format!("failed to read store root {}", self.root.display()))?
         {
             let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                let candidate = path.join(&target_name);
-                if candidate.is_file() {
-                    return Ok(candidate);
+            if entry.file_type()?.is_dir() {
+                let candidate = entry.path().join(&target_name);
+                if candidate.is_file() && found.replace(candidate).is_some() {
+                    bail!("ambiguous review id: {review_id} exists in multiple locations");
                 }
             }
         }
-
-        let direct = self.root.join(&target_name);
-        if direct.is_file() {
-            return Ok(direct);
-        }
-
-        bail!("review not found: {review_id}");
+        found.with_context(|| format!("review not found: {review_id}"))
     }
 
-    /// Reuses the latest active review for `repo_root`, or creates and persists a fresh one.
-    pub fn load_or_create(
-        &self,
+    pub fn fresh(
         repo_root: &str,
         vcs: VcsKind,
         scope: DiffScope,
-    ) -> Result<ReviewState> {
-        let existing = self.list_for_repo(repo_root)?;
-        if let Some(latest) = existing.into_iter().next() {
-            return Ok(latest);
-        }
-
+        branch: Option<String>,
+    ) -> ReviewState {
         let now = unix_now();
-        let state = ReviewState {
+        ReviewState {
             id: ReviewId::new(generate_review_id(repo_root)),
+            name: None,
+            branch,
+            status: ReviewStatus::Active,
             vcs,
             repo_root: repo_root.to_string(),
             scope,
@@ -259,64 +251,137 @@ impl Store {
             brief: None,
             created_at: now,
             updated_at: now,
-        };
-        self.save(&state)?;
+        }
+    }
+
+    pub fn create(&self, state: &ReviewState) -> Result<()> {
+        validate_review_id(state.id.as_str())?;
+        let path = self.review_path(&state.repo_root, state.id.as_str());
+        let _lock = Self::open_exclusive_lock(&path)?;
+        if path.try_exists()? {
+            bail!("review already exists: {}", state.id);
+        }
+        Self::save_unlocked(&path, state)
+    }
+
+    pub fn active_for_repo(
+        &self,
+        repo_root: &str,
+        branch: Option<&str>,
+        scope: Option<DiffScope>,
+    ) -> Result<Option<ReviewState>> {
+        let mut fallback = None;
+        for state in self.list_for_repo(repo_root)? {
+            if state.status != ReviewStatus::Active || scope.is_some_and(|s| s != state.scope) {
+                continue;
+            }
+            if state.branch.as_deref() == branch {
+                return Ok(Some(state));
+            }
+            if state.branch.is_none() && fallback.is_none() {
+                fallback = Some(state);
+            }
+        }
+        Ok(fallback)
+    }
+
+    /// Reuse the newest active review matching the checkout and optional scope.
+    pub fn load_or_create(
+        &self,
+        repo_root: &str,
+        vcs: VcsKind,
+        branch: Option<String>,
+        scope: Option<DiffScope>,
+    ) -> Result<ReviewState> {
+        if let Some(state) = self.active_for_repo(repo_root, branch.as_deref(), scope)? {
+            return Ok(state);
+        }
+        let state = Self::fresh(repo_root, vcs, scope.unwrap_or_default(), branch);
+        self.create(&state)?;
         Ok(state)
     }
 
     pub fn load_by_id(&self, review_id: &str) -> Result<ReviewState> {
-        let path = self.find_review_path(review_id)?;
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read review file {}", path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse review file {}", path.display()))
+        Self::read_review(&self.find_review_path(review_id)?)
     }
 
-    /// Lists all persisted reviews for `repo_root`, sorted newest (`updated_at`) first.
+    fn read_review(path: &Path) -> Result<ReviewState> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read review file {}", path.display()))?;
+        let state: ReviewState = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse review file {}", path.display()))?;
+        if path.file_stem().and_then(|s| s.to_str()) != Some(state.id.as_str()) {
+            bail!("review id does not match {}", path.display());
+        }
+        Ok(state)
+    }
+
     pub fn list_for_repo(&self, repo_root: &str) -> Result<Vec<ReviewState>> {
-        let dir = self.repo_dir(repo_root);
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
+        self.list_dirs([self.repo_dir(repo_root)])
+    }
 
+    pub fn list_all(&self) -> Result<Vec<ReviewState>> {
+        let mut dirs = vec![self.root.clone()];
+        if self.root.try_exists()? {
+            for entry in fs::read_dir(&self.root)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        self.list_dirs(dirs)
+    }
+
+    fn list_dirs(&self, dirs: impl IntoIterator<Item = PathBuf>) -> Result<Vec<ReviewState>> {
         let mut states = Vec::new();
-        for entry in fs::read_dir(&dir)
-            .with_context(|| format!("failed to read repo state dir {}", dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
+        for dir in dirs {
+            if !dir.try_exists()? {
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with('.') || !name.ends_with(".json") {
-                continue;
-            }
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(state) = serde_json::from_str::<ReviewState>(&raw)
+            for entry in fs::read_dir(&dir)
+                .with_context(|| format!("failed to read review directory {}", dir.display()))?
             {
-                states.push(state);
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().is_some_and(|s| s == "json")
+                    && !entry.file_name().to_string_lossy().starts_with('.')
+                    && entry.file_type()?.is_file()
+                    && let Ok(state) = Self::read_review(&path)
+                {
+                    // updated_at is in Unix seconds. Atomic replacements have finer mtimes.
+                    let mtime = entry.metadata().and_then(|m| m.modified()).ok();
+                    states.push((state, mtime));
+                }
             }
         }
-
-        states.sort_by(|a, b| {
+        states.sort_by(|(a, ma), (b, mb)| {
             b.updated_at
                 .cmp(&a.updated_at)
+                .then_with(|| mb.cmp(ma))
                 .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| b.id.cmp(&a.id))
         });
-
-        Ok(states)
+        Ok(states.into_iter().map(|(state, _)| state).collect())
     }
 
-    /// Atomically persists `state` with 0600 permissions while holding an exclusive `.lock`.
+    /// Save TUI edits without undoing lifecycle commands from a concurrent CLI.
     pub fn save(&self, state: &ReviewState) -> Result<()> {
-        validate_review_id(state.id.as_str())?;
-        let path = self.review_path(&state.repo_root, state.id.as_str());
+        self.mutate(state.id.as_str(), |disk| {
+            let mut next = state.clone();
+            next.name = disk.name.take();
+            next.status = disk.status;
+            next.branch = disk.branch.take();
+            *disk = next;
+            Ok(())
+        })
+    }
+
+    pub fn delete(&self, review_id: &str) -> Result<()> {
+        let path = self.find_review_path(review_id)?;
         let _lock = Self::open_exclusive_lock(&path)?;
-        Self::save_unlocked(&path, state)
+        Self::read_review(&path)?;
+        fs::remove_file(&path).with_context(|| format!("failed to delete review {review_id}"))
     }
 
     /// Holds an exclusive lock across load -> mutate -> save for `review_id`.
@@ -326,10 +391,7 @@ impl Store {
     {
         let path = self.find_review_path(review_id)?;
         let _lock = Self::open_exclusive_lock(&path)?;
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read review file {}", path.display()))?;
-        let mut state: ReviewState = serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse review file {}", path.display()))?;
+        let mut state = Self::read_review(&path)?;
         let out = f(&mut state)?;
         state.updated_at = unix_now();
         Self::save_unlocked(&path, &state)?;
@@ -781,14 +843,14 @@ mod tests {
         let repo = "/tmp/example-repo";
 
         let created = store
-            .load_or_create(repo, VcsKind::Git, DiffScope::Uncommitted)
+            .load_or_create(repo, VcsKind::Git, None, Some(DiffScope::Uncommitted))
             .unwrap();
         assert!(created.id.as_str().starts_with("rev_"));
         assert_eq!(created.id.as_str().len(), 12);
 
         // Reuses latest active review for the same repo root
         let reused = store
-            .load_or_create(repo, VcsKind::Git, DiffScope::Branch)
+            .load_or_create(repo, VcsKind::Git, None, None)
             .unwrap();
         assert_eq!(reused.id, created.id);
 
@@ -824,11 +886,54 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_ids_cannot_delete_the_wrong_review() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::with_root(tmp.path().into());
+        let mut state = Store::fresh("/a", VcsKind::Git, DiffScope::Uncommitted, None);
+        store.create(&state).unwrap();
+        state.repo_root = "/b".into();
+        store.create(&state).unwrap();
+        assert!(store.delete(state.id.as_str()).is_err());
+        assert_eq!(store.list_all().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stale_save_preserves_lifecycle_edits_and_cannot_restore_deleted_reviews() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::with_root(tmp.path().to_path_buf());
+        let mut stale = store
+            .load_or_create("repo", VcsKind::Git, None, None)
+            .unwrap();
+        let id = stale.id.as_str();
+        store
+            .mutate(id, |state| {
+                state.name = Some("renamed".into());
+                state.status = ReviewStatus::Archived;
+                Ok(())
+            })
+            .unwrap();
+        stale.round += 1;
+        store.save(&stale).unwrap();
+        let saved = store.load_by_id(id).unwrap();
+        assert_eq!(saved.name.as_deref(), Some("renamed"));
+        assert_eq!(saved.status, ReviewStatus::Archived);
+        assert_eq!(saved.round, stale.round);
+        store.delete(id).unwrap();
+        assert!(store.save(&stale).is_err());
+        assert!(store.list_all().unwrap().is_empty());
+    }
+
+    #[test]
     fn thread_lifecycle_helpers() {
         let tmp = TempDir::new().unwrap();
         let store = Store::with_root(tmp.path().to_path_buf());
         let mut state = store
-            .load_or_create("/tmp/repo-lifecycle", VcsKind::Git, DiffScope::Uncommitted)
+            .load_or_create(
+                "/tmp/repo-lifecycle",
+                VcsKind::Git,
+                None,
+                Some(DiffScope::Uncommitted),
+            )
             .unwrap();
 
         let t1 = add_thread(
@@ -880,7 +985,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = Store::with_root(tmp.path().to_path_buf());
         let mut state = store
-            .load_or_create("/tmp/repo-drift", VcsKind::Git, DiffScope::Uncommitted)
+            .load_or_create(
+                "/tmp/repo-drift",
+                VcsKind::Git,
+                None,
+                Some(DiffScope::Uncommitted),
+            )
             .unwrap();
 
         // Thread 1: anchored to symbol `worker` originally at lines 10..11, which moved to 40..44 with snippet at 42
@@ -1060,7 +1170,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = Store::with_root(tmp.path().to_path_buf());
         let review = store
-            .load_or_create("/tmp/repo-concurrent", VcsKind::Git, DiffScope::Uncommitted)
+            .load_or_create(
+                "/tmp/repo-concurrent",
+                VcsKind::Git,
+                None,
+                Some(DiffScope::Uncommitted),
+            )
             .unwrap();
 
         // Spawn 8 threads mutating the same review concurrently under the file lock
@@ -1138,7 +1253,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::with_root(tmp.path().to_path_buf());
         let mut state = store
-            .load_or_create("/tmp/repo-claim", VcsKind::Git, DiffScope::Uncommitted)
+            .load_or_create(
+                "/tmp/repo-claim",
+                VcsKind::Git,
+                None,
+                Some(DiffScope::Uncommitted),
+            )
             .unwrap();
 
         let anchor = ThreadAnchor {

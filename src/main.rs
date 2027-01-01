@@ -4,7 +4,7 @@ use rex_scope::agent::{self, DispatchMode};
 use rex_scope::install::{self, InstallOptions};
 use rex_scope::model::{
     BriefAnnotation, BriefStep, DiffScope, FileDiff, ReviewBrief, ReviewSalience, ReviewState,
-    ReviewThread, SymbolChange, ThreadStatus, review_key,
+    ReviewStatus, ReviewThread, SymbolChange, ThreadStatus, review_key,
 };
 use rex_scope::rex::{self, AgentActivity, AgentPane};
 use rex_scope::store::{self, Store};
@@ -32,6 +32,11 @@ struct Cli {
 enum Commands {
     /// Launch the interactive Ratatui review TUI (default when no subcommand is given)
     View(ViewArgs),
+    /// Create, inspect and manage saved reviews
+    Review {
+        #[command(subcommand)]
+        command: ReviewCommands,
+    },
     /// List changed files and changed symbols for Rex Quick Open
     Pick(PickArgs),
     /// Discover Git/jj repositories under a directory (dirty repos first)
@@ -142,6 +147,59 @@ struct ViewArgs {
     review: Option<String>,
     #[arg(long, value_enum)]
     scope: Option<ScopeArg>,
+    /// Keep this review in memory only and disable agent integration
+    #[arg(long, conflicts_with_all = ["review", "agent_block"])]
+    no_persist: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum ReviewCommands {
+    /// Start a new review even if the checkout already has an active review
+    Create {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+        /// Compare against a branch or revision (implies --scope branch)
+        #[arg(long, conflicts_with = "commit")]
+        base: Option<String>,
+        /// Pin a revision (implies --scope commit)
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List saved reviews, most recently updated first
+    List {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        all_repos: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect one review, including its threads
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a review
+    Edit {
+        id: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Mark a review complete
+    Complete { id: String },
+    /// Archive a review
+    Archive { id: String },
+    /// Make a completed or archived review active again
+    Reopen { id: String },
+    /// Permanently delete a review
+    Delete { id: String },
 }
 
 #[derive(Debug, Args)]
@@ -300,8 +358,7 @@ fn load_review_context(
 ) -> Result<(RepoContext, ReviewState)> {
     if let Some(id) = review_id {
         let state = store.load_by_id(id)?;
-        let repo_path = cwd.unwrap_or_else(|| Path::new(&state.repo_root));
-        let repo = vcs::detect_repo(repo_path).unwrap_or_else(|_| RepoContext {
+        let repo = vcs::detect_repo(Path::new(&state.repo_root)).unwrap_or_else(|_| RepoContext {
             root: PathBuf::from(&state.repo_root),
             vcs: state.vcs,
             default_branch: None,
@@ -312,7 +369,12 @@ fn load_review_context(
     let dir = resolve_cwd(cwd)?;
     let repo = vcs::detect_repo(&dir)?;
     let repo_root = repo.root.to_string_lossy().into_owned();
-    let state = store.load_or_create(&repo_root, repo.vcs, DiffScope::Uncommitted)?;
+    let branch = vcs::checkout_branch(&repo)?;
+    let state = store
+        .active_for_repo(&repo_root, Some(&branch), None)?
+        .context(
+            "no active review for this checkout. Run `rex-scope review create` or `rex-scope view`",
+        )?;
     Ok((repo, state))
 }
 
@@ -525,6 +587,9 @@ fn compute_review_progress(state: &ReviewState, diffs: &[FileDiff]) -> (usize, u
 #[derive(Debug, Serialize)]
 struct StatusReport<'a> {
     review_id: &'a str,
+    name: Option<&'a str>,
+    status: ReviewStatus,
+    branch: Option<&'a str>,
     repo_root: &'a str,
     vcs: String,
     scope: &'a str,
@@ -590,31 +655,183 @@ fn cmd_repos(args: ReposArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_view(args: ViewArgs) -> Result<()> {
+fn print_review_line(state: &ReviewState) {
+    println!(
+        "{}  {}  {}  {}  {}  {}",
+        state.id,
+        state.status,
+        state.scope.label(),
+        state.branch.as_deref().unwrap_or("-"),
+        state.name.as_deref().unwrap_or("(unnamed)"),
+        state.repo_root,
+    );
+}
+
+fn set_review_status(store: &Store, id: &str, status: ReviewStatus) -> Result<()> {
+    store.mutate(id, |state| {
+        state.status = status;
+        Ok(())
+    })?;
+    println!("Review {id} is {status}.");
+    Ok(())
+}
+
+fn cmd_review(command: ReviewCommands) -> Result<()> {
     let store = Store::new()?;
-    let (repo, state) = match load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())
-    {
-        Ok(ctx) => ctx,
-        Err(err) if args.review.is_none() => {
-            let dir = resolve_cwd(args.cwd.as_deref())?;
-            let repos = vcs::discover_repos(&dir, 2)?;
-            let chosen = match repos.len() {
-                0 => return Err(err),
-                1 => PathBuf::from(&repos[0].path),
-                _ => match tui::run_repo_picker(&dir, repos)? {
-                    Some(path) => path,
-                    None => return Ok(()),
-                },
-            };
-            load_review_context(&store, Some(&chosen), None)?
+    match command {
+        ReviewCommands::Create {
+            cwd,
+            name,
+            scope,
+            base,
+            commit,
+            json,
+        } => {
+            let repo = vcs::detect_repo(&resolve_cwd(cwd.as_deref())?)?;
+            let scope = scope.map(DiffScope::from).unwrap_or_else(|| {
+                if commit.is_some() {
+                    DiffScope::Commit
+                } else if base.is_some() {
+                    DiffScope::Branch
+                } else {
+                    DiffScope::Uncommitted
+                }
+            });
+            if base.is_some() && scope != DiffScope::Branch {
+                bail!("--base requires branch scope");
+            }
+            if commit.is_some() && scope != DiffScope::Commit {
+                bail!("--commit requires commit scope");
+            }
+            if let Some(reference) = &base {
+                vcs::resolve_commit(&repo, reference)?;
+            }
+            let mut state = Store::fresh(
+                &repo.root.to_string_lossy(),
+                repo.vcs,
+                scope,
+                Some(vcs::checkout_branch(&repo)?),
+            );
+            state.name = name;
+            state.base_ref = base;
+            if scope == DiffScope::Commit {
+                let head = match repo.vcs {
+                    rex_scope::model::VcsKind::Git => "HEAD",
+                    rex_scope::model::VcsKind::Jj => "@",
+                };
+                state.commit_ref = Some(vcs::resolve_commit(
+                    &repo,
+                    commit.as_deref().unwrap_or(head),
+                )?);
+            }
+            store.create(&state)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&state)?);
+            } else {
+                print_review_line(&state);
+            }
         }
-        Err(err) => return Err(err),
+        ReviewCommands::List {
+            cwd,
+            all_repos,
+            json,
+        } => {
+            let states = if all_repos {
+                store.list_all()?
+            } else {
+                let repo = vcs::detect_repo(&resolve_cwd(cwd.as_deref())?)?;
+                store.list_for_repo(&repo.root.to_string_lossy())?
+            };
+            if json {
+                let summaries: Vec<_> = states.iter().map(|state| serde_json::json!({
+                    "id": state.id, "name": state.name, "status": state.status,
+                    "branch": state.branch, "scope": state.scope, "repo_root": state.repo_root,
+                    "vcs": state.vcs, "created_at": state.created_at, "updated_at": state.updated_at,
+                    "base_ref": state.base_ref, "commit_ref": state.commit_ref,
+                })).collect();
+                println!("{}", serde_json::to_string_pretty(&summaries)?);
+            } else {
+                for state in &states {
+                    print_review_line(state);
+                }
+            }
+        }
+        ReviewCommands::Show { id, json } => {
+            let state = store.load_by_id(&id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&state)?);
+            } else {
+                print_review_line(&state);
+                if let Some(reference) = state.active_ref() {
+                    println!("Reference: {reference}");
+                }
+                println!("Round {} · {} threads", state.round, state.threads.len());
+                for thread in &state.threads {
+                    println!(
+                        "{}  {}  {}:{}  {}",
+                        thread.id,
+                        thread.status.label(),
+                        thread.anchor.file,
+                        thread.anchor.start_line,
+                        thread.body
+                    );
+                }
+            }
+        }
+        ReviewCommands::Edit { id, name } => {
+            store.mutate(&id, |state| {
+                state.name = Some(name);
+                Ok(())
+            })?;
+            println!("Renamed review {id}.");
+        }
+        ReviewCommands::Complete { id } => set_review_status(&store, &id, ReviewStatus::Completed)?,
+        ReviewCommands::Archive { id } => set_review_status(&store, &id, ReviewStatus::Archived)?,
+        ReviewCommands::Reopen { id } => set_review_status(&store, &id, ReviewStatus::Active)?,
+        ReviewCommands::Delete { id } => {
+            store.delete(&id)?;
+            println!("Deleted review {id}.");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_view(args: ViewArgs) -> Result<()> {
+    let scope = args.scope.map(DiffScope::from);
+    let store = (!args.no_persist).then(Store::new).transpose()?;
+    let (repo, state) = if let (Some(store), Some(id)) = (&store, args.review.as_deref()) {
+        load_review_context(store, args.cwd.as_deref(), Some(id))?
+    } else {
+        let dir = resolve_cwd(args.cwd.as_deref())?;
+        let repo = match vcs::detect_repo(&dir) {
+            Ok(repo) => repo,
+            Err(err) => {
+                let repos = vcs::discover_repos(&dir, 2)?;
+                let chosen = match repos.len() {
+                    0 => return Err(err),
+                    1 => PathBuf::from(&repos[0].path),
+                    _ => match tui::run_repo_picker(&dir, repos)? {
+                        Some(path) => path,
+                        None => return Ok(()),
+                    },
+                };
+                vcs::detect_repo(&chosen)?
+            }
+        };
+        let root = repo.root.to_string_lossy();
+        let state = match &store {
+            Some(store) => {
+                store.load_or_create(&root, repo.vcs, Some(vcs::checkout_branch(&repo)?), scope)?
+            }
+            None => Store::fresh(&root, repo.vcs, scope.unwrap_or_default(), None),
+        };
+        (repo, state)
     };
     let launch = LaunchOptions {
         file: args.file,
         symbol: args.symbol,
         agent_block: args.agent_block,
-        scope: args.scope.map(DiffScope::from),
+        scope,
     };
     tui::run_tui(repo, store, state, launch)
 }
@@ -624,7 +841,7 @@ fn cmd_pick(args: PickArgs) -> Result<()> {
     let repo = vcs::detect_repo(&dir)?;
     let store = Store::new()?;
     let repo_root = repo.root.to_string_lossy().into_owned();
-    let active = store.list_for_repo(&repo_root)?.into_iter().next();
+    let active = store.active_for_repo(&repo_root, Some(&vcs::checkout_branch(&repo)?), None)?;
     let (scope, active_ref, snap) = match &active {
         Some(st) => (
             st.scope,
@@ -916,7 +1133,17 @@ fn cmd_reply(args: ReplyArgs) -> Result<()> {
 
 fn cmd_brief(args: BriefArgs) -> Result<()> {
     let store = Store::new()?;
-    let (_repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
+    let state = if let Some(id) = args.review.as_deref() {
+        store.load_by_id(id)?
+    } else {
+        let repo = vcs::detect_repo(&resolve_cwd(args.cwd.as_deref())?)?;
+        store.load_or_create(
+            &repo.root.to_string_lossy(),
+            repo.vcs,
+            Some(vcs::checkout_branch(&repo)?),
+            None,
+        )?
+    };
     let mut annotations = Vec::with_capacity(args.focus.len() + args.low.len());
     for raw in &args.focus {
         annotations.push(parse_brief_annotation(raw, ReviewSalience::Focus));
@@ -963,6 +1190,9 @@ fn cmd_status(args: StatusArgs) -> Result<()> {
     if args.json {
         let report = StatusReport {
             review_id: state.id.as_str(),
+            name: state.name.as_deref(),
+            branch: state.branch.as_deref(),
+            status: state.status,
             repo_root: &state.repo_root,
             vcs: state.vcs.to_string(),
             scope: state.scope.label(),
@@ -979,8 +1209,10 @@ fn cmd_status(args: StatusArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "Review {} ({} · scope: {} · round {})",
+            "Review {} {} ({} · {} · scope: {} · round {})",
             state.id,
+            state.name.as_deref().unwrap_or("(unnamed)"),
+            state.status,
             state.vcs,
             state.scope.label(),
             state.round
@@ -1061,6 +1293,7 @@ fn main() -> Result<()> {
     match cli.command {
         None => cmd_view(ViewArgs::default()),
         Some(Commands::View(args)) => cmd_view(args),
+        Some(Commands::Review { command }) => cmd_review(command),
         Some(Commands::Pick(args)) => cmd_pick(args),
         Some(Commands::Repos(args)) => cmd_repos(args),
         Some(Commands::Agent { command }) => cmd_agent(command),

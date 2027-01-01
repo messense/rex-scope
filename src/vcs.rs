@@ -79,6 +79,69 @@ pub struct CommitInfo {
     pub relative_time: String,
 }
 
+/// Identify the checkout even for detached Git heads and unbookmarked jj changes.
+pub fn checkout_branch(repo: &RepoContext) -> Result<String> {
+    let raw = match repo.vcs {
+        VcsKind::Git => run_cmd_capture(
+            "git",
+            &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            &repo.root,
+            &[],
+        )
+        .or_else(|_| resolve_commit(repo, "HEAD").map(|id| format!("HEAD@{id}")))?,
+        VcsKind::Jj => run_cmd_capture(
+            "jj",
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                "@",
+                "-T",
+                "if(local_bookmarks, local_bookmarks, change_id)",
+            ],
+            &repo.root,
+            &[],
+        )?,
+    };
+    Ok(raw.trim().to_owned())
+}
+
+pub fn resolve_commit(repo: &RepoContext, reference: &str) -> Result<String> {
+    if reference.trim().is_empty() || reference.starts_with('-') {
+        bail!("invalid revision: {reference:?}");
+    }
+    let raw = match repo.vcs {
+        VcsKind::Git => run_cmd_capture(
+            "git",
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{reference}^{{commit}}"),
+            ],
+            &repo.root,
+            &[],
+        )?,
+        VcsKind::Jj => run_cmd_capture(
+            "jj",
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                reference,
+                "-T",
+                r#"commit_id ++ "\n""#,
+            ],
+            &repo.root,
+            &[],
+        )?,
+    };
+    if raw.trim().lines().count() != 1 {
+        bail!("expected exactly one commit for {reference:?}");
+    }
+    Ok(raw.trim().to_owned())
+}
+
 /// Lists local and remote branches (or Jujutsu bookmarks) for the repository.
 pub fn list_branches(repo: &RepoContext) -> Result<Vec<BranchInfo>> {
     match repo.vcs {
@@ -1496,7 +1559,12 @@ deleted file mode 100644
         fs::write(root.join(path), "working\n").unwrap();
         let storage = TempDir::new().unwrap();
         let mut state = Store::with_root(storage.path().into())
-            .load_or_create(&root.to_string_lossy(), VcsKind::Git, DiffScope::Uncommitted)
+            .load_or_create(
+                &root.to_string_lossy(),
+                VcsKind::Git,
+                None,
+                Some(DiffScope::Uncommitted),
+            )
             .unwrap();
         state.snapshots.push(RoundSnapshot { round: 1, ref_id: snap.clone(), created_at: 1 });
         state.base_ref = Some("main".into());
