@@ -500,6 +500,25 @@ fn load_git_diffs(
             append_git_untracked(repo, &mut diffs)?;
             Ok(diffs)
         }
+        DiffScope::LastCommit => {
+            if !git_has_head(&repo.root) {
+                return Ok(Vec::new());
+            }
+            let raw = run_cmd_capture(
+                "git",
+                &[
+                    "show",
+                    "--format=",
+                    "--find-renames",
+                    "--no-color",
+                    "-U3",
+                    "HEAD",
+                ],
+                &repo.root,
+                &[],
+            )?;
+            Ok(parse_unified_diff(&raw))
+        }
         DiffScope::LastTurn | DiffScope::Interdiff => {
             let Some(snap) = snapshot_ref else {
                 return if scope == DiffScope::Interdiff {
@@ -634,6 +653,9 @@ fn load_jj_diffs(
             } else {
                 run_cmd_capture("jj", &["diff", "--git"], &repo.root, &[])?
             }
+        }
+        DiffScope::LastCommit => {
+            run_cmd_capture("jj", &["diff", "--git", "-r", "@-"], &repo.root, &[])?
         }
         DiffScope::LastTurn | DiffScope::Interdiff => {
             let Some(snap) = snapshot_ref else {

@@ -62,6 +62,8 @@ enum Commands {
 enum ScopeArg {
     Uncommitted,
     Branch,
+    #[value(name = "last-commit")]
+    LastCommit,
     #[value(name = "last-turn")]
     LastTurn,
     Interdiff,
@@ -72,6 +74,7 @@ impl From<ScopeArg> for DiffScope {
         match value {
             ScopeArg::Uncommitted => DiffScope::Uncommitted,
             ScopeArg::Branch => DiffScope::Branch,
+            ScopeArg::LastCommit => DiffScope::LastCommit,
             ScopeArg::LastTurn => DiffScope::LastTurn,
             ScopeArg::Interdiff => DiffScope::Interdiff,
         }
@@ -608,7 +611,18 @@ fn cmd_pick(args: PickArgs) -> Result<()> {
         None => (DiffScope::Uncommitted, None, None),
     };
 
-    let diffs = vcs::load_diffs(&repo, scope, base_ref, snap)?;
+    let mut diffs = vcs::load_diffs(&repo, scope, base_ref, snap)?;
+    if diffs.is_empty() && scope == DiffScope::Uncommitted {
+        let branch_diffs = vcs::load_diffs(&repo, DiffScope::Branch, base_ref, None)?;
+        if !branch_diffs.is_empty() {
+            diffs = branch_diffs;
+        } else {
+            let commit_diffs = vcs::load_diffs(&repo, DiffScope::LastCommit, None, None)?;
+            if !commit_diffs.is_empty() {
+                diffs = commit_diffs;
+            }
+        }
+    }
     let items = build_pick_items(&diffs);
 
     if args.json {

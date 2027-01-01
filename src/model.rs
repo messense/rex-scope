@@ -62,6 +62,7 @@ pub enum DiffScope {
     #[default]
     Uncommitted,
     Branch,
+    LastCommit,
     LastTurn,
     Interdiff,
 }
@@ -71,6 +72,7 @@ impl DiffScope {
         match self {
             Self::Uncommitted => "uncommitted",
             Self::Branch => "branch",
+            Self::LastCommit => "last-commit",
             Self::LastTurn => "last-turn",
             Self::Interdiff => "interdiff",
         }
@@ -79,7 +81,8 @@ impl DiffScope {
     pub fn next(self, has_interdiff: bool) -> Self {
         match self {
             Self::Uncommitted => Self::Branch,
-            Self::Branch => Self::LastTurn,
+            Self::Branch => Self::LastCommit,
+            Self::LastCommit => Self::LastTurn,
             Self::LastTurn => {
                 if has_interdiff {
                     Self::Interdiff

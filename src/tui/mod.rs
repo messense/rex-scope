@@ -1775,10 +1775,35 @@ pub fn run_tui(
     }
 
     let snapshot_ref = state.latest_snapshot().map(|s| s.ref_id.as_str());
-    let diffs = vcs::load_diffs(&repo, state.scope, state.base_ref.as_deref(), snapshot_ref)?;
+    let mut diffs = vcs::load_diffs(&repo, state.scope, state.base_ref.as_deref(), snapshot_ref)?;
+    let mut fallback_notice: Option<String> = None;
+
+    if launch.scope.is_none() && state.scope == DiffScope::Uncommitted && diffs.is_empty() {
+        let branch_diffs =
+            vcs::load_diffs(&repo, DiffScope::Branch, state.base_ref.as_deref(), None)?;
+        if !branch_diffs.is_empty() {
+            state.scope = DiffScope::Branch;
+            diffs = branch_diffs;
+            fallback_notice = Some(
+                "Working tree clean — showing branch diff (press v to switch scope)".to_string(),
+            );
+        } else {
+            let commit_diffs = vcs::load_diffs(&repo, DiffScope::LastCommit, None, None)?;
+            if !commit_diffs.is_empty() {
+                state.scope = DiffScope::LastCommit;
+                diffs = commit_diffs;
+                fallback_notice = Some(
+                    "Working tree clean — showing last commit (press v to switch scope)".to_string(),
+                );
+            }
+        }
+    }
 
     let (init_cols, _) = crossterm::terminal::size().unwrap_or((100, 30));
     let mut app = App::new(repo.clone(), store, state, diffs, rex, init_cols, &launch);
+    if let Some(msg) = fallback_notice {
+        app.status_message = Some(msg);
+    }
 
     let osc7577_token = std::env::var("OSC7577_TOKEN")
         .ok()

@@ -104,8 +104,14 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     if let Some(ref block_id) = app.state.rex.agent_block_id {
+        let short = block_id
+            .rsplit('-')
+            .next()
+            .filter(|s| s.len() >= 8)
+            .map(|s| &s[s.len() - 8..])
+            .unwrap_or(block_id.as_str());
         spans.push(Span::styled(
-            format!(" · agent:{block_id}"),
+            format!(" · agent:{short}"),
             Style::default().fg(Color::Green),
         ));
     }
