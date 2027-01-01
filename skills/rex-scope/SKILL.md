@@ -81,3 +81,23 @@ rex-scope brief \
 Salience flags:
 - `--focus "file[:symbol]:reason"` — highlight core behavioral, architectural, or risky changes and explain why they need close human review.
 - `--low "file:reason"` — soften mechanical refactor ripples (like caller updates or plumbing) so the reviewer can skim them quickly without marking them reviewed automatically.
+
+## 6. Explain a change at its source
+
+For a saved review, get the exact symbol IDs and hunk numbers before writing notes. The outline omits patch bodies.
+
+```sh
+rex-scope review outline --review "$id" --json
+rex-scope note list --review "$id" --json
+```
+
+Use the Brief for the overall plan. To guide a reviewer across related files, pass `--walkthrough steps.json` in place of repeated `--step` flags. Each array entry contains `file`, optional `symbol`, optional `group`, and `note`. Order the steps by the path the reviewer should follow. Adjacent steps with the same group share a heading.
+
+Add inline notes sparingly for non-obvious decisions, risks, trade-offs or verification results. Cite the actual check and outcome when describing verification. Use a thread reply for feedback the reviewer already sent.
+
+```sh
+rex-scope note add --review "$id" --file src/main.rs --symbol main --kind rationale -m "Explain the decision here."
+rex-scope note import --review "$id" notes.json
+```
+
+Batch input is a JSON array of objects with `file`, `message` and optional `kind` (`rationale`, `trade-off`, `risk`, `verification`). Target one `symbol`, a one-based `hunk`, or a `line` with optional `end_line` within one hunk. Use the new side except for deletion-only hunks. Omit the target for a whole-file note. Leave dismissals and review marks to the reviewer.

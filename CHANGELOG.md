@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add inline agent notes, a patch-free review outline and grouped walkthroughs.
+- Compare request snapshots with the checkout and inspect changes alongside thread replies.
+- Navigate unreviewed symbols, hide reviewed files, filter paths, expand context incrementally and revisit jumps.
+- Look up GitHub pull requests by number or URL. Read historical Git symbols and context from the selected revision.
 - Fold individual hunks with Enter or click their headers. Use Z or click the file title to fold or expand the file.
 - Write comments inline below the selected code. Use Backspace or Left Arrow to go back while navigating.
 - Explore All Files, search the worktree, preview Markdown and switch Git worktrees or initialized submodules.

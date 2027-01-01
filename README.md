@@ -94,7 +94,11 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 - **File rail and importance grouping.** Core source files appear ahead of tests and configuration, while lockfiles, snapshots, and generated assets stay under a muted group (`M` toggles visibility). Narrow desktop panes (`< 96` columns) collapse the file rail into a clickable `[Files z]` toggle.
 - **Tree-sitter symbols and highlighting.** Browse declarations in Bash, C, C++, C#, CUDA (`.cu`, `.cuh`), Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript, TSX, and Zig. For configuration files, navigate HCL blocks and attributes (`.hcl`, `.tf`, `.tfvars`, `.tofu`, `.tofuvars`), TOML tables and arrays of tables, YAML mapping keys, and JSON object keys. Markdown uses heading navigation. Other text files use fallback highlighting.
 - **Diff scopes.** Press `v` to open the scope menu, `B` to compare with a branch, `C` to pick a commit, or `Shift+Tab` to cycle scopes (`uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff`).
-- **Reviewed progress.** Press `Space` to toggle hunk-hashed reviewed marks on a symbol, file, or folder, or `V` to toggle the active file. Marks invalidate automatically when the underlying diff hunk changes.
+- **Reviewed progress.** Press `Space` to toggle content-based review marks on a symbol, file, or folder, or `V` to toggle the active file. Changed content invalidates its mark.
+- **Review navigation.** Use `g]` and `g[` to move between unreviewed symbols and files with no changed symbols. Press `gA` to toggle automatic advance after marking an item. `gU` hides reviewed files while keeping unresolved discussions accessible. Progress always counts the whole review.
+- **Path filters.** Type `g/` and enter space-separated, case-sensitive path fragments. For example, `src/ tests/ !generated` keeps paths containing either positive term and excludes generated paths. `Enter` applies, `Esc` cancels and `Ctrl+U` clears the input. Filters apply to the Changes rail and file navigation. Quick Open still reaches the whole repository.
+- **Context.** On an unchanged gap, `e` reveals up to ten more lines. `Enter` or a click expands the whole gap. `E` toggles all context.
+- **Jump history.** Use `gb` / `gF` or `Alt+Left` / `Alt+Right` to revisit locations across searches, definitions, notes and walkthroughs. History remembers the view, layout, symbol, cursor position and horizontal offset.
 
 ### Explore the checkout
 
@@ -109,6 +113,8 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 
 Install [GitHub CLI](https://cli.github.com/) and authenticate with `gh auth login` or `gh auth login --hostname github.example.com`. Press `P` to load the current branch’s PR. The lookup runs on demand. It uses the checkout’s authenticated remotes and ignores `GH_REPO`. Inline comments come from the PR’s base repository, including when the branch lives in a fork.
 
+Inside `P`, press `/` to enter a PR number, `#42` or an HTTPS pull request URL. Press `Enter` with an empty input to return to the current branch. URL lookup supports GitHub.com and the checkout’s verified Enterprise host. Cross-repository links are readable with local jumps disabled. Refresh keeps the selected PR.
+
 Use `n` and `N` to select an inline comment, then `Enter` to jump to its location in the current review. Old or outdated lines may have moved. Press `Ctrl+T` to go back, `r` to refresh the PR, `o` to open it in your browser or `Esc` to close the panel. The panel is read-only. Sending local drafts targets your agent.
 
 ### Agent collaboration
@@ -120,6 +126,44 @@ Use `n` and `N` to select an inline comment, then `Enter` to jump to its locatio
 - **Read-only vs. actionable threads.** `explain` and `question` threads instruct the agent to answer without editing files (`--status explained` or `--status needs_human`). `fix`, `suggestion`, and `nit` threads allow code changes (`--status addressed`). Only the human reviewer resolves threads (`a`) or applies suggestions locally (`A`).
 - **Multi-line anchors and re-anchoring.** Hold `Shift+Up`/`Shift+Down` (or `J`), or click and drag the line-number gutter, to anchor a thread to a line range. When the file changes on disk, `rex-scope` recomputes drift and re-anchors threads by symbol and snippet.
 - **Agent Review Brief.** Agents can attach a Markdown walkthrough using `rex-scope brief`. Toggle the expanded Brief with `b`, scroll with `Alt+Up`/`Alt+Down` or the mouse wheel, and jump to steps with `1` through `9` or by clicking. Filter the file list to `Focus` items with `I`.
+
+### Follow an agent walkthrough
+
+Use `gw` and `gW` to follow Brief steps forward and backward, including steps past nine. Press `b` to see the full list. A walkthrough can group several files and symbols under one topic. You can explore another location and return with `gb`.
+
+An agent can read the review outline and publish a walkthrough. Use the review ID from `review list` and the exact symbol IDs from the outline.
+
+```sh
+rex-scope review outline --review "$id" --json
+rex-scope brief --review "$id" --summary "Review the launch path" --walkthrough steps.json
+```
+
+Each entry in `steps.json` needs a repo-relative file and a note. Group and symbol are optional.
+
+```json
+[
+  {"group":"Startup","file":"src/main.rs","symbol":"main","note":"Follow command dispatch."},
+  {"group":"Startup","file":"src/tui/mod.rs","note":"Check how the review resumes."}
+]
+```
+
+### Read agent notes
+
+A diamond beside a symbol indicates an annotation. Press `ga` to show or hide inline notes, or use `gn` / `gN` to jump directly between them. Click a note to focus it. On the anchored row, use `PgUp` / `PgDn` to scroll longer text, `gq` to start a question quoting the note, or `gx` to dismiss the note. Outdated notes appear at the top of the file. Select current code before asking about it. Notes are hidden initially and do not affect review progress, pending threads or the outgoing review.
+
+```sh
+rex-scope note add --review "$id" --file src/main.rs --symbol main --kind rationale -m "Keep command routing in one place."
+rex-scope note list --review "$id" --json
+rex-scope note import --review "$id" notes.json
+```
+
+Import accepts a JSON array or reads stdin when the file is omitted. Each object has `file`, `message`, an optional `kind` (`rationale`, `risk`, `trade-off` or `verification`), and one optional target. Choose `symbol`, a one-based `hunk`, or `line` with an optional inclusive `end_line` in the same hunk. Use new-side lines except for deletion-only hunks. Omit the target for a file note. A batch is validated before saving. Repeating the same note preserves its dismissal.
+
+### Re-review changes after a request
+
+Press `gR` to compare a request snapshot with the **current checkout** while keeping the active diff scope intact. This includes changes made by anyone since the snapshot. Press `[` / `]` to switch rounds and `r` to refresh. The panel lists thread outcomes, changed files, previously reviewed symbols that changed or disappeared, and new symbols. Older snapshots without saved review marks show an unavailable recheck count.
+
+Select a thread and press `Enter` to see the request, latest agent reply and matching changes. If no hunk matches, the panel labels the fallback to the whole file. Use `t` to jump to the thread or source in the review. `Esc` or `Backspace` returns to the list, then closes the panel.
 
 ### Search, LSP, Rex viewer, and `$EDITOR`
 
@@ -149,6 +193,8 @@ Use `n` and `N` to select an inline comment, then `Enter` to jump to its locatio
 | Diff display | `\|`, `e`, `E`, `u`, `[` / `]`, `z`, `M` | Unified or Split, expand gap or all context, unchanged symbols, previous or next visible file in rail order, toggle rail, toggle muted files |
 | Long lines | `w`, `H` / `L`, `0` | Toggle wrap, pan or scroll within an oversized wrapped line, reset |
 | Explore | `4`, `Ctrl+G`, `Ctrl+F`, `:`, `(` / `)`, `m`, `W`, `D`, `P` | All Files, worktree search, find in file, go to line, jump hunks, Markdown, checkouts, diff editor, PR |
+| Review navigation | `g]` / `g[`, `gA`, `gU`, `g/`, `gb` / `gF` | Unreviewed items, auto-advance, hide reviewed, filter paths, history |
+| Guidance | `gw` / `gW`, `ga`, `gn` / `gN`, `gq`, `gx`, `gR` | Walkthrough, show notes, navigate notes, ask, dismiss, re-review |
 | Drafts | `gf`, `d` then `e` or `D`, `U`, `p`, `y` | File comment, edit or delete draft, recover, preview, copy |
 | Selection | `Shift+Up` / `Shift+Down`, `J`, `Esc` | Extend or clear multi-line range |
 | Search and scopes | `Ctrl+P`, `/`, `}` / `{`, `v`, `B`, `C`, `Shift+Tab` | Quick Open, content search, next or previous match, scope menu, branch, commit, cycle scope |
