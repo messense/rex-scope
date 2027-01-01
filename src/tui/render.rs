@@ -1,12 +1,15 @@
-use crate::highlight::{self, StyledSpan, TokenKind};
+use crate::highlight::{self, StyledSpan};
+use crate::lsp::HoverInfo;
 use crate::model::{
-    DiffLineKind, FileDiff, ReplyAuthor, ReviewBrief, ReviewThread, SymbolChange, ThreadIntent,
-    ThreadStatus, review_key,
+    DiffLineKind, FileDiff, ReplyAuthor, ReviewBrief, ReviewSalience, ReviewThread, SymbolChange,
+    ThreadIntent, ThreadStatus, review_key,
 };
+use crate::rex::{AgentActivity, AgentPane};
+use crate::theme::Theme;
 use crate::tui::{
-    App, ClickTarget, ComposerField, ComposerMode, ComposerState, DiffLayout, DiffRow, Focus,
-    NARROW_WIDTH_THRESHOLD, Overlay, RailEntry, ScopeMenuItem, SplitRow, SplitSide, SymbolTreeRow,
-    ViewMode,
+    App, ClickTarget, ComposerField, ComposerMode, ComposerState, ContentMatch, DiffLayout,
+    DiffRow, FileSearchHit, Focus, NARROW_WIDTH_THRESHOLD, Overlay, QuickSearchState, RailEntry,
+    ScopeMenuItem, SearchMode, SplitRow, SplitSide, SymbolTreeRow, ViewMode,
 };
 use crate::vcs::{BranchInfo, CommitInfo};
 use ratatui::Frame;
@@ -14,18 +17,74 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 
-// Subtle true-color RGB backgrounds for readable syntax-highlighted diffs on dark Rex themes.
-const ADD_BG: Color = Color::Rgb(20, 44, 32);
-const ADD_EMPH_BG: Color = Color::Rgb(36, 86, 58);
-const ADD_SEL_BG: Color = Color::Rgb(28, 64, 48);
+fn opt_bg(color: Color) -> Option<Color> {
+    (color != Color::Reset).then_some(color)
+}
 
-const DEL_BG: Color = Color::Rgb(54, 24, 30);
-const DEL_EMPH_BG: Color = Color::Rgb(102, 38, 48);
-const DEL_SEL_BG: Color = Color::Rgb(76, 36, 46);
+fn with_opt_bg(style: Style, bg: Option<Color>) -> Style {
+    match bg {
+        Some(c) => style.bg(c),
+        None => style,
+    }
+}
 
-const CTX_SEL_BG: Color = Color::Rgb(38, 52, 76);
+fn chip_accent_style(t: &Theme) -> Style {
+    let bg = opt_bg(t.accent_soft_bg).unwrap_or(t.selected_bg);
+    let fg = if opt_bg(t.accent_soft_bg).is_some() {
+        t.accent
+    } else {
+        t.selected_fg
+    };
+    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+}
+
+fn chip_thread_style(t: &Theme) -> Style {
+    let bg = opt_bg(t.thread_bg).unwrap_or(t.selected_bg);
+    let fg = if opt_bg(t.thread_bg).is_some() {
+        t.thread_fg
+    } else {
+        t.selected_fg
+    };
+    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+}
+
+fn chip_primary_style(t: &Theme) -> Style {
+    Style::default()
+        .fg(t.selected_fg)
+        .bg(t.selected_bg)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn chip_positive_style(t: &Theme) -> Style {
+    let bg = opt_bg(t.added_bg).unwrap_or(t.selected_bg);
+    let fg = if opt_bg(t.added_bg).is_some() {
+        t.added_fg
+    } else {
+        t.selected_fg
+    };
+    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+}
+
+fn list_selection_style(t: &Theme, selected: bool, focused: bool) -> Style {
+    if selected && focused {
+        Style::default()
+            .bg(t.selected_bg)
+            .fg(t.selected_fg)
+            .add_modifier(Modifier::BOLD)
+    } else if selected {
+        Style::default().bg(t.selected_unfocused_bg).fg(t.text)
+    } else {
+        Style::default().fg(t.text)
+    }
+}
+
+fn modal_block_style(t: &Theme) -> Style {
+    with_opt_bg(Style::default().fg(t.text), opt_bg(t.surface_bg))
+}
 
 pub fn draw(frame: &mut Frame<'_>, app: &App) {
     app.hit_map.borrow_mut().clear();
@@ -69,6 +128,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             filter,
             commits,
         } => draw_commit_picker_overlay(frame, area, app, *selected, filter, commits),
+        Overlay::QuickSearch(qs) => draw_quick_search_overlay(frame, area, app, qs),
+        Overlay::AgentPicker { selected, panes } => {
+            draw_agent_picker_overlay(frame, area, app, *selected, panes);
+        }
+        Overlay::LspHover { info, selected_ref } => {
+            draw_lsp_hover_overlay(frame, area, app, info, *selected_ref);
+        }
     }
 }
 
@@ -95,32 +161,23 @@ fn push_header_span(
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let t = &app.theme;
     let (reviewed, total, pct) = app.review_progress();
     let open_threads = app
         .state
         .threads
         .iter()
-        .filter(|t| t.status != ThreadStatus::Resolved)
+        .filter(|tr| tr.status != ThreadStatus::Resolved)
         .count();
+    let pending_drafts = app.pending_send_count();
     let rail_visible = app.is_rail_visible(area.width);
     let scope_pill = format!("[{}]", app.scope_pill_label());
 
+    let bar_style = with_opt_bg(Style::default().fg(t.text), opt_bg(t.surface_bg));
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut x = area.x;
 
-    push_header_span(
-        &mut spans,
-        &mut x,
-        area,
-        " rex-scope ".into(),
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-        app,
-        None,
-    );
-    push_header_span(&mut spans, &mut x, area, " ".into(), Style::default(), app, None);
+    push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
     if !rail_visible {
         let file_label = app
@@ -137,7 +194,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             &mut x,
             area,
             file_label.to_string(),
-            Style::default().add_modifier(Modifier::BOLD),
+            bar_style.add_modifier(Modifier::BOLD),
             app,
             None,
         );
@@ -146,11 +203,11 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             &mut x,
             area,
             file_pos,
-            Style::default().fg(Color::DarkGray),
+            bar_style.fg(t.text_muted),
             app,
             None,
         );
-        push_header_span(&mut spans, &mut x, area, " ".into(), Style::default(), app, None);
+        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
         if matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
             && app.is_split_degraded(area.width)
@@ -160,13 +217,11 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 &mut x,
                 area,
                 "[Split→Unified]".into(),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+                bar_style.fg(t.changed_fg).add_modifier(Modifier::BOLD),
                 app,
                 Some(ClickTarget::ToggleDiffLayout),
             );
-            push_header_span(&mut spans, &mut x, area, " ".into(), Style::default(), app, None);
+            push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
         }
 
         push_header_span(
@@ -174,11 +229,11 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             &mut x,
             area,
             scope_pill,
-            Style::default().fg(Color::Yellow),
+            bar_style.fg(t.changed_fg),
             app,
             Some(ClickTarget::OpenScopeMenu),
         );
-        push_header_span(&mut spans, &mut x, area, " ".into(), Style::default(), app, None);
+        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
         let next_view = match app.view_mode {
             ViewMode::SymbolTree => ViewMode::FullFileDiff,
@@ -189,7 +244,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             &mut x,
             area,
             format!("[{}]", app.view_mode.label()),
-            Style::default().fg(Color::Cyan),
+            bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
             app,
             Some(ClickTarget::SetView(next_view)),
         );
@@ -198,28 +253,37 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             &mut x,
             area,
             format!(" {reviewed}/{total}"),
-            Style::default().fg(Color::DarkGray),
+            bar_style.fg(t.text_dim),
             app,
             None,
         );
-        if open_threads > 0 {
+        if pending_drafts > 0 {
+            push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+            push_header_span(
+                &mut spans,
+                &mut x,
+                area,
+                format!("[{pending_drafts} drafts · Send All]"),
+                chip_thread_style(t),
+                app,
+                Some(ClickTarget::SendAllPending),
+            );
+        } else if open_threads > 0 {
             push_header_span(
                 &mut spans,
                 &mut x,
                 area,
                 format!(" {open_threads}T"),
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
+                bar_style.fg(t.thread_fg).add_modifier(Modifier::BOLD),
                 app,
                 Some(ClickTarget::OpenThreadsOverlay),
             );
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(bar_style), area);
         return;
     }
 
-    // Wide / rail-visible header with interactive view tabs.
+    // Wide / rail-visible header starting cleanly with interactive view tabs.
     if area.width >= 96 {
         let tabs = [
             (ViewMode::SymbolTree, "1:Symbols"),
@@ -228,7 +292,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ];
         for (i, (mode, label)) in tabs.into_iter().enumerate() {
             if i > 0 {
-                push_header_span(&mut spans, &mut x, area, " ".into(), Style::default(), app, None);
+                push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
             }
             let active = app.view_mode == mode;
             let text = if active {
@@ -237,11 +301,9 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 label.to_string()
             };
             let style = if active {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                bar_style.fg(t.accent).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::DarkGray)
+                bar_style.fg(t.text_muted)
             };
             push_header_span(
                 &mut spans,
@@ -259,9 +321,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             &mut x,
             area,
             format!("[{}]", app.view_mode.label()),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
             app,
             Some(ClickTarget::SetView(match app.view_mode {
                 ViewMode::SymbolTree => ViewMode::FullFileDiff,
@@ -270,31 +330,27 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
     }
 
-    push_header_span(&mut spans, &mut x, area, " ".into(), Style::default(), app, None);
+    push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
     // Contextual pill: [Changed|All u] in Symbols, or [Unified|Split |] / [Split→Unified] in Diff.
     match app.view_mode {
         ViewMode::SymbolTree => {
             let pill_start = x;
             let changed_style = if !app.show_unchanged_symbols {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
+                bar_style.fg(t.added_fg).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::DarkGray)
+                bar_style.fg(t.text_muted)
             };
             let all_style = if app.show_unchanged_symbols {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
+                bar_style.fg(t.added_fg).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::DarkGray)
+                bar_style.fg(t.text_muted)
             };
-            push_header_span(&mut spans, &mut x, area, "[".into(), Style::default().fg(Color::DarkGray), app, None);
+            push_header_span(&mut spans, &mut x, area, "[".into(), bar_style.fg(t.text_muted), app, None);
             push_header_span(&mut spans, &mut x, area, "Changed".into(), changed_style, app, None);
-            push_header_span(&mut spans, &mut x, area, "|".into(), Style::default().fg(Color::DarkGray), app, None);
+            push_header_span(&mut spans, &mut x, area, "|".into(), bar_style.fg(t.text_muted), app, None);
             push_header_span(&mut spans, &mut x, area, "All".into(), all_style, app, None);
-            push_header_span(&mut spans, &mut x, area, " u]".into(), Style::default().fg(Color::DarkGray), app, None);
+            push_header_span(&mut spans, &mut x, area, " u]".into(), bar_style.fg(t.text_muted), app, None);
             let w = x.saturating_sub(pill_start);
             app.hit_map.borrow_mut().push(
                 Rect::new(pill_start, area.y, w, 1),
@@ -308,33 +364,27 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     &mut x,
                     area,
                     "[Split→Unified]".into(),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
+                    bar_style.fg(t.changed_fg).add_modifier(Modifier::BOLD),
                     app,
                     Some(ClickTarget::ToggleDiffLayout),
                 );
             } else {
                 let pill_start = x;
                 let uni_style = if app.diff_layout == DiffLayout::Unified {
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD)
+                    bar_style.fg(t.added_fg).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    bar_style.fg(t.text_muted)
                 };
                 let spl_style = if app.diff_layout == DiffLayout::Split {
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD)
+                    bar_style.fg(t.added_fg).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    bar_style.fg(t.text_muted)
                 };
-                push_header_span(&mut spans, &mut x, area, "[".into(), Style::default().fg(Color::DarkGray), app, None);
+                push_header_span(&mut spans, &mut x, area, "[".into(), bar_style.fg(t.text_muted), app, None);
                 push_header_span(&mut spans, &mut x, area, "Unified".into(), uni_style, app, None);
-                push_header_span(&mut spans, &mut x, area, "|".into(), Style::default().fg(Color::DarkGray), app, None);
+                push_header_span(&mut spans, &mut x, area, "|".into(), bar_style.fg(t.text_muted), app, None);
                 push_header_span(&mut spans, &mut x, area, "Split".into(), spl_style, app, None);
-                push_header_span(&mut spans, &mut x, area, " |]".into(), Style::default().fg(Color::DarkGray), app, None);
+                push_header_span(&mut spans, &mut x, area, " |]".into(), bar_style.fg(t.text_muted), app, None);
                 let w = x.saturating_sub(pill_start);
                 app.hit_map.borrow_mut().push(
                     Rect::new(pill_start, area.y, w, 1),
@@ -344,17 +394,43 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
     }
 
-    push_header_span(&mut spans, &mut x, area, " ".into(), Style::default(), app, None);
+    push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
     push_header_span(
         &mut spans,
         &mut x,
         area,
         scope_pill,
-        Style::default().fg(Color::Yellow),
+        bar_style.fg(t.changed_fg),
         app,
         Some(ClickTarget::OpenScopeMenu),
     );
-    push_header_span(&mut spans, &mut x, area, " ".into(), Style::default(), app, None);
+
+    if app.has_focus_items() || app.focus_only {
+        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+        let pill_start = x;
+        let all_st = if !app.focus_only {
+            bar_style.fg(t.text).add_modifier(Modifier::BOLD)
+        } else {
+            bar_style.fg(t.text_muted)
+        };
+        let foc_st = if app.focus_only {
+            bar_style.fg(t.focus_fg).add_modifier(Modifier::BOLD)
+        } else {
+            bar_style.fg(t.text_muted)
+        };
+        push_header_span(&mut spans, &mut x, area, "[".into(), bar_style.fg(t.text_muted), app, None);
+        push_header_span(&mut spans, &mut x, area, "All".into(), all_st, app, None);
+        push_header_span(&mut spans, &mut x, area, "|".into(), bar_style.fg(t.text_muted), app, None);
+        push_header_span(&mut spans, &mut x, area, "Focus".into(), foc_st, app, None);
+        push_header_span(&mut spans, &mut x, area, " I]".into(), bar_style.fg(t.text_muted), app, None);
+        let w = x.saturating_sub(pill_start);
+        app.hit_map.borrow_mut().push(
+            Rect::new(pill_start, area.y, w, 1),
+            ClickTarget::ToggleFocusOnly,
+        );
+    }
+
+    push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
     let focus_label = match app.focus {
         Focus::FileRail => "● Files",
@@ -365,19 +441,22 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         &mut x,
         area,
         focus_label.into(),
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
+        bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
         app,
         Some(ClickTarget::ToggleFocus),
     );
 
+    let progress_text = if area.width >= 136 && pending_drafts == 0 {
+        format!(" R{} {reviewed}/{total} ({pct}%)", app.state.round)
+    } else {
+        format!(" R{} {reviewed}/{total}", app.state.round)
+    };
     push_header_span(
         &mut spans,
         &mut x,
         area,
-        format!(" · R{} {reviewed}/{total} ({pct}%)", app.state.round),
-        Style::default(),
+        progress_text,
+        bar_style.fg(t.text_dim),
         app,
         None,
     );
@@ -387,34 +466,78 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             &mut spans,
             &mut x,
             area,
-            format!(" · {open_threads}T"),
-            Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
+            format!(" {open_threads}T"),
+            bar_style.fg(t.thread_fg).add_modifier(Modifier::BOLD),
             app,
             Some(ClickTarget::OpenThreadsOverlay),
         );
     }
 
-    if let Some(ref block_id) = app.state.rex.agent_block_id {
-        let short = block_id
-            .rsplit('-')
-            .next()
-            .filter(|s| s.len() >= 8)
-            .map(|s| &s[s.len() - 8..])
-            .unwrap_or(block_id.as_str());
+    if pending_drafts > 0 {
+        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+        let label = if pending_drafts == 1 {
+            "[1 draft · Send All]".to_string()
+        } else {
+            format!("[{pending_drafts} drafts · Send All]")
+        };
         push_header_span(
             &mut spans,
             &mut x,
             area,
-            format!(" · agent:{short}"),
-            Style::default().fg(Color::Green),
+            label,
+            chip_thread_style(t),
             app,
-            None,
+            Some(ClickTarget::SendAllPending),
         );
     }
 
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let remain = area.x.saturating_add(area.width).saturating_sub(x) as usize;
+    if let Some(agent_display) = app.linked_agent_display() {
+        // Reserve 9 chars for " · agent:" prefix and fit cleanly inside the remaining header width.
+        if remain > 12 {
+            let max_name = remain.saturating_sub(9).min(34);
+            let truncated = truncate_ellipsis(&agent_display, max_name);
+            push_header_span(
+                &mut spans,
+                &mut x,
+                area,
+                " · ".into(),
+                bar_style.fg(t.text_muted),
+                app,
+                None,
+            );
+            push_header_span(
+                &mut spans,
+                &mut x,
+                area,
+                format!("agent:{truncated}"),
+                bar_style.fg(t.added_fg),
+                app,
+                Some(ClickTarget::OpenAgentPicker),
+            );
+        }
+    } else if area.width >= 96 && remain >= 17 {
+        push_header_span(
+            &mut spans,
+            &mut x,
+            area,
+            " · ".into(),
+            bar_style.fg(t.text_muted),
+            app,
+            None,
+        );
+        push_header_span(
+            &mut spans,
+            &mut x,
+            area,
+            "agent:pick [@]".into(),
+            bar_style.fg(t.text_muted),
+            app,
+            Some(ClickTarget::OpenAgentPicker),
+        );
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar_style), area);
 }
 
 fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
@@ -433,26 +556,38 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
 }
 
 fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let t = &app.theme;
     app.hit_map.borrow_mut().rail_area = Some(area);
 
     let focused = app.focus == Focus::FileRail;
     let border_style = if focused {
-        Style::default().fg(Color::Cyan)
+        Style::default().fg(t.border_active)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(t.border_inactive)
+    };
+    let rail_title = if app.focus_only {
+        format!(" Files ({}) [Focus] ", app.diffs.len())
+    } else {
+        format!(" Files ({}) ", app.diffs.len())
     };
     let block = Block::default()
-        .title(format!(" Files ({}) ", app.diffs.len()))
+        .title(rail_title)
         .borders(Borders::ALL)
-        .border_style(border_style);
+        .border_style(border_style)
+        .style(Style::default().fg(t.text).bg(t.canvas_bg));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let entries = app.rail_entries();
     if entries.is_empty() {
+        let msg = if app.focus_only {
+            " No Focus files (I: all)"
+        } else {
+            " No changed files"
+        };
         frame.render_widget(
-            Paragraph::new(" No changed files").style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(msg).style(Style::default().fg(t.text_muted)),
             inner,
         );
         return;
@@ -474,16 +609,7 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let row_y = inner.y.saturating_add(vis_idx as u16);
         let row_rect = Rect::new(inner.x, row_y, inner.width, 1);
         let selected = entry_idx == app.rail_index;
-        let row_style = if selected && focused {
-            Style::default()
-                .bg(Color::Blue)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else if selected {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
+        let row_style = list_selection_style(t, selected, focused);
 
         match entry {
             RailEntry::MutedHeader(count) => {
@@ -495,7 +621,7 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     ListItem::new(Line::from(vec![Span::styled(
                         format!(" {caret} Muted ({count}) [M]"),
                         Style::default()
-                            .fg(Color::DarkGray)
+                            .fg(t.text_muted)
                             .add_modifier(Modifier::ITALIC),
                     )]))
                     .style(row_style),
@@ -523,17 +649,17 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 let caret = if *collapsed { "▸" } else { "▾" };
                 let all_done = *total_count > 0 && reviewed_count == total_count;
                 let (rev_icon, rev_style) = if all_done {
-                    ("✓", Style::default().fg(Color::Green))
+                    ("✓", Style::default().fg(t.added_fg))
                 } else {
-                    ("○", Style::default().fg(Color::DarkGray))
+                    ("○", Style::default().fg(t.text_muted))
                 };
 
                 let mut stat_parts: Vec<(String, Style)> = Vec::new();
                 if *added > 0 {
-                    stat_parts.push((format!("+{added}"), Style::default().fg(Color::Green)));
+                    stat_parts.push((format!("+{added}"), Style::default().fg(t.added_fg)));
                 }
                 if *deleted > 0 {
-                    stat_parts.push((format!("-{deleted}"), Style::default().fg(Color::Red)));
+                    stat_parts.push((format!("-{deleted}"), Style::default().fg(t.deleted_fg)));
                 }
 
                 let right_len = stat_parts_width(&stat_parts);
@@ -549,14 +675,14 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
                 let mut spans = vec![
                     Span::raw(format!(" {indent}")),
-                    Span::styled(caret, Style::default().fg(Color::Cyan)),
+                    Span::styled(caret, Style::default().fg(t.accent)),
                     Span::raw(" "),
                     Span::styled(rev_icon, rev_style),
                     Span::raw(" "),
                     Span::styled(
                         display_label,
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(t.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(" ".repeat(pad)),
@@ -573,35 +699,44 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 let file = &app.diffs[*file_idx];
                 let indent = "  ".repeat(*depth);
                 let (rev_icon, rev_style) = if app.is_file_reviewed(file) {
-                    ("✓", Style::default().fg(Color::Green))
+                    ("✓", Style::default().fg(t.added_fg))
                 } else {
-                    ("○", Style::default().fg(Color::DarkGray))
+                    ("○", Style::default().fg(t.text_muted))
                 };
+                let salience = app.file_salience(&file.path).map(|(p, _)| p);
                 let open_t = app
                     .threads_for_file(&file.path)
                     .into_iter()
-                    .filter(|t| t.status != ThreadStatus::Resolved)
+                    .filter(|tr| tr.status != ThreadStatus::Resolved)
                     .count();
 
                 let mut stat_parts: Vec<(String, Style)> = Vec::new();
                 if file.added > 0 {
                     stat_parts.push((
                         format!("+{}", file.added),
-                        Style::default().fg(Color::Green),
+                        Style::default().fg(t.added_fg),
                     ));
                 }
                 if file.deleted > 0 {
-                    stat_parts.push((format!("-{}", file.deleted), Style::default().fg(Color::Red)));
+                    stat_parts.push((
+                        format!("-{}", file.deleted),
+                        Style::default().fg(t.deleted_fg),
+                    ));
                 }
                 if open_t > 0 {
-                    stat_parts.push((format!("[{open_t}T]"), Style::default().fg(Color::Magenta)));
+                    stat_parts.push((
+                        format!("[{open_t}T]"),
+                        Style::default().fg(t.thread_fg),
+                    ));
                 }
 
+                let is_focus = salience == Some(ReviewSalience::Focus);
+                let focus_prefix_w = if is_focus { 2 } else { 0 };
                 let right_len = stat_parts_width(&stat_parts);
                 let min_gap = usize::from(right_len > 0);
-                // Layout: " {indent}{rev_icon} {status} {name}{pad}{stats} "
+                // Layout: " {indent}{rev_icon} {status} [★ ]{name}{pad}{stats} "
                 let indent_w = indent.chars().count();
-                let prefix_w = 1 + indent_w + 1 + 1 + 1 + 1;
+                let prefix_w = 1 + indent_w + 1 + 1 + 1 + 1 + focus_prefix_w;
                 let avail_name = total_w
                     .saturating_sub(prefix_w + right_len + min_gap + 1)
                     .max(3);
@@ -631,15 +766,29 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     }
                 }
 
+                let name_style = match salience {
+                    Some(ReviewSalience::Focus) => Style::default().add_modifier(Modifier::BOLD),
+                    Some(ReviewSalience::Low) if !selected => Style::default().fg(t.text_muted),
+                    _ => Style::default(),
+                };
+
                 let mut spans = vec![
                     Span::raw(format!(" {indent}")),
                     Span::styled(rev_icon, rev_style),
                     Span::raw(" "),
-                    Span::styled(file.status.code(), status_file_style(file)),
+                    Span::styled(file.status.code(), status_file_style(t, file)),
                     Span::raw(" "),
-                    Span::raw(display_name),
-                    Span::raw(" ".repeat(pad)),
                 ];
+                if is_focus {
+                    spans.push(Span::styled(
+                        "★ ",
+                        Style::default()
+                            .fg(t.focus_fg)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                spans.push(Span::styled(display_name, name_style));
+                spans.push(Span::raw(" ".repeat(pad)));
                 push_stat_spans(&mut spans, stat_parts);
                 spans.push(Span::raw(" "));
                 items.push(ListItem::new(Line::from(spans)).style(row_style));
@@ -703,19 +852,27 @@ fn draw_brief_banner(
     brief: &ReviewBrief,
     expanded: bool,
 ) {
+    let t = &app.theme;
     app.hit_map
         .borrow_mut()
         .push(Rect::new(area.x, area.y, area.width, 1), ClickTarget::ToggleBrief);
 
     let title = if expanded {
-        " Agent Review Brief [b: collapse] "
+        if brief.steps.is_empty() {
+            " Agent Review Brief [b: collapse] "
+        } else {
+            " Agent Review Brief [b: collapse · 1-9/click step: jump] "
+        }
     } else {
         " Agent Review Brief [b: expand] "
     };
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_style(Style::default().fg(t.changed_fg))
+        .style(modal_block_style(t));
+    let inner = block.inner(area);
+    let inner_w = inner.width as usize;
 
     let mut lines = Vec::new();
     if !expanded {
@@ -726,61 +883,90 @@ fn draw_brief_banner(
             brief.checks_run.len()
         );
         lines.push(Line::from(vec![
-            Span::styled(&brief.summary, Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(meta, Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                brief.summary.as_str(),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(meta, Style::default().fg(t.text_muted)),
         ]));
-    } else {
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
+
+    // Expanded: deterministic 1 line per item so step click hitboxes align exactly.
+    lines.push(Line::from(Span::styled(
+        truncate_ellipsis(&brief.summary, inner_w.max(8)),
+        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+    )));
+
+    let mut cur_row: u16 = 1;
+    for (i, step) in brief.steps.iter().enumerate() {
+        if cur_row < inner.height {
+            app.hit_map.borrow_mut().push(
+                Rect::new(inner.x, inner.y.saturating_add(cur_row), inner.width, 1),
+                ClickTarget::JumpBriefStep(i),
+            );
+        }
+        let loc = match &step.symbol {
+            Some(sym) => format!("{}:{sym}", step.file),
+            None => step.file.clone(),
+        };
+        let prefix = format!(" {}. ", i + 1);
+        let note_budget = inner_w
+            .saturating_sub(prefix.chars().count() + loc.chars().count() + 3)
+            .max(8);
+        lines.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(loc, Style::default().fg(t.focus_fg)),
+            Span::styled(
+                format!(" — {}", truncate_ellipsis(&step.note, note_budget)),
+                Style::default().fg(t.text),
+            ),
+        ]));
+        cur_row = cur_row.saturating_add(1);
+    }
+
+    if !brief.risks.is_empty() {
         lines.push(Line::from(Span::styled(
-            &brief.summary,
-            Style::default().add_modifier(Modifier::BOLD),
+            " Risks:",
+            Style::default()
+                .fg(t.deleted_fg)
+                .add_modifier(Modifier::BOLD),
         )));
-        for (i, step) in brief.steps.iter().enumerate() {
-            let loc = match &step.symbol {
-                Some(sym) => format!("{}:{sym}", step.file),
-                None => step.file.clone(),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!(" {}. ", i + 1), Style::default().fg(Color::Cyan)),
-                Span::styled(loc, Style::default().fg(Color::Yellow)),
-                Span::raw(format!(" — {}", step.note)),
-            ]));
-        }
-        if !brief.risks.is_empty() {
+        for risk in &brief.risks {
             lines.push(Line::from(Span::styled(
-                " Risks:",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                format!("  ! {}", truncate_ellipsis(risk, inner_w.saturating_sub(4).max(8))),
+                Style::default().fg(t.text),
             )));
-            for risk in &brief.risks {
-                lines.push(Line::from(format!("  ! {risk}")));
-            }
         }
-        if !brief.checks_run.is_empty() {
+    }
+    if !brief.checks_run.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Checks:",
+            Style::default()
+                .fg(t.added_fg)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for chk in &brief.checks_run {
             lines.push(Line::from(Span::styled(
-                " Checks:",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
+                format!("  ✓ {}", truncate_ellipsis(chk, inner_w.saturating_sub(4).max(8))),
+                Style::default().fg(t.text),
             )));
-            for chk in &brief.checks_run {
-                lines.push(Line::from(format!("  ✓ {chk}")));
-            }
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
+    let t = &app.theme;
     app.hit_map.borrow_mut().main_area = Some(area);
 
     let focused = app.focus == Focus::Main;
     let border_style = if focused {
-        Style::default().fg(Color::Cyan)
+        Style::default().fg(t.border_active)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(t.border_inactive)
     };
 
     let layout_tag = if matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff) {
@@ -796,7 +982,7 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
     };
 
     let title = match (app.view_mode, app.active_file(), app.active_symbol()) {
-        (_, None, _) => format!(" Rex Scope · {} ", app.scope_pill_label()),
+        (_, None, _) => format!(" Scope · {} ", app.scope_pill_label()),
         (ViewMode::SymbolTree, Some(file), _) => {
             let changed = file.changed_symbol_count();
             format!(
@@ -812,13 +998,14 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
             " Full Diff · {} (+{} -{}){layout_tag} ",
             file.path, file.added, file.deleted
         ),
-        _ => " Rex Scope ".to_string(),
+        _ => " Review ".to_string(),
     };
 
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(border_style);
+        .border_style(border_style)
+        .style(Style::default().fg(t.text).bg(t.canvas_bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -827,15 +1014,52 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
         return;
     }
 
+    let content_area = if let Some((prio, reason)) = app.active_salience_banner()
+        && inner.height >= 4
+    {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(inner);
+        let strip_style = with_opt_bg(Style::default(), opt_bg(t.surface_bg));
+        let max_reason = (chunks[0].width as usize).saturating_sub(18).max(10);
+        let banner_line = match prio {
+            ReviewSalience::Focus => Line::from(vec![
+                Span::styled(
+                    " ★ Focus: ",
+                    strip_style.fg(t.focus_fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(truncate_ellipsis(&reason, max_reason), strip_style.fg(t.text)),
+            ]),
+            ReviewSalience::Low => Line::from(vec![
+                Span::styled(
+                    " · Low salience: ",
+                    strip_style.fg(t.text_muted).add_modifier(Modifier::ITALIC),
+                ),
+                Span::styled(
+                    truncate_ellipsis(&reason, max_reason),
+                    strip_style.fg(t.text_muted),
+                ),
+            ]),
+            ReviewSalience::Normal => Line::raw(""),
+        };
+        frame.render_widget(Paragraph::new(banner_line).style(strip_style), chunks[0]);
+        chunks[1]
+    } else {
+        inner
+    };
+
     match app.view_mode {
-        ViewMode::SymbolTree => draw_symbol_tree(frame, inner, app, focused),
+        ViewMode::SymbolTree => draw_symbol_tree(frame, content_area, app, focused),
         ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
-            draw_diff_rows(frame, inner, app, focused, frame_width);
+            draw_diff_rows(frame, content_area, app, focused, frame_width);
         }
     }
 }
 
 fn draw_empty_state_card(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let t = &app.theme;
+    let key_style = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
     let lines = vec![
         Line::raw(""),
         Line::from(vec![
@@ -843,37 +1067,39 @@ fn draw_empty_state_card(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled(
                 format!("No changed files in `{}` scope.", app.scope_pill_label()),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(t.changed_fg)
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::raw(""),
         Line::from(vec![
             Span::raw("  "),
-            Span::styled("v", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled("v", key_style),
             Span::raw("         Open scope menu (branch, uncommitted, recent commits)"),
         ]),
         Line::from(vec![
             Span::raw("  "),
-            Span::styled("B", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled("B", key_style),
             Span::raw("         Compare against another branch"),
         ]),
         Line::from(vec![
             Span::raw("  "),
-            Span::styled("C", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled("C", key_style),
             Span::raw("         Pick a specific commit to review"),
         ]),
         Line::from(vec![
             Span::raw("  "),
-            Span::styled("r", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled("Ctrl+P", key_style),
+            Span::raw("    Jump to any repository file"),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("r", key_style),
             Span::raw("         Reload diffs and review state"),
         ]),
         Line::from(vec![
             Span::raw("  "),
-            Span::styled(
-                "Shift+Tab",
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled("Shift+Tab", key_style),
             Span::raw(" Cycle diff scope"),
         ]),
     ];
@@ -939,7 +1165,77 @@ fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn active_multiline_range(app: &App) -> Option<(usize, usize, u32, u32)> {
+    let (lo, hi) = app.active_selection_range()?;
+    if lo == hi {
+        return None;
+    }
+    let (start_ln, end_ln) = app.selected_line_span()?;
+    Some((lo, hi, start_ln, end_ln))
+}
+
+fn render_range_action_strip(
+    app: &App,
+    area: Rect,
+    row_y: u16,
+    start_ln: u32,
+    end_ln: u32,
+    record_hits: bool,
+) -> Line<'static> {
+    let t = &app.theme;
+    let strip_bg = opt_bg(t.surface_bg);
+    let base = with_opt_bg(Style::default().fg(t.text), strip_bg);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut x = area.x;
+
+    let mut push_part = |text: String, style: Style, target: Option<ClickTarget>| {
+        let w = text.chars().count() as u16;
+        if record_hits
+            && let Some(tg) = target
+            && x < area.x.saturating_add(area.width)
+        {
+            let clamped = w.min(area.x.saturating_add(area.width).saturating_sub(x));
+            app.hit_map
+                .borrow_mut()
+                .push(Rect::new(x, row_y, clamped, 1), tg);
+        }
+        x = x.saturating_add(w);
+        spans.push(Span::styled(text, style));
+    };
+
+    let range_tag = if end_ln > start_ln {
+        format!("L{start_ln}–{end_ln}")
+    } else {
+        format!("L{start_ln}")
+    };
+
+    push_part("  ┗━ ".into(), base.fg(t.accent), None);
+    push_part(range_tag, base.fg(t.accent).add_modifier(Modifier::BOLD), None);
+    push_part(" · ".into(), base.fg(t.text_muted), None);
+    push_part(
+        "[c: Comment]".into(),
+        chip_thread_style(t),
+        Some(ClickTarget::RangeComment),
+    );
+    push_part(" ".into(), base, None);
+    push_part(
+        "[x: Explain]".into(),
+        chip_accent_style(t),
+        Some(ClickTarget::RangeExplain),
+    );
+    push_part(" ".into(), base, None);
+    push_part(
+        "[Q: Question]".into(),
+        chip_primary_style(t),
+        Some(ClickTarget::RangeQuestion),
+    );
+    push_part(" [Esc: clear]".into(), base.fg(t.text_muted), None);
+
+    Line::from(spans).style(base)
+}
+
 fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool) {
+    let t = &app.theme;
     let Some(file) = app.active_file() else {
         draw_empty_state_card(frame, area, app);
         return;
@@ -948,7 +1244,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     if file.symbols.is_empty() {
         frame.render_widget(
             Paragraph::new(" No symbols extracted. Press `3` for Full Diff.")
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(t.text_muted)),
             area,
         );
         return;
@@ -957,6 +1253,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     let rows = app.symbol_tree_rows();
     let cursor = app.symbol_row_cursor.min(rows.len().saturating_sub(1));
     let active_thread_id = rows.get(cursor).and_then(|r| r.thread_id());
+    let range_info = active_multiline_range(app);
 
     // Bottom preview ONLY when the active symbol is NOT currently expanded in place.
     let show_preview = area.width >= 82
@@ -977,39 +1274,54 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     };
 
     let visible_height = tree_area.height as usize;
-    let scroll = compute_scroll(cursor, rows.len(), visible_height.max(1));
+    let scroll_budget = if range_info.is_some() {
+        visible_height.saturating_sub(1).max(1)
+    } else {
+        visible_height.max(1)
+    };
+    let scroll = compute_scroll(cursor, rows.len(), scroll_budget);
     let total_w = tree_area.width as usize;
 
-    let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len()));
+    let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
+    let mut screen_row: usize = 0;
+    let mut range_bar_rendered = false;
 
-    for (vis_idx, (row_idx, row)) in rows
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(visible_height.max(1))
-        .enumerate()
-    {
-        let row_y = tree_area.y.saturating_add(vis_idx as u16);
+    for (row_idx, row) in rows.iter().enumerate().skip(scroll) {
+        if screen_row >= visible_height {
+            break;
+        }
+        // If a range bar still needs to be shown at the bottom row, leave 1 slot.
+        if range_info.is_some()
+            && !range_bar_rendered
+            && screen_row + 1 == visible_height
+            && row_idx > range_info.map_or(usize::MAX, |(_, hi, _, _)| hi)
+        {
+            break;
+        }
+
+        let row_y = tree_area.y.saturating_add(screen_row as u16);
         let row_rect = Rect::new(tree_area.x, row_y, tree_area.width, 1);
         let selected = row_idx == cursor;
+        let in_range = range_info.is_some_and(|(lo, hi, _, _)| row_idx >= lo && row_idx <= hi);
 
         match row {
             SymbolTreeRow::SymbolHeader { sym_idx, expanded } => {
                 let sym = &file.symbols[*sym_idx];
                 let key = review_key(&file.path, Some(&sym.id));
                 let reviewed = app.state.is_reviewed(&key, &sym.span_hash);
+                let salience = app.symbol_salience(&file.path, &sym.id).map(|(p, _)| p);
                 let sym_threads: Vec<&ReviewThread> = app
                     .threads_for_symbol(&file.path, sym)
                     .into_iter()
-                    .filter(|t| t.status != ThreadStatus::Resolved)
+                    .filter(|tr| tr.status != ThreadStatus::Resolved)
                     .collect();
 
                 let pointer = if selected { "›" } else { " " };
                 let caret = if *expanded { "▾" } else { "▸" };
                 let (rev_icon, rev_style) = if reviewed {
-                    ("✓", Style::default().fg(Color::Green))
+                    ("✓", Style::default().fg(t.added_fg))
                 } else {
-                    ("○", Style::default().fg(Color::DarkGray))
+                    ("○", Style::default().fg(t.text_muted))
                 };
                 let tree_prefix = if sym.depth == 0 {
                     String::new()
@@ -1027,25 +1339,25 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 let (badge, badge_style) = match sym.change {
                     SymbolChange::Added => (
                         if compact { "+" } else { "+ added  " },
-                        Style::default().fg(Color::Green),
+                        Style::default().fg(t.added_fg),
                     ),
                     SymbolChange::Changed => (
                         if compact { "~" } else { "~ changed" },
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(t.changed_fg),
                     ),
                     SymbolChange::Removed => (
                         if compact { "-" } else { "- removed" },
-                        Style::default().fg(Color::Red),
+                        Style::default().fg(t.deleted_fg),
                     ),
                     SymbolChange::Unchanged => (
                         if compact { "·" } else { "unchanged" },
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(t.text_muted),
                     ),
                 };
 
                 let mut right_spans: Vec<(String, Style)> = Vec::new();
-                for t in sym_threads {
-                    right_spans.push((format!("[{}]", t.id), thread_status_style(t.status)));
+                for tr in sym_threads {
+                    right_spans.push((format!("[{}]", tr.id), thread_status_style(t, tr.status)));
                 }
                 if !compact {
                     right_spans.push((badge.to_string(), badge_style));
@@ -1062,7 +1374,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                         stat.push_str(&format!("-{}", sym.deleted));
                     }
                     let formatted = if compact { stat } else { format!("{stat:>8}") };
-                    right_spans.push((formatted, Style::default().fg(Color::Green)));
+                    right_spans.push((formatted, Style::default().fg(t.added_fg)));
                 } else if !compact {
                     right_spans.push(("        ".to_string(), Style::default()));
                 }
@@ -1074,10 +1386,12 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     };
                     right_spans.push((
                         format!("{line_span:>9}"),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(t.text_muted),
                     ));
                 }
 
+                let is_focus = salience == Some(ReviewSalience::Focus);
+                let focus_w = if is_focus { 2 } else { 0 };
                 let sep_w = if compact { 1 } else { 2 };
                 let right_w: usize = right_spans
                     .iter()
@@ -1085,9 +1399,17 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     .sum::<usize>()
                     + right_spans.len().saturating_sub(1) * sep_w
                     + 1;
-                // Prefix: " {pointer}{caret} {rev_icon} {tree_prefix}{kind_col} "
-                let left_prefix_w =
-                    1 + 1 + 1 + 1 + 1 + 1 + tree_prefix.chars().count() + kind_col.chars().count() + 1;
+                // Prefix: " {pointer}{caret} {rev_icon} [★ ]{tree_prefix}{kind_col} "
+                let left_prefix_w = 1
+                    + 1
+                    + 1
+                    + 1
+                    + 1
+                    + 1
+                    + focus_w
+                    + tree_prefix.chars().count()
+                    + kind_col.chars().count()
+                    + 1;
                 let avail_sig = total_w.saturating_sub(left_prefix_w + right_w + 1).max(8);
                 let display_sig = truncate_ellipsis(&sig_clean, avail_sig);
                 let pad = total_w
@@ -1120,25 +1442,37 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     );
                 }
 
-                let sig_style = if sym.change == SymbolChange::Unchanged {
-                    Style::default().fg(Color::DarkGray)
+                let sig_style = if (salience == Some(ReviewSalience::Low) && !selected)
+                    || sym.change == SymbolChange::Unchanged
+                {
+                    Style::default().fg(t.text_muted)
                 } else {
                     Style::default().add_modifier(Modifier::BOLD)
                 };
 
                 let mut spans = vec![
                     Span::raw(" "),
-                    Span::styled(pointer, Style::default().fg(Color::Cyan)),
-                    Span::styled(caret, Style::default().fg(Color::Cyan)),
+                    Span::styled(pointer, Style::default().fg(t.accent)),
+                    Span::styled(caret, Style::default().fg(t.accent)),
                     Span::raw(" "),
                     Span::styled(rev_icon, rev_style),
                     Span::raw(" "),
-                    Span::styled(tree_prefix, Style::default().fg(Color::DarkGray)),
-                    Span::styled(kind_col, Style::default().fg(Color::Cyan)),
+                ];
+                if is_focus {
+                    spans.push(Span::styled(
+                        "★ ",
+                        Style::default()
+                            .fg(t.focus_fg)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                spans.extend([
+                    Span::styled(tree_prefix, Style::default().fg(t.text_muted)),
+                    Span::styled(kind_col, Style::default().fg(t.accent)),
                     Span::raw(" "),
                     Span::styled(display_sig, sig_style),
                     Span::raw(" ".repeat(pad)),
-                ];
+                ]);
 
                 for (i, (text, style)) in right_spans.into_iter().enumerate() {
                     if i > 0 {
@@ -1148,18 +1482,10 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 }
                 spans.push(Span::raw(" "));
 
-                let row_style = if selected && focused {
-                    Style::default()
-                        .bg(Color::Blue)
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD)
-                } else if selected {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
-
-                items.push(ListItem::new(Line::from(spans)).style(row_style));
+                items.push(
+                    ListItem::new(Line::from(spans))
+                        .style(list_selection_style(t, selected, focused)),
+                );
             }
             SymbolTreeRow::CodeLine {
                 kind,
@@ -1179,7 +1505,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     );
                 }
 
-                let chips = if selected && focused && total_w >= 56 {
+                let chips = if selected && focused && range_info.is_none() && total_w >= 56 {
                     Some((
                         ClickTarget::SymbolCodeLineComment { row_idx },
                         ClickTarget::SymbolCodeLineExplain { row_idx },
@@ -1198,6 +1524,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     text,
                     emphasis.clone(),
                     selected,
+                    in_range,
                     focused,
                     tree_area,
                     row_y,
@@ -1210,28 +1537,39 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     .borrow_mut()
                     .push(row_rect, ClickTarget::SymbolThreadRow { row_idx });
                 let show_hints = active_thread_id == Some(thread_id.as_str());
-                let line = render_thread_header_line(app, thread_id, "    ", show_hints);
-                items.push(ListItem::new(line).style(thread_row_selection_style(selected, focused)));
+                let line = render_thread_header_line(
+                    app,
+                    thread_id,
+                    "    ",
+                    show_hints,
+                    tree_area,
+                    row_y,
+                    true,
+                );
+                items.push(
+                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                );
             }
             SymbolTreeRow::ThreadBody { text, .. } => {
                 app.hit_map
                     .borrow_mut()
                     .push(row_rect, ClickTarget::SymbolThreadRow { row_idx });
-                let line = Line::from(vec![
-                    Span::styled("    │ ", Style::default().fg(Color::Magenta)),
-                    Span::raw(text.clone()),
-                ]);
-                items.push(ListItem::new(line).style(thread_row_selection_style(selected, focused)));
+                let line = render_thread_body_line(t, text, "    ");
+                items.push(
+                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                );
             }
             SymbolTreeRow::ThreadSuggestion { text, .. } => {
                 app.hit_map
                     .borrow_mut()
                     .push(row_rect, ClickTarget::SymbolThreadRow { row_idx });
                 let line = Line::from(vec![
-                    Span::styled("    │ +suggest: ", Style::default().fg(Color::Green)),
-                    Span::styled(text.clone(), Style::default().fg(Color::Green)),
+                    Span::styled("    │ +suggest: ", Style::default().fg(t.added_fg)),
+                    Span::styled(text.clone(), Style::default().fg(t.added_fg)),
                 ]);
-                items.push(ListItem::new(line).style(thread_row_selection_style(selected, focused)));
+                items.push(
+                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                );
             }
             SymbolTreeRow::ThreadReply {
                 author,
@@ -1242,8 +1580,10 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 app.hit_map
                     .borrow_mut()
                     .push(row_rect, ClickTarget::SymbolThreadRow { row_idx });
-                let line = render_thread_reply_line(*author, *round, text, "    ");
-                items.push(ListItem::new(line).style(thread_row_selection_style(selected, focused)));
+                let line = render_thread_reply_line(t, *author, *round, text, "    ");
+                items.push(
+                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                );
             }
             SymbolTreeRow::UnchangedToggle {
                 hidden_count,
@@ -1259,12 +1599,12 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 };
                 let style = if selected && focused {
                     Style::default()
-                        .bg(Color::Blue)
-                        .fg(Color::White)
+                        .bg(t.selected_bg)
+                        .fg(t.selected_fg)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
-                        .fg(Color::DarkGray)
+                        .fg(t.text_muted)
                         .add_modifier(Modifier::ITALIC)
                 };
                 items.push(
@@ -1273,13 +1613,40 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                         Span::styled(label, style),
                     ]))
                     .style(if selected && !focused {
-                        Style::default().add_modifier(Modifier::REVERSED)
+                        Style::default().bg(t.selected_unfocused_bg)
                     } else {
                         Style::default()
                     }),
                 );
             }
         }
+
+        screen_row += 1;
+
+        if let Some((_, hi, start_ln, end_ln)) = range_info
+            && row_idx == hi
+            && screen_row < visible_height
+        {
+            let strip_y = tree_area.y.saturating_add(screen_row as u16);
+            let strip = render_range_action_strip(app, tree_area, strip_y, start_ln, end_ln, true);
+            items.push(ListItem::new(strip));
+            screen_row += 1;
+            range_bar_rendered = true;
+        }
+    }
+
+    if let Some((_, _, start_ln, end_ln)) = range_info
+        && !range_bar_rendered
+        && visible_height > 0
+    {
+        let strip_y = tree_area
+            .y
+            .saturating_add(screen_row.min(visible_height - 1) as u16);
+        let strip = render_range_action_strip(app, tree_area, strip_y, start_ln, end_ln, true);
+        if items.len() >= visible_height {
+            items.pop();
+        }
+        items.push(ListItem::new(strip));
     }
 
     frame.render_widget(List::new(items), tree_area);
@@ -1292,7 +1659,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
         let preview_block = Block::default()
             .title(preview_title)
             .borders(Borders::TOP)
-            .border_style(Style::default().fg(Color::DarkGray));
+            .border_style(Style::default().fg(t.border_inactive));
         let preview_inner = preview_block.inner(p_area);
         frame.render_widget(preview_block, p_area);
 
@@ -1336,27 +1703,43 @@ fn draw_diff_row_slice(
     focused: bool,
     record_hits: bool,
 ) {
+    let t = &app.theme;
     let visible_height = area.height as usize;
-    let scroll = cursor.map_or(0, |c| compute_scroll(c, rows.len(), visible_height));
-    let file_path = app
-        .active_file()
-        .map(|f| f.path.as_str())
-        .unwrap_or("");
+    let range_info = if record_hits {
+        active_multiline_range(app)
+    } else {
+        None
+    };
+    let scroll_budget = if range_info.is_some() {
+        visible_height.saturating_sub(1).max(1)
+    } else {
+        visible_height
+    };
+    let scroll = cursor.map_or(0, |c| compute_scroll(c, rows.len(), scroll_budget));
+    let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
     let active_thread_id = cursor.and_then(|c| rows.get(c).and_then(|r| r.thread_id()));
     let total_w = area.width as usize;
 
-    let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len()));
+    let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
+    let mut screen_row: usize = 0;
+    let mut range_bar_rendered = false;
 
-    for (vis_idx, (row_idx, row)) in rows
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(visible_height)
-        .enumerate()
-    {
-        let row_y = area.y.saturating_add(vis_idx as u16);
+    for (row_idx, row) in rows.iter().enumerate().skip(scroll) {
+        if screen_row >= visible_height {
+            break;
+        }
+        if range_info.is_some()
+            && !range_bar_rendered
+            && screen_row + 1 == visible_height
+            && row_idx > range_info.map_or(usize::MAX, |(_, hi, _, _)| hi)
+        {
+            break;
+        }
+
+        let row_y = area.y.saturating_add(screen_row as u16);
         let row_rect = Rect::new(area.x, row_y, area.width, 1);
         let selected = cursor == Some(row_idx);
+        let in_range = range_info.is_some_and(|(lo, hi, _, _)| row_idx >= lo && row_idx <= hi);
 
         match row {
             DiffRow::HunkHeader { text, .. } => {
@@ -1364,12 +1747,12 @@ fn draw_diff_row_slice(
                     Span::raw(" "),
                     Span::styled(
                         text.clone(),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::DIM),
+                        Style::default().fg(t.accent).add_modifier(Modifier::DIM),
                     ),
                 ]);
-                items.push(ListItem::new(line).style(thread_row_selection_style(selected, focused)));
+                items.push(
+                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                );
             }
             DiffRow::ContextGap {
                 gap_id,
@@ -1392,13 +1775,11 @@ fn draw_diff_row_slice(
                 );
                 let style = if selected && focused {
                     Style::default()
-                        .bg(Color::Blue)
-                        .fg(Color::White)
+                        .bg(t.selected_bg)
+                        .fg(t.selected_fg)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::DIM)
+                    Style::default().fg(t.accent).add_modifier(Modifier::DIM)
                 };
                 items.push(ListItem::new(Line::from(Span::styled(label, style))));
             }
@@ -1422,7 +1803,7 @@ fn draw_diff_row_slice(
                         },
                     );
                 }
-                let chips = if record_hits && selected && focused && total_w >= 56 {
+                let chips = if record_hits && selected && focused && range_info.is_none() && total_w >= 56 {
                     Some((
                         ClickTarget::DiffLineComment { row_idx },
                         ClickTarget::DiffLineExplain { row_idx },
@@ -1441,6 +1822,7 @@ fn draw_diff_row_slice(
                     text,
                     emphasis.clone(),
                     selected,
+                    in_range,
                     focused,
                     area,
                     row_y,
@@ -1455,8 +1837,18 @@ fn draw_diff_row_slice(
                         .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
                 }
                 let show_hints = active_thread_id == Some(thread_id.as_str());
-                let line = render_thread_header_line(app, thread_id, "  ", show_hints);
-                items.push(ListItem::new(line).style(thread_row_selection_style(selected, focused)));
+                let line = render_thread_header_line(
+                    app,
+                    thread_id,
+                    "  ",
+                    show_hints,
+                    area,
+                    row_y,
+                    record_hits,
+                );
+                items.push(
+                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                );
             }
             DiffRow::ThreadBody { text, .. } => {
                 if record_hits {
@@ -1464,11 +1856,10 @@ fn draw_diff_row_slice(
                         .borrow_mut()
                         .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
                 }
-                let line = Line::from(vec![
-                    Span::styled("  │ ", Style::default().fg(Color::Magenta)),
-                    Span::raw(text.clone()),
-                ]);
-                items.push(ListItem::new(line).style(thread_row_selection_style(selected, focused)));
+                let line = render_thread_body_line(t, text, "  ");
+                items.push(
+                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                );
             }
             DiffRow::ThreadSuggestion { text, .. } => {
                 if record_hits {
@@ -1477,10 +1868,12 @@ fn draw_diff_row_slice(
                         .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
                 }
                 let line = Line::from(vec![
-                    Span::styled("  │ +suggest: ", Style::default().fg(Color::Green)),
-                    Span::styled(text.clone(), Style::default().fg(Color::Green)),
+                    Span::styled("  │ +suggest: ", Style::default().fg(t.added_fg)),
+                    Span::styled(text.clone(), Style::default().fg(t.added_fg)),
                 ]);
-                items.push(ListItem::new(line).style(thread_row_selection_style(selected, focused)));
+                items.push(
+                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                );
             }
             DiffRow::ThreadReply {
                 author,
@@ -1493,16 +1886,46 @@ fn draw_diff_row_slice(
                         .borrow_mut()
                         .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
                 }
-                let line = render_thread_reply_line(*author, *round, text, "  ");
-                items.push(ListItem::new(line).style(thread_row_selection_style(selected, focused)));
+                let line = render_thread_reply_line(t, *author, *round, text, "  ");
+                items.push(
+                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                );
             }
             DiffRow::EmptyNotice(msg) => {
                 items.push(ListItem::new(Line::from(Span::styled(
                     format!(" {msg}"),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(t.text_muted),
                 ))));
             }
         }
+
+        screen_row += 1;
+
+        if let Some((_, hi, start_ln, end_ln)) = range_info
+            && row_idx == hi
+            && screen_row < visible_height
+        {
+            let strip_y = area.y.saturating_add(screen_row as u16);
+            let strip =
+                render_range_action_strip(app, area, strip_y, start_ln, end_ln, record_hits);
+            items.push(ListItem::new(strip));
+            screen_row += 1;
+            range_bar_rendered = true;
+        }
+    }
+
+    if let Some((_, _, start_ln, end_ln)) = range_info
+        && !range_bar_rendered
+        && visible_height > 0
+    {
+        let strip_y = area
+            .y
+            .saturating_add(screen_row.min(visible_height - 1) as u16);
+        let strip = render_range_action_strip(app, area, strip_y, start_ln, end_ln, record_hits);
+        if items.len() >= visible_height {
+            items.pop();
+        }
+        items.push(ListItem::new(strip));
     }
 
     frame.render_widget(List::new(items), area);
@@ -1516,8 +1939,15 @@ fn draw_split_diff_rows(
     cursor: usize,
     focused: bool,
 ) {
+    let t = &app.theme;
     let visible_height = area.height as usize;
-    let scroll = compute_scroll(cursor, rows.len(), visible_height);
+    let range_info = active_multiline_range(app);
+    let scroll_budget = if range_info.is_some() {
+        visible_height.saturating_sub(1).max(1)
+    } else {
+        visible_height
+    };
+    let scroll = compute_scroll(cursor, rows.len(), scroll_budget);
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
     let active_thread_id = rows.get(cursor).and_then(|r| r.thread_id());
 
@@ -1526,18 +1956,26 @@ fn draw_split_diff_rows(
     let left_w = total_w.saturating_sub(sep_w) / 2;
     let right_w = total_w.saturating_sub(sep_w + left_w);
 
-    let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len()));
+    let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
+    let mut screen_row: usize = 0;
+    let mut range_bar_rendered = false;
 
-    for (vis_idx, (row_idx, row)) in rows
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(visible_height)
-        .enumerate()
-    {
-        let row_y = area.y.saturating_add(vis_idx as u16);
+    for (row_idx, row) in rows.iter().enumerate().skip(scroll) {
+        if screen_row >= visible_height {
+            break;
+        }
+        if range_info.is_some()
+            && !range_bar_rendered
+            && screen_row + 1 == visible_height
+            && row_idx > range_info.map_or(usize::MAX, |(_, hi, _, _)| hi)
+        {
+            break;
+        }
+
+        let row_y = area.y.saturating_add(screen_row as u16);
         let row_rect = Rect::new(area.x, row_y, area.width, 1);
         let selected = row_idx == cursor;
+        let in_range = range_info.is_some_and(|(lo, hi, _, _)| row_idx >= lo && row_idx <= hi);
 
         match row {
             SplitRow::Full(inner_row) => match inner_row {
@@ -1546,13 +1984,11 @@ fn draw_split_diff_rows(
                         Span::raw(" "),
                         Span::styled(
                             text.clone(),
-                            Style::default()
-                                .fg(Color::Cyan)
-                                .add_modifier(Modifier::DIM),
+                            Style::default().fg(t.accent).add_modifier(Modifier::DIM),
                         ),
                     ]);
                     items.push(
-                        ListItem::new(line).style(thread_row_selection_style(selected, focused)),
+                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
                     );
                 }
                 DiffRow::ContextGap {
@@ -1574,13 +2010,11 @@ fn draw_split_diff_rows(
                     );
                     let style = if selected && focused {
                         Style::default()
-                            .bg(Color::Blue)
-                            .fg(Color::White)
+                            .bg(t.selected_bg)
+                            .fg(t.selected_fg)
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::DIM)
+                        Style::default().fg(t.accent).add_modifier(Modifier::DIM)
                     };
                     items.push(ListItem::new(Line::from(Span::styled(label, style))));
                 }
@@ -1589,21 +2023,26 @@ fn draw_split_diff_rows(
                         .borrow_mut()
                         .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
                     let show_hints = active_thread_id == Some(thread_id.as_str());
-                    let line = render_thread_header_line(app, thread_id, "  ", show_hints);
+                    let line = render_thread_header_line(
+                        app,
+                        thread_id,
+                        "  ",
+                        show_hints,
+                        area,
+                        row_y,
+                        true,
+                    );
                     items.push(
-                        ListItem::new(line).style(thread_row_selection_style(selected, focused)),
+                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
                     );
                 }
                 DiffRow::ThreadBody { text, .. } => {
                     app.hit_map
                         .borrow_mut()
                         .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
-                    let line = Line::from(vec![
-                        Span::styled("  │ ", Style::default().fg(Color::Magenta)),
-                        Span::raw(text.clone()),
-                    ]);
+                    let line = render_thread_body_line(t, text, "  ");
                     items.push(
-                        ListItem::new(line).style(thread_row_selection_style(selected, focused)),
+                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
                     );
                 }
                 DiffRow::ThreadSuggestion { text, .. } => {
@@ -1611,11 +2050,11 @@ fn draw_split_diff_rows(
                         .borrow_mut()
                         .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
                     let line = Line::from(vec![
-                        Span::styled("  │ +suggest: ", Style::default().fg(Color::Green)),
-                        Span::styled(text.clone(), Style::default().fg(Color::Green)),
+                        Span::styled("  │ +suggest: ", Style::default().fg(t.added_fg)),
+                        Span::styled(text.clone(), Style::default().fg(t.added_fg)),
                     ]);
                     items.push(
-                        ListItem::new(line).style(thread_row_selection_style(selected, focused)),
+                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
                     );
                 }
                 DiffRow::ThreadReply {
@@ -1627,15 +2066,15 @@ fn draw_split_diff_rows(
                     app.hit_map
                         .borrow_mut()
                         .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
-                    let line = render_thread_reply_line(*author, *round, text, "  ");
+                    let line = render_thread_reply_line(t, *author, *round, text, "  ");
                     items.push(
-                        ListItem::new(line).style(thread_row_selection_style(selected, focused)),
+                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
                     );
                 }
                 DiffRow::EmptyNotice(msg) => {
                     items.push(ListItem::new(Line::from(Span::styled(
                         format!(" {msg}"),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(t.text_muted),
                     ))));
                 }
                 DiffRow::Line { .. } => {}
@@ -1671,12 +2110,13 @@ fn draw_split_diff_rows(
                     left.as_ref(),
                     left_w,
                     selected,
+                    in_range,
                     focused,
                     true,
                 );
-                spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled(" │ ", Style::default().fg(t.border_inactive)));
 
-                let show_chips = selected && focused && right_w >= 34;
+                let show_chips = selected && focused && range_info.is_none() && right_w >= 34;
                 let right_code_w = if show_chips {
                     right_w.saturating_sub(24)
                 } else {
@@ -1688,6 +2128,7 @@ fn draw_split_diff_rows(
                     right.as_ref(),
                     right_code_w,
                     selected,
+                    in_range,
                     focused,
                     false,
                 ));
@@ -1709,6 +2150,33 @@ fn draw_split_diff_rows(
                 items.push(ListItem::new(Line::from(spans)));
             }
         }
+
+        screen_row += 1;
+
+        if let Some((_, hi, start_ln, end_ln)) = range_info
+            && row_idx == hi
+            && screen_row < visible_height
+        {
+            let strip_y = area.y.saturating_add(screen_row as u16);
+            let strip = render_range_action_strip(app, area, strip_y, start_ln, end_ln, true);
+            items.push(ListItem::new(strip));
+            screen_row += 1;
+            range_bar_rendered = true;
+        }
+    }
+
+    if let Some((_, _, start_ln, end_ln)) = range_info
+        && !range_bar_rendered
+        && visible_height > 0
+    {
+        let strip_y = area
+            .y
+            .saturating_add(screen_row.min(visible_height - 1) as u16);
+        let strip = render_range_action_strip(app, area, strip_y, start_ln, end_ln, true);
+        if items.len() >= visible_height {
+            items.pop();
+        }
+        items.push(ListItem::new(strip));
     }
 
     frame.render_widget(List::new(items), area);
@@ -1725,37 +2193,40 @@ fn render_unified_code_line(
     text: &str,
     emphasis: Option<Range<usize>>,
     selected: bool,
+    in_range: bool,
     focused: bool,
     area: Rect,
     row_y: u16,
     chips: Option<(ClickTarget, ClickTarget)>,
 ) -> Line<'static> {
-    let base_bg = diff_base_bg(kind, selected, focused);
-    let emph_bg = diff_emphasis_bg(kind);
+    let t = &app.theme;
+    let base_bg = diff_base_bg(t, kind, selected, in_range, focused);
+    let emph_bg = diff_emphasis_bg(t, kind);
 
-    let pointer = if selected && focused { "▸" } else { " " };
+    let pointer = if in_range {
+        "┃"
+    } else if selected && focused {
+        "▸"
+    } else {
+        " "
+    };
     let old_s = old_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
     let new_s = new_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
     let (sigil, sigil_fg) = match kind {
-        DiffLineKind::Add => ("+", Color::Green),
-        DiffLineKind::Delete => ("-", Color::Red),
-        DiffLineKind::Context => (" ", Color::DarkGray),
+        DiffLineKind::Add => ("+", t.added_fg),
+        DiffLineKind::Delete => ("-", t.deleted_fg),
+        DiffLineKind::Context => (" ", t.text_muted),
     };
 
-    let mut gutter_style = Style::default().fg(Color::DarkGray);
-    let mut sigil_style = Style::default().fg(sigil_fg);
+    let mut gutter_style = with_opt_bg(Style::default().fg(t.text_muted), base_bg);
+    if in_range {
+        gutter_style = gutter_style.fg(t.accent);
+    }
+    let mut sigil_style = with_opt_bg(Style::default().fg(sigil_fg), base_bg);
     if matches!(kind, DiffLineKind::Add | DiffLineKind::Delete) {
         sigil_style = sigil_style.add_modifier(Modifier::BOLD);
     }
-    if let Some(bg) = base_bg {
-        gutter_style = gutter_style.bg(bg);
-        sigil_style = sigil_style.bg(bg);
-    }
-
-    let mut ptr_style = Style::default().fg(Color::Cyan);
-    if let Some(bg) = base_bg {
-        ptr_style = ptr_style.bg(bg);
-    }
+    let ptr_style = with_opt_bg(Style::default().fg(t.accent), base_bg);
 
     let mut spans: Vec<Span<'static>> = vec![
         Span::styled(lead_indent.to_string(), gutter_style),
@@ -1770,7 +2241,7 @@ fn render_unified_code_line(
     let code_budget = total_w.saturating_sub(gutter_chars + chip_w);
 
     let styled = highlight_code_line(app, file_path, kind, new_line, text, emphasis);
-    let code_spans = styled_spans_to_ratatui(&styled, base_bg, emph_bg);
+    let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
     let fitted = clip_and_pad_spans(code_spans, code_budget, base_bg);
     spans.extend(fitted);
 
@@ -1786,11 +2257,7 @@ fn render_unified_code_line(
         );
     }
 
-    if selected && !focused {
-        Line::from(spans).style(Style::default().add_modifier(Modifier::REVERSED))
-    } else {
-        Line::from(spans)
-    }
+    Line::from(spans)
 }
 
 fn push_inline_action_chips(
@@ -1801,56 +2268,59 @@ fn push_inline_action_chips(
     comment_target: ClickTarget,
     explain_target: ClickTarget,
 ) {
+    let t = &app.theme;
     // " [c:Comment] [x:Explain]" -> 1 + 11 + 1 + 11 = 24 chars
     let mut map = app.hit_map.borrow_mut();
-    map.push(Rect::new(start_x.saturating_add(1), row_y, 11, 1), comment_target);
+    map.push(
+        Rect::new(start_x.saturating_add(1), row_y, 11, 1),
+        comment_target,
+    );
     map.push(
         Rect::new(start_x.saturating_add(13), row_y, 11, 1),
         explain_target,
     );
 
     spans.push(Span::raw(" "));
-    spans.push(Span::styled(
-        "[c:Comment]",
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    ));
+    spans.push(Span::styled("[c:Comment]", chip_thread_style(t)));
     spans.push(Span::raw(" "));
-    spans.push(Span::styled(
-        "[x:Explain]",
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    ));
+    spans.push(Span::styled("[x:Explain]", chip_accent_style(t)));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_split_side(
     app: &App,
     file_path: &str,
     side: Option<&SplitSide>,
     width: usize,
     selected: bool,
+    in_range: bool,
     focused: bool,
     is_left: bool,
 ) -> Vec<Span<'static>> {
+    let t = &app.theme;
     if width == 0 {
         return Vec::new();
     }
     let Some(s) = side else {
-        let mut style = Style::default().fg(Color::DarkGray);
-        if selected && focused {
-            style = style.bg(CTX_SEL_BG);
-        }
+        let bg = if in_range {
+            opt_bg(t.accent_soft_bg).or_else(|| opt_bg(t.selected_unfocused_bg))
+        } else if selected && focused {
+            opt_bg(t.selected_bg)
+        } else if selected {
+            opt_bg(t.selected_unfocused_bg)
+        } else {
+            None
+        };
+        let style = with_opt_bg(Style::default().fg(t.text_muted), bg);
         return vec![Span::styled(" ".repeat(width), style)];
     };
 
-    let base_bg = diff_base_bg(s.kind, selected, focused);
-    let emph_bg = diff_emphasis_bg(s.kind);
+    let base_bg = diff_base_bg(t, s.kind, selected, in_range, focused);
+    let emph_bg = diff_emphasis_bg(t, s.kind);
 
-    let pointer = if selected && focused && is_left {
+    let pointer = if in_range && is_left {
+        "┃"
+    } else if selected && focused && is_left {
         "▸"
     } else {
         " "
@@ -1859,22 +2329,20 @@ fn render_split_side(
         .line_no
         .map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
     let (sigil, sigil_fg) = match s.kind {
-        DiffLineKind::Add => ("+", Color::Green),
-        DiffLineKind::Delete => ("-", Color::Red),
-        DiffLineKind::Context => (" ", Color::DarkGray),
+        DiffLineKind::Add => ("+", t.added_fg),
+        DiffLineKind::Delete => ("-", t.deleted_fg),
+        DiffLineKind::Context => (" ", t.text_muted),
     };
 
-    let mut gutter_style = Style::default().fg(Color::DarkGray);
-    let mut sigil_style = Style::default().fg(sigil_fg);
+    let mut gutter_style = with_opt_bg(Style::default().fg(t.text_muted), base_bg);
+    if in_range {
+        gutter_style = gutter_style.fg(t.accent);
+    }
+    let mut sigil_style = with_opt_bg(Style::default().fg(sigil_fg), base_bg);
     if matches!(s.kind, DiffLineKind::Add | DiffLineKind::Delete) {
         sigil_style = sigil_style.add_modifier(Modifier::BOLD);
     }
-    let mut ptr_style = Style::default().fg(Color::Cyan);
-    if let Some(bg) = base_bg {
-        gutter_style = gutter_style.bg(bg);
-        sigil_style = sigil_style.bg(bg);
-        ptr_style = ptr_style.bg(bg);
-    }
+    let ptr_style = with_opt_bg(Style::default().fg(t.accent), base_bg);
 
     // Gutter: "{pointer}{ln:4} {sigil} " = 8 chars
     let gutter_w = 8usize;
@@ -1893,7 +2361,7 @@ fn render_split_side(
         &s.text,
         s.emphasis.clone(),
     );
-    let code_spans = styled_spans_to_ratatui(&styled, base_bg, emph_bg);
+    let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
 
     let mut spans = vec![
         Span::styled(pointer.to_string(), ptr_style),
@@ -1920,47 +2388,38 @@ fn highlight_code_line(
     highlight::highlight_standalone_line(file_path, text, emphasis)
 }
 
-fn token_style(kind: TokenKind) -> Style {
-    match kind {
-        TokenKind::Keyword => Style::default().fg(Color::Magenta),
-        TokenKind::Type => Style::default().fg(Color::Yellow),
-        TokenKind::Function => Style::default().fg(Color::Cyan),
-        TokenKind::String => Style::default().fg(Color::LightGreen),
-        TokenKind::Comment => Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::ITALIC),
-        TokenKind::Number => Style::default().fg(Color::LightMagenta),
-        TokenKind::Attribute => Style::default().fg(Color::LightBlue),
-        TokenKind::Operator => Style::default().fg(Color::Gray),
-        TokenKind::Plain => Style::default(),
-    }
-}
-
-fn diff_base_bg(kind: DiffLineKind, selected: bool, focused: bool) -> Option<Color> {
-    if selected && focused {
-        Some(match kind {
-            DiffLineKind::Add => ADD_SEL_BG,
-            DiffLineKind::Delete => DEL_SEL_BG,
-            DiffLineKind::Context => CTX_SEL_BG,
-        })
+fn diff_base_bg(
+    t: &Theme,
+    kind: DiffLineKind,
+    selected: bool,
+    in_range: bool,
+    focused: bool,
+) -> Option<Color> {
+    if in_range {
+        opt_bg(t.accent_soft_bg).or_else(|| opt_bg(t.selected_unfocused_bg))
+    } else if selected && focused {
+        opt_bg(t.selected_bg)
+    } else if selected {
+        opt_bg(t.selected_unfocused_bg)
     } else {
         match kind {
-            DiffLineKind::Add => Some(ADD_BG),
-            DiffLineKind::Delete => Some(DEL_BG),
+            DiffLineKind::Add => opt_bg(t.added_bg),
+            DiffLineKind::Delete => opt_bg(t.deleted_bg),
             DiffLineKind::Context => None,
         }
     }
 }
 
-fn diff_emphasis_bg(kind: DiffLineKind) -> Option<Color> {
+fn diff_emphasis_bg(t: &Theme, kind: DiffLineKind) -> Option<Color> {
     match kind {
-        DiffLineKind::Add => Some(ADD_EMPH_BG),
-        DiffLineKind::Delete => Some(DEL_EMPH_BG),
+        DiffLineKind::Add => opt_bg(t.added_word_bg),
+        DiffLineKind::Delete => opt_bg(t.deleted_word_bg),
         DiffLineKind::Context => None,
     }
 }
 
 fn styled_spans_to_ratatui(
+    t: &Theme,
     styled: &[StyledSpan],
     base_bg: Option<Color>,
     emph_bg: Option<Color>,
@@ -1968,7 +2427,7 @@ fn styled_spans_to_ratatui(
     styled
         .iter()
         .map(|sp| {
-            let mut st = token_style(sp.kind);
+            let mut st = t.token_style(sp.kind);
             if sp.emphasized {
                 if let Some(bg) = emph_bg {
                     st = st.bg(bg);
@@ -2018,10 +2477,7 @@ fn clip_and_pad_spans(
     }
 
     if used < max_width {
-        let mut pad_style = Style::default();
-        if let Some(bg) = fill_bg {
-            pad_style = pad_style.bg(bg);
-        }
+        let pad_style = with_opt_bg(Style::default(), fill_bg);
         out.push(Span::styled(" ".repeat(max_width - used), pad_style));
     }
 
@@ -2033,125 +2489,188 @@ fn render_thread_header_line(
     thread_id: &str,
     indent: &str,
     show_hints: bool,
+    area: Rect,
+    row_y: u16,
+    record_hits: bool,
 ) -> Line<'static> {
-    if let Some(t) = app
+    let t = &app.theme;
+    let Some(tr) = app
         .state
         .threads
         .iter()
-        .find(|t| t.id.as_str() == thread_id)
-    {
-        let mut spans = vec![
-            Span::styled(format!("{indent}┌─ "), Style::default().fg(Color::Magenta)),
+        .find(|tr| tr.id.as_str() == thread_id)
+    else {
+        return Line::from(format!("{indent}┌─ [{thread_id}]"));
+    };
+
+    let mut spans = Vec::new();
+    let mut x = area.x;
+    let mut push = |text: String, style: Style| {
+        x = x.saturating_add(text.chars().count() as u16);
+        spans.push(Span::styled(text, style));
+    };
+
+    push(format!("{indent}┌─ "), Style::default().fg(t.thread_fg));
+    push(
+        format!("[{}] ", tr.id),
+        Style::default()
+            .fg(t.thread_fg)
+            .add_modifier(Modifier::BOLD),
+    );
+    push(format!("{} ", tr.intent.label()), intent_style(t, tr.intent));
+    push(
+        format!("({})", tr.status.label()),
+        thread_status_style(t, tr.status),
+    );
+    if tr.anchor.end_line > tr.anchor.start_line {
+        push(
+            format!(" L{}–{}", tr.anchor.start_line, tr.anchor.end_line),
+            Style::default().fg(t.text_muted),
+        );
+    }
+    if let Some(drift) = tr.drift {
+        push(
+            format!(" · {}", drift.label()),
+            Style::default().fg(t.changed_fg),
+        );
+    }
+
+    if tr.intent == ThreadIntent::Explain && tr.status == ThreadStatus::Explained {
+        push("  ".into(), Style::default());
+        drop(push);
+        let btn_text = "[✕ Dismiss (a)]";
+        let btn_w = btn_text.chars().count() as u16;
+        if record_hits && x < area.x.saturating_add(area.width) {
+            let clamped = btn_w.min(area.x.saturating_add(area.width).saturating_sub(x));
+            app.hit_map.borrow_mut().push(
+                Rect::new(x, row_y, clamped, 1),
+                ClickTarget::DismissThread(tr.id.as_str().to_string()),
+            );
+        }
+        spans.push(Span::styled(btn_text.to_string(), chip_accent_style(t)));
+    } else if show_hints {
+        push(
+            "   a:resolve  R:reopen  A:apply".into(),
+            Style::default().fg(t.text_muted),
+        );
+    }
+
+    Line::from(spans)
+}
+
+fn render_thread_body_line(t: &Theme, text: &str, indent: &str) -> Line<'static> {
+    if text.starts_with("Thinking…") {
+        Line::from(vec![
+            Span::styled(format!("{indent}│ "), Style::default().fg(t.accent)),
             Span::styled(
-                format!("[{}] ", t.id),
+                format!("◌ {text}"),
                 Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(t.accent)
+                    .add_modifier(Modifier::ITALIC),
             ),
-            Span::styled(format!("{} ", t.intent.label()), intent_style(t.intent)),
-            Span::styled(
-                format!("({})", t.status.label()),
-                thread_status_style(t.status),
-            ),
-        ];
-        if let Some(drift) = t.drift {
-            spans.push(Span::styled(
-                format!(" · {}", drift.label()),
-                Style::default().fg(Color::Yellow),
-            ));
-        }
-        if show_hints {
-            spans.push(Span::styled(
-                "   a:resolve  R:reopen  A:apply",
-                Style::default().fg(Color::DarkGray),
-            ));
-        }
-        Line::from(spans)
+        ])
     } else {
-        Line::from(format!("{indent}┌─ [{thread_id}]"))
+        Line::from(vec![
+            Span::styled(format!("{indent}│ "), Style::default().fg(t.thread_fg)),
+            Span::styled(text.to_string(), Style::default().fg(t.text)),
+        ])
     }
 }
 
 fn render_thread_reply_line(
+    t: &Theme,
     author: ReplyAuthor,
     round: u32,
     text: &str,
     indent: &str,
 ) -> Line<'static> {
     let (who, who_style) = match author {
-        ReplyAuthor::Agent => ("agent", Style::default().fg(Color::Cyan)),
-        ReplyAuthor::Human => ("human", Style::default().fg(Color::Yellow)),
+        ReplyAuthor::Agent => ("agent", Style::default().fg(t.accent)),
+        ReplyAuthor::Human => ("human", Style::default().fg(t.changed_fg)),
     };
     Line::from(vec![
-        Span::styled(format!("{indent}└─ "), Style::default().fg(Color::Magenta)),
+        Span::styled(format!("{indent}└─ "), Style::default().fg(t.thread_fg)),
         Span::styled(format!("[{who} R{round}] "), who_style),
-        Span::raw(text.to_string()),
+        Span::styled(text.to_string(), Style::default().fg(t.text)),
     ])
 }
 
-fn thread_row_selection_style(selected: bool, focused: bool) -> Style {
+fn thread_row_selection_style(t: &Theme, selected: bool, focused: bool) -> Style {
     if selected && focused {
-        Style::default().bg(Color::DarkGray).fg(Color::White)
+        Style::default().bg(t.selected_bg).fg(t.selected_fg)
     } else if selected {
-        Style::default().add_modifier(Modifier::REVERSED)
+        Style::default().bg(t.selected_unfocused_bg).fg(t.text)
     } else {
-        Style::default()
+        with_opt_bg(Style::default().fg(t.text), opt_bg(t.thread_bg))
     }
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let t = &app.theme;
     let text = if let Some(ref msg) = app.status_message {
         Line::from(vec![
-            Span::styled(" ● ", Style::default().fg(Color::Yellow)),
-            Span::raw(msg.as_str()),
-            Span::styled("   [?:help  q:quit]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" ● ", Style::default().fg(t.changed_fg)),
+            Span::styled(msg.as_str(), Style::default().fg(t.text)),
+            Span::styled("   [?:help  q:quit]", Style::default().fg(t.text_muted)),
         ])
     } else if area.width < NARROW_WIDTH_THRESHOLD {
         let hint = match app.view_mode {
-            ViewMode::SymbolTree => " j/k:move l/Enter:expand f:file c:comment v:scope ?:help",
+            ViewMode::SymbolTree => " j/k:move l/Enter:expand f:file c:comment x:explain v:scope ?:help",
             ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
-                " j/k:move e:gap |:split c:comment n/N:thread Esc:tree ?:help"
+                " j/k:move e:gap |:split c:comment x:explain n/N:thread Esc:tree ?:help"
             }
         };
-        Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray)))
+        Line::from(Span::styled(hint, Style::default().fg(t.text_muted)))
     } else {
         let hint = match (app.focus, app.view_mode) {
             (Focus::FileRail, _) => {
-                " j/k:move h/l:folder Enter:open Space:mark file v:scope B:branch C:commit Tab:main ?:help"
+                " j/k:move h/l:folder Enter:open Space:✓ Ctrl+P:files /:search @:agent v:scope ?:help"
             }
             (Focus::Main, ViewMode::SymbolTree) => {
-                " j/k:move Enter/l:expand h:collapse f:file 2:diff c/x:comment Space:✓ u:all v:scope ?:help"
+                " j/k:move Shift+↓:range c:comment x:explain Q:question K:hover /:search v:scope ?:help"
             }
             (Focus::Main, ViewMode::SymbolDiff | ViewMode::FullFileDiff) => {
-                " j/k:move |:split e/E:context c/x:comment n/N:thread V:mark file v:scope Esc:tree ?:help"
+                " j/k:move Shift+↓:range |:split e/E:ctx c:comment x:explain K:hover n/N:thread Esc:tree ?:help"
             }
         };
-        Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray)))
+        Line::from(Span::styled(hint, Style::default().fg(t.text_muted)))
     };
     frame.render_widget(Paragraph::new(text), area);
 }
 
 fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &ComposerState) {
-    let height = if comp.is_suggestion() { 13 } else { 10 };
-    let modal = centered_rect(area, 84, height);
+    let t = &app.theme;
+    let extra_snip_lines = match &comp.mode {
+        ComposerMode::NewThread { anchor, .. } => {
+            anchor.snippet.lines().count().clamp(1, 3).saturating_sub(1) as u16
+        }
+        ComposerMode::ReopenThread { .. } => 0,
+    };
+    let height = (if comp.is_suggestion() { 15 } else { 12 }) + extra_snip_lines;
+    let modal = centered_rect(area, 84, height.min(area.height.saturating_sub(2).max(8)));
     app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
     frame.render_widget(Clear, modal);
 
-    let (title, quote_line, hint) = match &comp.mode {
+    let (title, quote_lines, hint) = match &comp.mode {
         ComposerMode::NewThread {
             anchor,
             intent,
             line_kind,
         } => {
+            let line_part = if anchor.end_line > anchor.start_line {
+                format!("{}:{}-{}", anchor.file, anchor.start_line, anchor.end_line)
+            } else {
+                format!("{}:{}", anchor.file, anchor.start_line)
+            };
             let loc = match &anchor.symbol_path {
-                Some(sym) => format!("{}:{} ({sym})", anchor.file, anchor.start_line),
-                None => format!("{}:{}", anchor.file, anchor.start_line),
+                Some(sym) => format!("{line_part} ({sym})"),
+                None => line_part,
             };
             let (badge, prefix, badge_color) = match line_kind {
-                Some(DiffLineKind::Add) => ("+ added", "+", Color::Green),
-                Some(DiffLineKind::Delete) => ("- deleted", "-", Color::Red),
-                Some(DiffLineKind::Context) => ("context", " ", Color::DarkGray),
-                None => ("symbol", " ", Color::Cyan),
+                Some(DiffLineKind::Add) => ("+ added", "+", t.added_fg),
+                Some(DiffLineKind::Delete) => ("- deleted", "-", t.deleted_fg),
+                Some(DiffLineKind::Context) => ("context", " ", t.text_muted),
+                None => ("symbol", " ", t.accent),
             };
             let title = format!(" New Thread [{}] · {loc} [{badge}] ", intent.label());
             let line_tag = if anchor.end_line > anchor.start_line {
@@ -2159,47 +2678,81 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
             } else {
                 format!("L{}", anchor.start_line)
             };
-            let max_snip = (modal.width as usize).saturating_sub(14 + line_tag.len()).max(12);
-            let snip = if anchor.snippet.is_empty() {
-                "(empty line)".to_string()
+            let max_snip = (modal.width as usize)
+                .saturating_sub(14 + line_tag.len())
+                .max(12);
+            let mut q_lines = Vec::new();
+            let raw_lines: Vec<&str> = anchor.snippet.lines().collect();
+            if raw_lines.is_empty() {
+                q_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("> {line_tag}: "),
+                        Style::default().fg(t.text_muted),
+                    ),
+                    Span::styled(
+                        format!("{prefix} "),
+                        Style::default()
+                            .fg(badge_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("(empty line)", Style::default().fg(t.text_dim)),
+                ]));
             } else {
-                truncate_ellipsis(anchor.snippet.trim_end(), max_snip)
-            };
-            let quote = Line::from(vec![
-                Span::styled(
-                    format!("> {line_tag}: "),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    format!("{prefix} "),
-                    Style::default()
-                        .fg(badge_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(snip, Style::default().fg(Color::White)),
-            ]);
+                for (i, raw_ln) in raw_lines.iter().take(3).enumerate() {
+                    let tag = if i == 0 {
+                        format!("> {line_tag}: ")
+                    } else {
+                        format!("> {:width$}  ", "", width = line_tag.len())
+                    };
+                    q_lines.push(Line::from(vec![
+                        Span::styled(tag, Style::default().fg(t.text_muted)),
+                        Span::styled(
+                            format!("{prefix} "),
+                            Style::default()
+                                .fg(badge_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            truncate_ellipsis(raw_ln.trim_end(), max_snip),
+                            Style::default().fg(t.text),
+                        ),
+                    ]));
+                }
+            }
             let hint = if *intent == ThreadIntent::Suggestion {
-                "Tab: cycle intent · ↑/↓: comment/replacement · Enter: save · Esc: cancel"
+                "Tab: cycle intent · ↑/↓: comment/replacement · Esc: cancel"
             } else {
-                "Tab: cycle intent (fix/question/explain/suggestion/nit) · Enter: save · Esc: cancel"
+                "Tab: cycle intent (fix/question/explain/suggestion/nit) · Esc: cancel"
             };
-            (title, Some(quote), hint)
+            (title, q_lines, hint)
         }
         ComposerMode::ReopenThread { thread_id } => (
             format!(" Reopen {thread_id} with follow-up "),
-            None,
-            "Enter: reopen thread · Esc: cancel",
+            Vec::new(),
+            "Esc: cancel",
         ),
     };
 
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_style(Style::default().fg(t.changed_fg))
+        .style(modal_block_style(t));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
-    if let Some(q) = quote_line {
-        lines.push(q);
+    if !quote_lines.is_empty() {
+        lines.extend(quote_lines);
         lines.push(Line::raw(""));
     }
 
@@ -2210,16 +2763,16 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
             } else {
                 "Comment:  "
             },
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(t.accent),
         ),
-        Span::raw(comp.body.as_str()),
+        Span::styled(comp.body.as_str(), Style::default().fg(t.text)),
         Span::styled(
             if comp.active_field == ComposerField::Body {
                 "▏"
             } else {
                 ""
             },
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(t.changed_fg),
         ),
     ]));
 
@@ -2232,29 +2785,75 @@ fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &Comp
                 } else {
                     "Replace:  "
                 },
-                Style::default().fg(Color::Green),
+                Style::default().fg(t.added_fg),
             ),
-            Span::raw(comp.suggestion.as_str()),
+            Span::styled(comp.suggestion.as_str(), Style::default().fg(t.text)),
             Span::styled(
                 if comp.active_field == ComposerField::Suggestion {
                     "▏"
                 } else {
                     ""
                 },
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(t.changed_fg),
             ),
         ]));
     }
 
-    lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(
-        hint,
-        Style::default().fg(Color::DarkGray),
-    )));
-
     frame.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
-        modal,
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        sections[0],
+    );
+
+    // Clickable dual-submit action row.
+    let send_now_label = if cfg!(target_os = "macos") {
+        "[Cmd/Ctrl+Enter: Send Now]"
+    } else {
+        "[Ctrl+Enter: Send Now]"
+    };
+    let add_label = "[Enter: Add Comment]";
+    let mut act_spans: Vec<Span<'static>> = Vec::new();
+    let mut ax = sections[1].x;
+    let act_y = sections[1].y;
+
+    let mut push_btn = |text: String, style: Style, target: Option<ClickTarget>| {
+        let w = text.chars().count() as u16;
+        if let Some(tg) = target
+            && ax < sections[1].x.saturating_add(sections[1].width)
+        {
+            let clamped = w.min(
+                sections[1]
+                    .x
+                    .saturating_add(sections[1].width)
+                    .saturating_sub(ax),
+            );
+            app.hit_map
+                .borrow_mut()
+                .push(Rect::new(ax, act_y, clamped, 1), tg);
+        }
+        ax = ax.saturating_add(w);
+        act_spans.push(Span::styled(text, style));
+    };
+
+    push_btn(" ".into(), Style::default(), None);
+    push_btn(
+        add_label.to_string(),
+        chip_positive_style(t),
+        Some(ClickTarget::ComposerAddDraft),
+    );
+    push_btn("  ".into(), Style::default(), None);
+    push_btn(
+        send_now_label.to_string(),
+        chip_accent_style(t),
+        Some(ClickTarget::ComposerSendNow),
+    );
+
+    frame.render_widget(Paragraph::new(Line::from(act_spans)), sections[1]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(" {hint}"),
+            Style::default().fg(t.text_muted),
+        ))),
+        sections[2],
     );
 }
 
@@ -2265,6 +2864,7 @@ fn draw_scope_menu_overlay(
     selected: usize,
     commits: &[CommitInfo],
 ) {
+    let t = &app.theme;
     let items_data = app.scope_menu_items(commits);
     let desired_h = (items_data.len() as u16 + 4).clamp(10, 22);
     let modal = centered_rect(area, 82, area.height.saturating_sub(2).min(desired_h));
@@ -2274,7 +2874,8 @@ fn draw_scope_menu_overlay(
     let block = Block::default()
         .title(" Diff Scope [Enter/click: select  B: branches  C: commits  Esc: close] ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_style(Style::default().fg(t.changed_fg))
+        .style(modal_block_style(t));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
@@ -2302,40 +2903,52 @@ fn draw_scope_menu_overlay(
                 Span::styled("  All Changes ", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(
                     format!("(Branch vs {base_label})"),
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(t.accent),
                 ),
             ]),
             ScopeMenuItem::Uncommitted => Line::from(vec![
-                Span::styled("  Uncommitted changes ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled("(working tree vs HEAD)", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "  Uncommitted changes ",
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("(working tree vs HEAD)", Style::default().fg(t.text_muted)),
             ]),
             ScopeMenuItem::LastCommit => Line::from(vec![
                 Span::styled("  Last Commit ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled("(HEAD)", Style::default().fg(Color::DarkGray)),
+                Span::styled("(HEAD)", Style::default().fg(t.text_muted)),
             ]),
             ScopeMenuItem::LastTurn => Line::from(vec![
                 Span::styled("  Last Turn ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled("(since previous snapshot)", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "(since previous snapshot)",
+                    Style::default().fg(t.text_muted),
+                ),
             ]),
             ScopeMenuItem::Interdiff => Line::from(vec![
-                Span::styled("  Round Interdiff ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled("(changes since last dispatch)", Style::default().fg(Color::Magenta)),
+                Span::styled(
+                    "  Round Interdiff ",
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "(changes since last dispatch)",
+                    Style::default().fg(t.focus_fg),
+                ),
             ]),
             ScopeMenuItem::PickBranch => Line::from(vec![
-                Span::styled("  Compare with Branch... ", Style::default().fg(Color::Yellow)),
-                Span::styled("[B]", Style::default().fg(Color::DarkGray)),
+                Span::styled("  Compare with Branch... ", Style::default().fg(t.changed_fg)),
+                Span::styled("[B]", Style::default().fg(t.text_muted)),
             ]),
             ScopeMenuItem::PickCommit => Line::from(vec![
-                Span::styled("  Pick Commit... ", Style::default().fg(Color::Yellow)),
-                Span::styled("[C]", Style::default().fg(Color::DarkGray)),
+                Span::styled("  Pick Commit... ", Style::default().fg(t.changed_fg)),
+                Span::styled("[C]", Style::default().fg(t.text_muted)),
             ]),
             ScopeMenuItem::RecentCommit(c) => {
                 let subj_max = max_w.saturating_sub(24).max(12);
                 Line::from(vec![
-                    Span::styled("  commit ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("  commit ", Style::default().fg(t.text_muted)),
                     Span::styled(
                         format!("{} ", c.short_sha),
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(t.changed_fg),
                     ),
                     Span::raw(truncate_ellipsis(&c.subject, subj_max)),
                     Span::styled(
@@ -2344,21 +2957,13 @@ fn draw_scope_menu_overlay(
                         } else {
                             format!("  ({})", c.relative_time)
                         },
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(t.text_muted),
                     ),
                 ])
             }
         };
 
-        let style = if idx == clamped {
-            Style::default()
-                .bg(Color::Blue)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        list_items.push(ListItem::new(line).style(style));
+        list_items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
     }
 
     frame.render_widget(List::new(list_items), inner);
@@ -2372,6 +2977,7 @@ fn draw_branch_picker_overlay(
     filter: &str,
     branches: &[BranchInfo],
 ) {
+    let t = &app.theme;
     let modal = centered_rect(area, 82, area.height.saturating_sub(4).min(20));
     app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
     frame.render_widget(Clear, modal);
@@ -2379,7 +2985,8 @@ fn draw_branch_picker_overlay(
     let block = Block::default()
         .title(" Compare with Branch [type: filter  Enter/click: select  Esc: close] ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(Style::default().fg(t.border_active))
+        .style(modal_block_style(t));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
@@ -2389,19 +2996,22 @@ fn draw_branch_picker_overlay(
         .split(inner);
 
     let filter_line = Line::from(vec![
-        Span::styled(" Filter > ", Style::default().fg(Color::Cyan)),
-        Span::raw(if filter.is_empty() {
-            "(type branch name)"
-        } else {
-            filter
-        }),
+        Span::styled(" Filter > ", Style::default().fg(t.accent)),
+        Span::styled(
+            if filter.is_empty() {
+                "(type branch name)"
+            } else {
+                filter
+            },
+            Style::default().fg(if filter.is_empty() { t.text_muted } else { t.text }),
+        ),
     ]);
     frame.render_widget(Paragraph::new(filter_line), chunks[0]);
 
     let filtered = App::filtered_branches(branches, filter);
     if filtered.is_empty() {
         frame.render_widget(
-            Paragraph::new(" No matching branches.").style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(" No matching branches.").style(Style::default().fg(t.text_muted)),
             chunks[1],
         );
         return;
@@ -2435,23 +3045,15 @@ fn draw_branch_picker_overlay(
         };
         let subj_max = max_w.saturating_sub(b.name.chars().count() + 8).max(8);
         let line = Line::from(vec![
-            Span::styled(format!(" {tag}"), Style::default().fg(Color::Green)),
+            Span::styled(format!(" {tag}"), Style::default().fg(t.added_fg)),
             Span::styled(b.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
             Span::raw("  "),
             Span::styled(
                 truncate_ellipsis(&b.subject, subj_max),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(t.text_muted),
             ),
         ]);
-        let style = if idx == clamped {
-            Style::default()
-                .bg(Color::Blue)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        items.push(ListItem::new(line).style(style));
+        items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
     }
 
     frame.render_widget(List::new(items), chunks[1]);
@@ -2465,6 +3067,7 @@ fn draw_commit_picker_overlay(
     filter: &str,
     commits: &[CommitInfo],
 ) {
+    let t = &app.theme;
     let modal = centered_rect(area, 86, area.height.saturating_sub(4).min(22));
     app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
     frame.render_widget(Clear, modal);
@@ -2472,7 +3075,8 @@ fn draw_commit_picker_overlay(
     let block = Block::default()
         .title(" Pick Commit [type: filter sha/subject/author  Enter/click: inspect  Esc: close] ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_style(Style::default().fg(t.changed_fg))
+        .style(modal_block_style(t));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
@@ -2482,19 +3086,22 @@ fn draw_commit_picker_overlay(
         .split(inner);
 
     let filter_line = Line::from(vec![
-        Span::styled(" Filter > ", Style::default().fg(Color::Yellow)),
-        Span::raw(if filter.is_empty() {
-            "(type sha, message, or author)"
-        } else {
-            filter
-        }),
+        Span::styled(" Filter > ", Style::default().fg(t.changed_fg)),
+        Span::styled(
+            if filter.is_empty() {
+                "(type sha, message, or author)"
+            } else {
+                filter
+            },
+            Style::default().fg(if filter.is_empty() { t.text_muted } else { t.text }),
+        ),
     ]);
     frame.render_widget(Paragraph::new(filter_line), chunks[0]);
 
     let filtered = App::filtered_commits(commits, filter);
     if filtered.is_empty() {
         frame.render_widget(
-            Paragraph::new(" No matching commits.").style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(" No matching commits.").style(Style::default().fg(t.text_muted)),
             chunks[1],
         );
         return;
@@ -2530,57 +3137,74 @@ fn draw_commit_picker_overlay(
             Span::styled(
                 format!("{} ", c.short_sha),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(t.changed_fg)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(truncate_ellipsis(&c.subject, subj_max)),
             Span::raw("  "),
-            Span::styled(meta, Style::default().fg(Color::DarkGray)),
+            Span::styled(meta, Style::default().fg(t.text_muted)),
         ]);
-        let style = if idx == clamped {
-            Style::default()
-                .bg(Color::Blue)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        items.push(ListItem::new(line).style(style));
+        items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
     }
 
     frame.render_widget(List::new(items), chunks[1]);
 }
 
 fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: usize) {
+    let t = &app.theme;
     let modal = centered_rect(area, 88, area.height.saturating_sub(4).min(22));
     app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
     frame.render_widget(Clear, modal);
 
     let block = Block::default()
         .title(format!(
-            " Threads ({}) [Enter/click: jump  a: resolve  R: reopen  Esc: close] ",
+            " Threads ({}) [Enter/click: jump  a: resolve  R: reopen  s/S: send  Esc: close] ",
             app.state.threads.len()
         ))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Magenta));
+        .border_style(Style::default().fg(t.thread_fg))
+        .style(modal_block_style(t));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
     if app.state.threads.is_empty() {
         frame.render_widget(
-            Paragraph::new("No threads yet. Press `c` or `x` on any symbol or diff line.")
-                .style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new("No threads yet. Press `c`, `x`, or `Q` on any symbol or diff line.")
+                .style(Style::default().fg(t.text_muted)),
             inner,
         );
         return;
     }
 
-    let visible_height = inner.height as usize;
+    let pending = app.pending_send_count();
+    let list_area = if pending > 0 && inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        let banner_text = if pending == 1 {
+            " [Send All 1 Comment Now (s/S)] ".to_string()
+        } else {
+            format!(" [Send All {pending} Comments Now (s/S)] ")
+        };
+        app.hit_map
+            .borrow_mut()
+            .push(chunks[0], ClickTarget::SendAllPending);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(banner_text, chip_thread_style(t)))),
+            chunks[0],
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    let visible_height = list_area.height as usize;
     let clamped = selected.min(app.state.threads.len().saturating_sub(1));
     let scroll = compute_scroll(clamped, app.state.threads.len(), visible_height);
 
     let mut items = Vec::new();
-    for (vis_idx, (idx, t)) in app
+    for (vis_idx, (idx, tr)) in app
         .state
         .threads
         .iter()
@@ -2589,92 +3213,659 @@ fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: 
         .take(visible_height)
         .enumerate()
     {
-        let row_y = inner.y.saturating_add(vis_idx as u16);
+        let row_y = list_area.y.saturating_add(vis_idx as u16);
         app.hit_map.borrow_mut().push(
-            Rect::new(inner.x, row_y, inner.width, 1),
+            Rect::new(list_area.x, row_y, list_area.width, 1),
             ClickTarget::OverlayItem(idx),
         );
 
+        let loc = if tr.anchor.end_line > tr.anchor.start_line {
+            format!(
+                "{}:{}-{} ",
+                tr.anchor.file, tr.anchor.start_line, tr.anchor.end_line
+            )
+        } else {
+            format!("{}:{} ", tr.anchor.file, tr.anchor.start_line)
+        };
+
         let mut spans = vec![
             Span::styled(
-                format!("{} ", t.id),
+                format!("{} ", tr.id),
                 Style::default()
-                    .fg(Color::Magenta)
+                    .fg(t.thread_fg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("[{}] ", t.intent.label()), intent_style(t.intent)),
             Span::styled(
-                format!("({}) ", t.status.label()),
-                thread_status_style(t.status),
+                format!("[{}] ", tr.intent.label()),
+                intent_style(t, tr.intent),
+            ),
+            Span::styled(
+                format!("({}) ", tr.status.label()),
+                thread_status_style(t, tr.status),
             ),
         ];
-        if let Some(drift) = t.drift {
+        if let Some(drift) = tr.drift {
             spans.push(Span::styled(
                 format!("<{}> ", drift.label()),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(t.changed_fg),
             ));
         }
-        spans.push(Span::styled(
-            format!("{}:{} ", t.anchor.file, t.anchor.start_line),
-            Style::default().fg(Color::Cyan),
-        ));
-        spans.push(Span::raw(truncate_str(&t.body, 40)));
+        spans.push(Span::styled(loc, Style::default().fg(t.accent)));
+        spans.push(Span::raw(truncate_str(&tr.body, 40)));
 
-        let style = if idx == clamped {
-            Style::default()
-                .bg(Color::Blue)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        items.push(ListItem::new(Line::from(spans)).style(style));
+        items.push(ListItem::new(Line::from(spans)).style(list_selection_style(t, idx == clamped, true)));
     }
 
-    frame.render_widget(List::new(items), inner);
+    frame.render_widget(List::new(items), list_area);
 }
 
-fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let modal = centered_rect(area, 82, area.height.saturating_sub(2).min(24));
+enum ContentDisplayRow<'a> {
+    FileHeader { file: &'a str, count: usize },
+    Match { match_idx: usize, item: &'a ContentMatch },
+}
+
+fn draw_quick_search_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    qs: &QuickSearchState,
+) {
+    let t = &app.theme;
+    let modal = centered_rect(area, 88, area.height.saturating_sub(3).min(24));
+    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
+    frame.render_widget(Clear, modal);
+
+    let title = match qs.mode {
+        SearchMode::Files => {
+            " Quick Open [Tab: Content  Enter/click: open  Esc: close] "
+        }
+        SearchMode::Content => {
+            " Search Changed Files [Tab: Files  Alt+C: Aa  Alt+D: Changed only  Enter/click: jump  Esc: close] "
+        }
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.border_active))
+        .style(modal_block_style(t));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    // Precompute results so we can display counts in the tab header.
+    let file_hits = if qs.mode == SearchMode::Files {
+        app.quick_file_hits(&qs.query)
+    } else {
+        Vec::new()
+    };
+    let content_matches = if qs.mode == SearchMode::Content {
+        app.content_search_matches(&qs.query, qs.case_sensitive, qs.changed_only)
+    } else {
+        Vec::new()
+    };
+
+    // Row 0: Tabs [Files | Content (Tab)] + Content toggles [Aa] [Changed only] + counts.
+    let mut tab_spans: Vec<Span<'static>> = Vec::new();
+    let mut tx = chunks[0].x;
+    let ty = chunks[0].y;
+    let mut push_tab = |text: String, style: Style, target: Option<ClickTarget>| {
+        let w = text.chars().count() as u16;
+        if let Some(tg) = target
+            && tx < chunks[0].x.saturating_add(chunks[0].width)
+        {
+            let clamped = w.min(chunks[0].x.saturating_add(chunks[0].width).saturating_sub(tx));
+            app.hit_map
+                .borrow_mut()
+                .push(Rect::new(tx, ty, clamped, 1), tg);
+        }
+        tx = tx.saturating_add(w);
+        tab_spans.push(Span::styled(text, style));
+    };
+
+    push_tab(" ".into(), Style::default(), None);
+    let files_style = if qs.mode == SearchMode::Files {
+        chip_accent_style(t)
+    } else {
+        Style::default().fg(t.text_muted)
+    };
+    let content_style = if qs.mode == SearchMode::Content {
+        chip_accent_style(t)
+    } else {
+        Style::default().fg(t.text_muted)
+    };
+    push_tab(
+        "[Files]".into(),
+        files_style,
+        Some(ClickTarget::QuickSearchSetMode(SearchMode::Files)),
+    );
+    push_tab(" ".into(), Style::default(), None);
+    push_tab(
+        "[Content]".into(),
+        content_style,
+        Some(ClickTarget::QuickSearchSetMode(SearchMode::Content)),
+    );
+    push_tab(" (Tab)".into(), Style::default().fg(t.text_muted), None);
+
+    if qs.mode == SearchMode::Content {
+        push_tab("  ".into(), Style::default(), None);
+        let aa_style = if qs.case_sensitive {
+            chip_primary_style(t)
+        } else {
+            Style::default().fg(t.text_muted)
+        };
+        let chg_style = if qs.changed_only {
+            chip_primary_style(t)
+        } else {
+            Style::default().fg(t.text_muted)
+        };
+        push_tab(
+            "[Aa]".into(),
+            aa_style,
+            Some(ClickTarget::QuickSearchToggleCase),
+        );
+        push_tab(" ".into(), Style::default(), None);
+        push_tab(
+            "[Changed only]".into(),
+            chg_style,
+            Some(ClickTarget::QuickSearchToggleChangedOnly),
+        );
+
+        if !qs.query.trim().is_empty() {
+            let mut distinct_files = 0usize;
+            let mut last_file: Option<&str> = None;
+            for m in &content_matches {
+                if last_file != Some(m.file.as_str()) {
+                    distinct_files += 1;
+                    last_file = Some(m.file.as_str());
+                }
+            }
+            push_tab(
+                format!("  {} matches in {} file(s)", content_matches.len(), distinct_files),
+                Style::default().fg(t.text_dim),
+                None,
+            );
+        }
+    } else {
+        push_tab(
+            format!("  {} hit(s)", file_hits.len()),
+            Style::default().fg(t.text_dim),
+            None,
+        );
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
+
+    // Row 1: Query input.
+    let placeholder = match qs.mode {
+        SearchMode::Files => "(type file path or symbol name)",
+        SearchMode::Content => "(type text to search in changed files)",
+    };
+    let input_line = Line::from(vec![
+        Span::styled(" > ", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+        if qs.query.is_empty() {
+            Span::styled(placeholder, Style::default().fg(t.text_muted))
+        } else {
+            Span::styled(qs.query.as_str(), Style::default().fg(t.text))
+        },
+        Span::styled("▏", Style::default().fg(t.changed_fg)),
+    ]);
+    frame.render_widget(Paragraph::new(input_line), chunks[1]);
+
+    // Row 2+: Results list.
+    let list_area = chunks[2];
+    let visible_height = list_area.height as usize;
+    let max_w = list_area.width as usize;
+
+    match qs.mode {
+        SearchMode::Files => {
+            if file_hits.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(" No matching files or symbols.")
+                        .style(Style::default().fg(t.text_muted)),
+                    list_area,
+                );
+                return;
+            }
+            let clamped = qs.selected.min(file_hits.len().saturating_sub(1));
+            let scroll = compute_scroll(clamped, file_hits.len(), visible_height);
+            let mut items = Vec::new();
+            for (vis_idx, (idx, hit)) in file_hits
+                .iter()
+                .enumerate()
+                .skip(scroll)
+                .take(visible_height)
+                .enumerate()
+            {
+                let row_y = list_area.y.saturating_add(vis_idx as u16);
+                app.hit_map.borrow_mut().push(
+                    Rect::new(list_area.x, row_y, list_area.width, 1),
+                    ClickTarget::OverlayItem(idx),
+                );
+                let line = match hit {
+                    FileSearchHit::ChangedFile { path, detail, .. } => Line::from(vec![
+                        Span::styled(" [chg]  ", Style::default().fg(t.changed_fg)),
+                        Span::styled(
+                            truncate_ellipsis(path, max_w.saturating_sub(22).max(12)),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("  {detail}"), Style::default().fg(t.text_muted)),
+                    ]),
+                    FileSearchHit::ChangedSymbol {
+                        file,
+                        symbol,
+                        line,
+                        detail,
+                        ..
+                    } => Line::from(vec![
+                        Span::styled(" [sym]  ", Style::default().fg(t.accent)),
+                        Span::styled(symbol.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            format!("  {file}:{line}  ({detail})"),
+                            Style::default().fg(t.text_muted),
+                        ),
+                    ]),
+                    FileSearchHit::RepoFile { path } => Line::from(vec![
+                        Span::styled(" [repo] ", Style::default().fg(t.text_muted)),
+                        Span::raw(truncate_ellipsis(path, max_w.saturating_sub(10).max(12))),
+                    ]),
+                };
+                items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+            }
+            frame.render_widget(List::new(items), list_area);
+        }
+        SearchMode::Content => {
+            if qs.query.trim().is_empty() {
+                frame.render_widget(
+                    Paragraph::new(" Type a query to search across changed files.")
+                        .style(Style::default().fg(t.text_muted)),
+                    list_area,
+                );
+                return;
+            }
+            if content_matches.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(" No matching lines.")
+                        .style(Style::default().fg(t.text_muted)),
+                    list_area,
+                );
+                return;
+            }
+
+            let mut per_file_counts: HashMap<&str, usize> = HashMap::new();
+            for m in &content_matches {
+                *per_file_counts.entry(m.file.as_str()).or_insert(0) += 1;
+            }
+
+            let mut display_rows: Vec<ContentDisplayRow<'_>> =
+                Vec::with_capacity(content_matches.len() + per_file_counts.len());
+            let mut last_file: Option<&str> = None;
+            let clamped = qs.selected.min(content_matches.len().saturating_sub(1));
+            let mut selected_display_idx = 0usize;
+
+            for (match_idx, item) in content_matches.iter().enumerate() {
+                if last_file != Some(item.file.as_str()) {
+                    let count = *per_file_counts.get(item.file.as_str()).unwrap_or(&0);
+                    display_rows.push(ContentDisplayRow::FileHeader {
+                        file: item.file.as_str(),
+                        count,
+                    });
+                    last_file = Some(item.file.as_str());
+                }
+                if match_idx == clamped {
+                    selected_display_idx = display_rows.len();
+                }
+                display_rows.push(ContentDisplayRow::Match { match_idx, item });
+            }
+
+            let mut scroll = compute_scroll(selected_display_idx, display_rows.len(), visible_height);
+            if scroll > 0
+                && scroll == selected_display_idx
+                && matches!(display_rows.get(scroll - 1), Some(ContentDisplayRow::FileHeader { .. }))
+            {
+                scroll -= 1;
+            }
+
+            let mut items = Vec::new();
+            for (vis_idx, drow) in display_rows
+                .iter()
+                .skip(scroll)
+                .take(visible_height)
+                .enumerate()
+            {
+                let row_y = list_area.y.saturating_add(vis_idx as u16);
+                match drow {
+                    ContentDisplayRow::FileHeader { file, count } => {
+                        let line = Line::from(vec![
+                            Span::styled(" ── ", Style::default().fg(t.border_inactive)),
+                            Span::styled(
+                                (*file).to_string(),
+                                Style::default()
+                                    .fg(t.accent)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" ({count})"),
+                                Style::default().fg(t.text_muted),
+                            ),
+                        ]);
+                        items.push(ListItem::new(line));
+                    }
+                    ContentDisplayRow::Match { match_idx, item } => {
+                        app.hit_map.borrow_mut().push(
+                            Rect::new(list_area.x, row_y, list_area.width, 1),
+                            ClickTarget::OverlayItem(*match_idx),
+                        );
+                        let is_sel = *match_idx == clamped;
+                        let tag = if item.is_changed_line { "+" } else { " " };
+                        let tag_style = if item.is_changed_line {
+                            Style::default().fg(t.added_fg).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(t.text_muted)
+                        };
+                        let snippet_max = max_w.saturating_sub(14).max(12);
+                        let line = Line::from(vec![
+                            Span::raw("   "),
+                            Span::styled(tag, tag_style),
+                            Span::styled(
+                                format!("L{:>4}: ", item.line),
+                                Style::default().fg(t.text_muted),
+                            ),
+                            Span::raw(truncate_ellipsis(item.text.trim(), snippet_max)),
+                        ]);
+                        items.push(
+                            ListItem::new(line).style(list_selection_style(t, is_sel, true)),
+                        );
+                    }
+                }
+            }
+            frame.render_widget(List::new(items), list_area);
+        }
+    }
+}
+
+fn draw_agent_picker_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    selected: usize,
+    panes: &[AgentPane],
+) {
+    let t = &app.theme;
+    let queued = app.queued_thread_count();
+    let desired_h = (panes.len() as u16 + 5 + u16::from(queued > 0)).clamp(8, 20);
+    let modal = centered_rect(area, 84, area.height.saturating_sub(4).min(desired_h));
     app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
     frame.render_widget(Clear, modal);
 
     let block = Block::default()
-        .title(" Rex Scope Keybindings & Mouse [Esc or ? to close] ")
+        .title(" Link Agent Pane [@ · Enter/click: link · f: flush queued · Esc: close] ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(Style::default().fg(t.added_fg))
+        .style(modal_block_style(t));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
 
+    let list_area = if queued > 0 && inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        app.hit_map
+            .borrow_mut()
+            .push(chunks[0], ClickTarget::AgentPickerFlushQueued);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" [Flush {queued} queued thread(s) now (f)] "),
+                chip_thread_style(t),
+            ))),
+            chunks[0],
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if panes.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" No Rex agent panes detected. Launch rex-scope inside Rex alongside an agent pane.")
+                .style(Style::default().fg(t.text_muted))
+                .wrap(Wrap { trim: false }),
+            list_area,
+        );
+        return;
+    }
+
+    let visible_height = list_area.height as usize;
+    let clamped = selected.min(panes.len().saturating_sub(1));
+    let scroll = compute_scroll(clamped, panes.len(), visible_height);
+    let max_w = list_area.width as usize;
+
+    let mut items = Vec::new();
+    for (vis_idx, (idx, pane)) in panes
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(visible_height)
+        .enumerate()
+    {
+        let row_y = list_area.y.saturating_add(vis_idx as u16);
+        app.hit_map.borrow_mut().push(
+            Rect::new(list_area.x, row_y, list_area.width, 1),
+            ClickTarget::OverlayItem(idx),
+        );
+
+        let is_linked = app.state.rex.agent_block_id.as_deref() == Some(pane.block_id.as_str());
+        let linked_marker = if is_linked { "● " } else { "  " };
+        let status_style = match pane.status {
+            AgentActivity::Idle | AgentActivity::Done => Style::default().fg(t.added_fg),
+            AgentActivity::Working => Style::default().fg(t.changed_fg),
+            AgentActivity::Blocked | AgentActivity::Error => Style::default().fg(t.deleted_fg),
+            AgentActivity::Unknown => Style::default().fg(t.text_muted),
+        };
+        let display = pane.display_name();
+        let cwd_extra = if pane.title.is_some() {
+            pane.cwd
+                .as_deref()
+                .and_then(|c| Path::new(c).file_name())
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|dir| format!(" ({dir})"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let short_tag = format!(" #{}", pane.short_id());
+        let status_tag = format!(" [{}]", pane.status.label());
+        let reserved = 3 + cwd_extra.chars().count() + status_tag.chars().count() + short_tag.chars().count();
+        let name_budget = max_w.saturating_sub(reserved).max(12);
+
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {linked_marker}"),
+                Style::default().fg(t.added_fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                truncate_ellipsis(&display, name_budget),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(cwd_extra, Style::default().fg(t.text_dim)),
+            Span::styled(status_tag, status_style),
+            Span::styled(short_tag, Style::default().fg(t.text_muted)),
+        ]);
+
+        items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+    }
+
+    frame.render_widget(List::new(items), list_area);
+}
+
+fn draw_lsp_hover_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    info: &HoverInfo,
+    selected_ref: usize,
+) {
+    let t = &app.theme;
+    let modal = centered_rect(area, 86, area.height.saturating_sub(3).min(24));
+    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
+    frame.render_widget(Clear, modal);
+
+    let title = if info.references.is_empty() {
+        format!(" LSP Hover · {} [Esc/K: close] ", info.server_name)
+    } else {
+        format!(
+            " LSP Hover · {} [Enter/click ref: jump · j/k · Esc/K: close] ",
+            info.server_name
+        )
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.border_active))
+        .style(modal_block_style(t));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let docs_text = if info.signature_and_docs.trim().is_empty() {
+        "(No hover documentation returned.)".to_string()
+    } else {
+        info.signature_and_docs.clone()
+    };
+
+    if info.references.is_empty() {
+        frame.render_widget(
+            Paragraph::new(docs_text)
+                .style(Style::default().fg(t.text))
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
+    let docs_lines = docs_text.lines().count().clamp(2, 10) as u16;
+    let max_docs_h = (inner.height / 2).max(3);
+    let docs_h = docs_lines.min(max_docs_h);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(docs_h),
+            Constraint::Length(1),
+            Constraint::Min(2),
+        ])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(docs_text)
+            .style(Style::default().fg(t.text))
+            .wrap(Wrap { trim: false }),
+        chunks[0],
+    );
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(" ── References ({}) ──", info.references.len()),
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ))),
+        chunks[1],
+    );
+
+    let ref_area = chunks[2];
+    let visible_height = ref_area.height as usize;
+    let clamped = selected_ref.min(info.references.len().saturating_sub(1));
+    let scroll = compute_scroll(clamped, info.references.len(), visible_height);
+    let mut items = Vec::new();
+    for (vis_idx, (idx, loc)) in info
+        .references
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(visible_height)
+        .enumerate()
+    {
+        let row_y = ref_area.y.saturating_add(vis_idx as u16);
+        app.hit_map.borrow_mut().push(
+            Rect::new(ref_area.x, row_y, ref_area.width, 1),
+            ClickTarget::OverlayItem(idx),
+        );
+        let line = Line::from(vec![
+            Span::styled("  → ", Style::default().fg(t.accent)),
+            Span::styled(loc.file.clone(), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(":{}:{}", loc.line, loc.col),
+                Style::default().fg(t.text_muted),
+            ),
+        ]);
+        items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+    }
+    frame.render_widget(List::new(items), ref_area);
+}
+
+fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let t = &app.theme;
+    let modal = centered_rect(area, 86, area.height.saturating_sub(2).min(28));
+    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
+    frame.render_widget(Clear, modal);
+
+    let rex_toggle = if cfg!(target_os = "macos") {
+        "Shift+Cmd+R"
+    } else {
+        "Ctrl+Shift+R"
+    };
+    let send_now_key = if cfg!(target_os = "macos") {
+        "Cmd/Ctrl+Enter"
+    } else {
+        "Ctrl+Enter"
+    };
+
+    let block = Block::default()
+        .title(" Keybindings & Mouse [Esc or ? to close] ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.border_active))
+        .style(modal_block_style(t));
+
+    let heading = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
     let lines = vec![
-        Line::from(Span::styled(
-            "Navigation, Symbols & Diff",
-            Style::default().add_modifier(Modifier::BOLD),
+        Line::from(Span::styled("Navigation, Symbols & Diff", heading)),
+        Line::from(format!(
+            "  {rex_toggle:<15} Toggle Rex Scope inside Rex"
         )),
-        Line::from("  j / k / ↑ / ↓   Move cursor        g / G      Top / Bottom"),
+        Line::from("  j/k / ↑/↓       Move cursor        g / G      Top / Bottom"),
+        Line::from("  Shift+↑/↓ / J   Multi-line range selection (Esc clears range)"),
         Line::from("  Enter / l / →   Expand symbol in place / toggle folder / open file"),
         Line::from("  h / ←           Collapse symbol or folder / jump to parent"),
-        Line::from("  f               Open symbol or code line in Full File Diff"),
-        Line::from("  1 / 2 / 3 (F)   Symbol Tree / Symbol Diff / Full Diff (Esc: back)"),
-        Line::from("  |               Toggle Unified / Split diff (auto-Unified <100 cols)"),
-        Line::from("  e / E           Expand context gap / toggle all unchanged context"),
-        Line::from("  u / [ / ] / z   All symbols / Prev-Next file / Toggle rail   M: Muted  b: Brief"),
+        Line::from("  f / 1 / 2 / 3   Open in Full Diff / Symbol Tree / SymDiff / FullDiff"),
+        Line::from("  | / e / E       Unified↔Split diff / Expand gap / Toggle all context"),
+        Line::from("  u / [ / ] / z   All symbols / Prev-Next file / Toggle rail   M: Muted"),
         Line::raw(""),
-        Line::from(Span::styled(
-            "Scopes, Review & Agent Loop",
-            Style::default().add_modifier(Modifier::BOLD),
+        Line::from(Span::styled("Search, Salience, LSP & Agent Loop", heading)),
+        Line::from("  Ctrl+P / /      Quick open files & symbols / Content search (}/{} next/prev)"),
+        Line::from("  v / Shift+Tab   Scope menu / Cycle scope    B: Branch   C: Commit"),
+        Line::from("  b / 1..9 / I    Toggle Brief / Jump brief step / Focus-only filter"),
+        Line::from("  K               LSP hover docs + references (Enter jumps to ref)"),
+        Line::from("  Space / V       Mark reviewed (symbol/file/folder) / Mark active file"),
+        Line::from(format!(
+            "  c / Q / x       Comment (Enter=draft, {send_now_key}=send) / Question / Instant Explain"
         )),
-        Line::from("  v / Shift+Tab   Scope menu / Cycle scope    B: Branch picker   C: Commit picker"),
-        Line::from("  Space / V       Mark symbol (or file/folder in rail) / Mark active file viewed"),
-        Line::from("  c / x           Comment (fix) / Explain at line or symbol (Tab cycles intent)"),
-        Line::from("  n / N / d       Next / Prev thread in view / Threads drawer"),
-        Line::from("  a / A / R       Resolve / Apply suggestion / Reopen thread"),
-        Line::from("  s / S / o / r   Dispatch (paste / submit) / Rex viewer / Reload   q: Quit"),
+        Line::from("  n / N / d / @   Next-Prev thread / Threads drawer / Link Agent Picker"),
+        Line::from("  a / A / R       Resolve or dismiss / Apply suggestion / Reopen thread"),
+        Line::from("  s / S / o / r   Dispatch drafts (paste/submit) / Rex viewer / Reload   q: Quit"),
         Line::raw(""),
         Line::from(Span::styled(
             "Mouse  (hold Shift or Option to drag-select native terminal text)",
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            heading,
         )),
-        Line::from("  Click header tabs/scope/layout · Click rail folders/files/✓ · Wheel scrolls"),
-        Line::from("  Click code line to select · Click line-number gutter or [c:Comment]/[x:Explain]"),
+        Line::from("  Click header tabs/scope/layout/drafts/agent · Click rail folders/files/✓"),
+        Line::from("  Click or drag line-number gutter for single/multi-line · Right-click: Explain"),
+        Line::from("  Click Brief steps to jump · Click inline chips & modal buttons · Wheel scrolls"),
     ];
 
     frame.render_widget(
@@ -2703,35 +3894,35 @@ fn compute_scroll(selected: usize, total: usize, visible: usize) -> usize {
     (selected - visible / 2).min(total.saturating_sub(visible))
 }
 
-fn status_file_style(file: &FileDiff) -> Style {
+fn status_file_style(t: &Theme, file: &FileDiff) -> Style {
     use crate::model::FileStatus;
     match file.status {
-        FileStatus::Added | FileStatus::Untracked => Style::default().fg(Color::Green),
-        FileStatus::Deleted => Style::default().fg(Color::Red),
-        FileStatus::Modified | FileStatus::Renamed => Style::default().fg(Color::Yellow),
+        FileStatus::Added | FileStatus::Untracked => Style::default().fg(t.added_fg),
+        FileStatus::Deleted => Style::default().fg(t.deleted_fg),
+        FileStatus::Modified | FileStatus::Renamed => Style::default().fg(t.changed_fg),
     }
 }
 
-fn intent_style(intent: ThreadIntent) -> Style {
+fn intent_style(t: &Theme, intent: ThreadIntent) -> Style {
     match intent {
-        ThreadIntent::Fix => Style::default().fg(Color::Red),
-        ThreadIntent::Question | ThreadIntent::Explain => Style::default().fg(Color::Cyan),
-        ThreadIntent::Suggestion => Style::default().fg(Color::Green),
-        ThreadIntent::Nit => Style::default().fg(Color::Yellow),
+        ThreadIntent::Fix => Style::default().fg(t.deleted_fg),
+        ThreadIntent::Question | ThreadIntent::Explain => Style::default().fg(t.accent),
+        ThreadIntent::Suggestion => Style::default().fg(t.added_fg),
+        ThreadIntent::Nit => Style::default().fg(t.changed_fg),
     }
 }
 
-fn thread_status_style(status: ThreadStatus) -> Style {
+fn thread_status_style(t: &Theme, status: ThreadStatus) -> Style {
     match status {
-        ThreadStatus::Draft | ThreadStatus::Reopened => Style::default().fg(Color::Yellow),
+        ThreadStatus::Draft | ThreadStatus::Reopened => Style::default().fg(t.changed_fg),
         ThreadStatus::Queued | ThreadStatus::Sent | ThreadStatus::InProgress => {
-            Style::default().fg(Color::Cyan)
+            Style::default().fg(t.accent)
         }
-        ThreadStatus::Addressed | ThreadStatus::Explained => Style::default().fg(Color::Green),
+        ThreadStatus::Addressed | ThreadStatus::Explained => Style::default().fg(t.added_fg),
         ThreadStatus::NeedsHuman => Style::default()
-            .fg(Color::Red)
+            .fg(t.deleted_fg)
             .add_modifier(Modifier::BOLD),
-        ThreadStatus::Resolved => Style::default().fg(Color::DarkGray),
+        ThreadStatus::Resolved => Style::default().fg(t.text_muted),
     }
 }
 
@@ -2740,7 +3931,10 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     if first_line.chars().count() <= max_chars {
         first_line.to_string()
     } else {
-        let head: String = first_line.chars().take(max_chars.saturating_sub(1)).collect();
+        let head: String = first_line
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
         format!("{head}…")
     }
 }
@@ -2748,9 +3942,11 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::highlight::TokenKind;
+    use crate::lsp::LspLocation;
     use crate::model::{
-        BriefStep, DiffHunk, DiffLine, DiffScope, FileImportance, FileStatus, ReviewId,
-        ReviewState, RexLink, SymbolNode, ThreadAnchor, ThreadId, ThreadReply, VcsKind,
+        BriefAnnotation, BriefStep, DiffHunk, DiffLine, DiffScope, FileImportance, FileStatus,
+        ReviewId, ReviewState, RexLink, SymbolNode, ThreadAnchor, ThreadId, ThreadReply, VcsKind,
     };
     use crate::store::Store;
     use crate::tui::{App, ClickTarget, DiffLayout, LaunchOptions};
@@ -2871,7 +4067,7 @@ mod tests {
             round: 1,
             snapshots: vec![],
             rex: RexLink {
-                agent_block_id: Some("blk-agent".into()),
+                agent_block_id: Some("blk-agent-3058c816".into()),
                 ..Default::default()
             },
             threads: vec![ReviewThread {
@@ -2981,6 +4177,24 @@ mod tests {
         }
     }
 
+    fn release_left(col: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn drag_left(col: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
     fn find_hit_rect(app: &App, pred: impl Fn(&ClickTarget) -> bool) -> Rect {
         app.hit_map
             .borrow()
@@ -2996,6 +4210,15 @@ mod tests {
     fn renders_wide_layout_with_file_rail_brief_and_symbol_tree() {
         let (_tmp, app) = sample_app(120);
         let screen = render_to_string(&app, 120, 35);
+        let header_line = screen.lines().next().unwrap_or("");
+        assert!(
+            !header_line.contains("rex-scope"),
+            "static rex-scope badge must not appear in header:\n{header_line}"
+        );
+        assert!(
+            header_line.contains("[1:Symbols]"),
+            "header should start with interactive view tabs:\n{header_line}"
+        );
 
         assert!(screen.contains("Files (2)"), "expected file rail:\n{screen}");
         assert!(screen.contains("src/auth.rs"), "expected file in viewport:\n{screen}");
@@ -3025,6 +4248,11 @@ mod tests {
         assert!(!app.is_rail_visible(60));
 
         let screen = render_to_string(&app, 60, 28);
+        let header_line = screen.lines().next().unwrap_or("");
+        assert!(
+            !header_line.contains("rex-scope"),
+            "static rex-scope badge must not appear in narrow header:\n{header_line}"
+        );
         assert!(
             !screen.contains("Files (2)"),
             "file rail must be hidden on <72 cols:\n{screen}"
@@ -3088,6 +4316,14 @@ mod tests {
             "expected quoted anchored code line in composer:\n{composer_screen}"
         );
         assert!(
+            composer_screen.contains("[Enter: Add Comment]"),
+            "expected dual-submit Add Comment button:\n{composer_screen}"
+        );
+        assert!(
+            composer_screen.contains("Send Now]"),
+            "expected dual-submit Send Now button:\n{composer_screen}"
+        );
+        assert!(
             composer_screen.contains("Why this secret?"),
             "expected typed text in composer:\n{composer_screen}"
         );
@@ -3096,8 +4332,16 @@ mod tests {
         assert!(app.composer.is_none());
         assert_eq!(app.state.threads.len(), 2);
         assert_eq!(app.state.threads[1].intent, ThreadIntent::Question);
+        assert_eq!(app.state.threads[1].status, ThreadStatus::Draft);
         assert_eq!(app.state.threads[1].body, "Why this secret?");
         assert_eq!(app.state.threads[1].anchor.start_line, 11);
+
+        // Header should now show clickable [1 draft · Send All] pill.
+        let after_draft = render_to_string(&app, 120, 35);
+        assert!(
+            after_draft.contains("[1 draft · Send All]"),
+            "expected pending drafts pill in header:\n{after_draft}"
+        );
     }
 
     #[test]
@@ -3139,11 +4383,29 @@ mod tests {
         assert_eq!(app.state.threads[0].status, ThreadStatus::Reopened);
         assert_eq!(app.state.threads[0].replies.len(), 2);
 
-        // Help overlay (`?`) renders and closes with Esc.
+        // Open Threads overlay again — reopened thread triggers clickable Send All banner!
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let drawer_pending = render_to_string(&app, 120, 35);
+        assert!(
+            drawer_pending.contains("[Send All 1 Comment Now (s/S)]"),
+            "expected batch Send All banner in threads drawer:\n{drawer_pending}"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Help overlay (`?`) renders platform-aware Rex toggle and closes with Esc.
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         let help_screen = render_to_string(&app, 120, 35);
-        assert!(help_screen.contains("Rex Scope Keybindings"));
+        assert!(help_screen.contains("Keybindings & Mouse"));
         assert!(help_screen.contains("Shift or Option"));
+        let expected_toggle = if cfg!(target_os = "macos") {
+            "Shift+Cmd+R"
+        } else {
+            "Ctrl+Shift+R"
+        };
+        assert!(
+            help_screen.contains(expected_toggle),
+            "expected platform Rex toggle shortcut `{expected_toggle}`:\n{help_screen}"
+        );
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overlay, Overlay::None);
 
@@ -3167,7 +4429,10 @@ mod tests {
 
         // Before expanding, bottom preview is shown.
         let before = render_to_string(&app, 130, 36);
-        assert!(before.contains("Preview · verify_token"), "expected preview before expand:\n{before}");
+        assert!(
+            before.contains("Preview · verify_token"),
+            "expected preview before expand:\n{before}"
+        );
 
         // Press `l` to expand verify_token in place.
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
@@ -3195,23 +4460,39 @@ mod tests {
             "src/auth.rs",
         );
         assert!(spans.iter().any(|s| s.kind == TokenKind::Keyword && s.text == "fn"));
-        assert!(spans.iter().any(|s| s.kind == TokenKind::Function && s.text == "verify_token"));
+        assert!(spans
+            .iter()
+            .any(|s| s.kind == TokenKind::Function && s.text == "verify_token"));
 
-        // Move down onto the added CodeLine (L11) and press `c` to comment directly from SymbolTree.
+        // Move down onto the added CodeLine (L11) and press `Q` for Question composer, then `x` for instant Explain!
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // L10
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // L11 del
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // L11 add
-        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-        let comp = app.composer.as_ref().expect("composer should open on CodeLine");
+        app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT));
+        let comp = app.composer.as_ref().expect("Q should open Question composer on CodeLine");
         assert!(matches!(
             &comp.mode,
             ComposerMode::NewThread {
                 anchor,
-                intent: ThreadIntent::Explain,
+                intent: ThreadIntent::Question,
                 line_kind: Some(DiffLineKind::Add),
             } if anchor.start_line == 11 && anchor.symbol_path.as_deref() == Some("verify_token")
         ));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Pressing `x` creates and dispatches an instant Explain thread with `Thinking…` card!
+        let before_threads = app.state.threads.len();
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.composer.is_none());
+        assert_eq!(app.state.threads.len(), before_threads + 1);
+        let explain_thread = app.state.threads.last().unwrap();
+        assert_eq!(explain_thread.intent, ThreadIntent::Explain);
+        assert_eq!(explain_thread.anchor.start_line, 11);
+        let thinking_screen = render_to_string(&app, 130, 36);
+        assert!(
+            thinking_screen.contains("Thinking…"),
+            "expected Thinking… card for instant Explain:\n{thinking_screen}"
+        );
 
         // Press `h` on CodeLine to collapse symbol and jump back to SymbolHeader.
         app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
@@ -3262,16 +4543,20 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
         assert!(app.expand_all_context);
         let all_rows = app.diff_rows();
-        assert!(all_rows
-            .iter()
-            .any(|r| matches!(r, DiffRow::Line { new_line: Some(21), text, .. } if text.contains("let answer = 42;"))));
+        assert!(all_rows.iter().any(|r| matches!(
+            r,
+            DiffRow::Line { new_line: Some(21), text, .. } if text.contains("let answer = 42;")
+        )));
 
         // Toggle Split diff with `|` at wide 140x36.
         app.handle_key(KeyEvent::new(KeyCode::Char('|'), KeyModifiers::NONE));
         assert_eq!(app.diff_layout, DiffLayout::Split);
         assert_eq!(app.effective_diff_layout(140), DiffLayout::Split);
         let wide_split = render_to_string(&app, 140, 36);
-        assert!(wide_split.contains("[Unified|Split |]"), "expected Split header:\n{wide_split}");
+        assert!(
+            wide_split.contains("[Unified|Split |]"),
+            "expected Split header:\n{wide_split}"
+        );
         // Both deleted and added sides of line 11 render side by side on one row!
         assert!(
             wide_split
@@ -3444,12 +4729,21 @@ mod tests {
         app.handle_mouse(click_left(folder_rect.x + 2, folder_rect.y));
         assert!(!app.collapsed_folders.contains("src"));
 
-        // 4. Click a specific code line (row with `+ constant_time_eq`) to select it, then click its gutter to open Composer!
+        // 4. Click a specific code line (row with `+ constant_time_eq`) to select it, then click its gutter (down+up) to open Composer!
         let _ = render_to_string(&app, 130, 36);
         let rows = app.diff_rows();
         let add_row_idx = rows
             .iter()
-            .position(|r| matches!(r, DiffRow::Line { kind: DiffLineKind::Add, new_line: Some(11), .. }))
+            .position(|r| {
+                matches!(
+                    r,
+                    DiffRow::Line {
+                        kind: DiffLineKind::Add,
+                        new_line: Some(11),
+                        ..
+                    }
+                )
+            })
             .expect("expected added line 11");
         let line_rect = find_hit_rect(&app, |t| {
             matches!(t, ClickTarget::DiffLineSelect { row_idx } if *row_idx == add_row_idx)
@@ -3467,7 +4761,11 @@ mod tests {
             matches!(t, ClickTarget::DiffLineGutter { row_idx, .. } if *row_idx == add_row_idx)
         });
         app.handle_mouse(click_left(gutter_rect.x + 2, gutter_rect.y));
-        let comp = app.composer.as_ref().expect("clicking gutter must open comment composer");
+        app.handle_mouse(release_left(gutter_rect.x + 2, gutter_rect.y));
+        let comp = app
+            .composer
+            .as_ref()
+            .expect("clicking gutter must open comment composer");
         assert!(matches!(
             &comp.mode,
             ComposerMode::NewThread {
@@ -3477,7 +4775,7 @@ mod tests {
             } if anchor.start_line == 11
         ));
 
-        // Render composer modal, then dismiss by clicking outside modal, then click `[x:Explain]` chip!
+        // Render composer modal, then dismiss by clicking outside modal, then click `[x:Explain]` chip for instant Explain!
         let _ = render_to_string(&app, 130, 36);
         app.handle_mouse(click_left(0, 0));
         assert!(app.composer.is_none());
@@ -3485,15 +4783,11 @@ mod tests {
         let explain_chip = find_hit_rect(&app, |t| {
             matches!(t, ClickTarget::DiffLineExplain { row_idx } if *row_idx == add_row_idx)
         });
+        let before_explain = app.state.threads.len();
         app.handle_mouse(click_left(explain_chip.x + 1, explain_chip.y));
-        assert!(matches!(
-            app.composer.as_ref().map(|c| &c.mode),
-            Some(ComposerMode::NewThread {
-                intent: ThreadIntent::Explain,
-                ..
-            })
-        ));
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.composer.is_none());
+        assert_eq!(app.state.threads.len(), before_explain + 1);
+        assert_eq!(app.state.threads.last().unwrap().intent, ThreadIntent::Explain);
 
         // 5. Click scope pill in header -> opens ScopeMenu -> click outside dismisses it.
         let _ = render_to_string(&app, 130, 36);
@@ -3537,9 +4831,474 @@ mod tests {
         // Clear diffs to verify the structured empty state card renders all 1-key hints.
         app.diffs.clear();
         let empty_screen = render_to_string(&app, 120, 35);
-        assert!(empty_screen.contains("No changed files in `uncommitted` scope."), "\n{empty_screen}");
+        assert!(
+            empty_screen.contains("No changed files in `uncommitted` scope."),
+            "\n{empty_screen}"
+        );
         assert!(empty_screen.contains("Open scope menu"), "\n{empty_screen}");
-        assert!(empty_screen.contains("Compare against another branch"), "\n{empty_screen}");
-        assert!(empty_screen.contains("Pick a specific commit"), "\n{empty_screen}");
+        assert!(
+            empty_screen.contains("Compare against another branch"),
+            "\n{empty_screen}"
+        );
+        assert!(
+            empty_screen.contains("Pick a specific commit"),
+            "\n{empty_screen}"
+        );
+    }
+
+    #[test]
+    fn rex_dark_and_light_vt_themes_render_cleanly_without_static_badge() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+
+        let dark_vt = concat!(
+            "\x1b]4;0;rgb:1f1f/2525/2727\x1b\\",
+            "\x1b]4;1;rgb:dddd/7a7a/7272\x1b\\",
+            "\x1b]4;2;rgb:7c7c/bfbf/a0a0\x1b\\",
+            "\x1b]4;3;rgb:d2d2/b0b0/7171\x1b\\",
+            "\x1b]4;4;rgb:7272/9f9f/c0c0\x1b\\",
+            "\x1b]4;5;rgb:a6a6/8f8f/c0c0\x1b\\",
+            "\x1b]4;6;rgb:6666/c2c2/b5b5\x1b\\",
+            "\x1b]4;7;rgb:a9a9/b7b7/b7b7\x1b\\",
+            "\x1b]4;8;rgb:5757/6464/6666\x1b\\",
+            "\x1b]4;15;rgb:e5e5/eded/eded\x1b\\"
+        );
+        app.theme = Theme::from_rex_vt_palette(dark_vt, Some(false)).unwrap();
+        assert!(!app.theme.is_light);
+        let dark_screen = render_to_string(&app, 130, 36);
+        assert!(!dark_screen.lines().next().unwrap().contains("rex-scope"));
+        assert!(dark_screen.contains("[1:Symbols]"));
+
+        let light_vt = concat!(
+            "\x1b]4;0;rgb:2e2e/3434/4040\x1b\\",
+            "\x1b]4;1;rgb:bf/61/6a\x1b\\",
+            "\x1b]4;2;rgb:2e/7d/32\x1b\\",
+            "\x1b]4;3;rgb:9a/67/00\x1b\\",
+            "\x1b]4;4;rgb:03/66/d6\x1b\\",
+            "\x1b]4;5;rgb:7b/42/9a\x1b\\",
+            "\x1b]4;6;rgb:00/79/6b\x1b\\",
+            "\x1b]4;15;rgb:ec/ef/f4\x1b\\"
+        );
+        app.theme = Theme::from_rex_vt_palette(light_vt, Some(true)).unwrap();
+        assert!(app.theme.is_light);
+
+        let backend = TestBackend::new(130, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        // Header surface uses the derived light Theme's RGB surface_bg!
+        assert_eq!(buf[(1, 0)].bg, app.theme.surface_bg);
+        let header_row: String = (0..130).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(!header_row.contains("rex-scope"));
+    }
+
+    #[test]
+    fn outer_panel_and_tab_titles_format_repo_scope_and_active_file() {
+        let (_tmp, mut app) = sample_app(120);
+        app.state.repo_root = "/Users/dev/Projects/rex-scope".into();
+        app.state.scope = DiffScope::Uncommitted;
+        assert_eq!(
+            app.build_outer_tab_title(),
+            "Review: rex-scope (uncommitted)"
+        );
+        assert_eq!(
+            app.build_outer_panel_title(),
+            "Review: rex-scope (uncommitted) · auth.rs"
+        );
+
+        app.state.scope = DiffScope::Branch;
+        app.state.base_ref = Some("main".into());
+        assert_eq!(
+            app.build_outer_tab_title(),
+            "Review: rex-scope (branch vs main)"
+        );
+        assert_eq!(
+            app.build_outer_panel_title(),
+            "Review: rex-scope (branch vs main) · auth.rs"
+        );
+    }
+
+    #[test]
+    fn multiline_range_selection_keyboard_and_gutter_drag_and_dual_submit_and_explain_dismiss() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE)); // FullFileDiff
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT)); // Expand all lines
+
+        // Locate L10 and L12 in FullFileDiff.
+        let rows = app.diff_rows();
+        let row_l10 = rows
+            .iter()
+            .position(|r| matches!(r, DiffRow::Line { new_line: Some(10), .. }))
+            .unwrap();
+        let row_l12 = rows
+            .iter()
+            .position(|r| matches!(r, DiffRow::Line { new_line: Some(12), .. }))
+            .unwrap();
+
+        // 1. Keyboard Shift+Down range selection across L10..L12.
+        app.focus = Focus::Main;
+        app.diff_cursor = row_l10;
+        for _ in row_l10..row_l12 {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        }
+        assert_eq!(app.selected_line_span(), Some((10, 12)));
+
+        let range_screen = render_to_string(&app, 130, 36);
+        assert!(
+            range_screen.contains("L10–12"),
+            "expected inline range action strip:\n{range_screen}"
+        );
+        assert!(
+            range_screen.contains("[c: Comment]") && range_screen.contains("[x: Explain]"),
+            "expected clickable range action buttons:\n{range_screen}"
+        );
+
+        // Open composer via clicking `[c: Comment]` in range strip -> title must show `src/auth.rs:10-12`!
+        let range_comment = find_hit_rect(&app, |t| matches!(t, ClickTarget::RangeComment));
+        app.handle_mouse(click_left(range_comment.x + 1, range_comment.y));
+        assert!(app.composer.is_some());
+        for ch in "Check whole verify_token body.".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let comp_screen = render_to_string(&app, 130, 36);
+        assert!(
+            comp_screen.contains("src/auth.rs:10-12"),
+            "composer title must display start-end range:\n{comp_screen}"
+        );
+        assert!(
+            comp_screen.contains("> L10–12:"),
+            "composer quote must show multi-line range:\n{comp_screen}"
+        );
+
+        // Submit with Enter -> saved as Draft (NOT sent yet).
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let draft = app.state.threads.last().unwrap();
+        assert_eq!(draft.status, ThreadStatus::Draft);
+        assert_eq!(draft.anchor.start_line, 10);
+        assert_eq!(draft.anchor.end_line, 12);
+
+        // 2. Mouse gutter drag across L20..L22 -> open composer -> Ctrl+Enter sends immediately!
+        let rows2 = app.diff_rows();
+        let row_l20 = rows2
+            .iter()
+            .position(|r| matches!(r, DiffRow::Line { new_line: Some(20), .. }))
+            .unwrap();
+        let row_l22 = rows2
+            .iter()
+            .position(|r| matches!(r, DiffRow::Line { new_line: Some(22), .. }))
+            .unwrap();
+        app.diff_cursor = row_l20;
+        let _ = render_to_string(&app, 130, 36);
+        let g20 = find_hit_rect(&app, |t| {
+            matches!(t, ClickTarget::DiffLineGutter { row_idx, .. } if *row_idx == row_l20)
+        });
+        let g22 = find_hit_rect(&app, |t| {
+            matches!(t, ClickTarget::DiffLineGutter { row_idx, .. } if *row_idx == row_l22)
+        });
+        app.handle_mouse(click_left(g20.x + 1, g20.y));
+        app.handle_mouse(drag_left(g22.x + 1, g22.y));
+        app.handle_mouse(release_left(g22.x + 1, g22.y));
+        assert!(app.composer.is_none(), "drag should keep selection open instead of opening composer on mouseup");
+        assert_eq!(app.selected_line_span(), Some((20, 22)));
+
+        // Press `c`, type comment, press Ctrl+Enter -> Send Now (status becomes Sent)!
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        for ch in "Inline helper cleanup.".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        let sent_thread = app.state.threads.last().unwrap();
+        assert_eq!(sent_thread.status, ThreadStatus::Sent);
+        assert_eq!(sent_thread.anchor.start_line, 20);
+        assert_eq!(sent_thread.anchor.end_line, 22);
+
+        // 3. Explained instant Explain thread shows reply + clickable `[✕ Dismiss (a)]`.
+        app.state.threads.push(ReviewThread {
+            id: ThreadId::from_index(99),
+            anchor: ThreadAnchor {
+                file: "src/auth.rs".into(),
+                symbol_path: Some("verify_token".into()),
+                start_line: 10,
+                end_line: 12,
+                hunk_hash: "hunk-verify".into(),
+                snippet: "verify_token".into(),
+                file_sha: Some("sha-auth".into()),
+            },
+            intent: ThreadIntent::Explain,
+            status: ThreadStatus::Explained,
+            body: "Explain this code concisely without editing files.".into(),
+            suggestion: None,
+            drift: None,
+            round: 2,
+            created_at: 1_700_000_100,
+            replies: vec![ThreadReply {
+                author: ReplyAuthor::Agent,
+                body: "Compares token bytes in constant time to prevent timing leaks.".into(),
+                round: 2,
+                created_at: 1_700_000_105,
+                file_sha: Some("sha-auth".into()),
+            }],
+        });
+        app.diff_cursor = row_l12;
+        let explained_screen = render_to_string(&app, 130, 36);
+        assert!(
+            explained_screen.contains("Compares token bytes in constant time"),
+            "expected agent explanation:\n{explained_screen}"
+        );
+        assert!(
+            explained_screen.contains("[✕ Dismiss (a)]"),
+            "expected dismiss chip on explained card:\n{explained_screen}"
+        );
+        let dismiss_rect = find_hit_rect(&app, |t| {
+            matches!(t, ClickTarget::DismissThread(tid) if tid == "T99")
+        });
+        app.handle_mouse(click_left(dismiss_rect.x + 1, dismiss_rect.y));
+        let t99 = app.state.threads.iter().find(|t| t.id.as_str() == "T99").unwrap();
+        assert_eq!(t99.status, ThreadStatus::Resolved);
+    }
+
+    #[test]
+    fn brief_salience_focus_and_low_are_separate_from_reviewed_and_steps_are_clickable() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+        // Add a second non-muted file marked Low salience.
+        app.diffs.insert(
+            1,
+            FileDiff {
+                path: "src/types.rs".into(),
+                old_path: None,
+                status: FileStatus::Modified,
+                importance: FileImportance::Source,
+                muted: false,
+                binary: false,
+                added: 2,
+                deleted: 2,
+                file_sha: "sha-types".into(),
+                hunks: vec![],
+                symbols: vec![],
+            },
+        );
+        app.state.brief = Some(ReviewBrief {
+            summary: "Hardened auth checks.".into(),
+            steps: vec![
+                BriefStep {
+                    file: "src/auth.rs".into(),
+                    symbol: Some("verify_token".into()),
+                    note: "Inspect timing-safe comparison".into(),
+                },
+                BriefStep {
+                    file: "src/types.rs".into(),
+                    symbol: None,
+                    note: "Check renamed type aliases".into(),
+                },
+            ],
+            annotations: vec![
+                BriefAnnotation {
+                    file: "src/auth.rs".into(),
+                    symbol: Some("verify_token".into()),
+                    priority: ReviewSalience::Focus,
+                    reason: "Security critical verification path".into(),
+                },
+                BriefAnnotation {
+                    file: "src/types.rs".into(),
+                    symbol: None,
+                    priority: ReviewSalience::Low,
+                    reason: "Mechanical type rename ripple".into(),
+                },
+            ],
+            risks: vec![],
+            checks_run: vec![],
+            updated_at: 1_700_000_000,
+        });
+
+        // Low-salience file must NEVER be marked reviewed automatically.
+        assert!(!app.is_file_reviewed(&app.diffs[1]));
+
+        let screen = render_to_string(&app, 130, 36);
+        assert!(
+            screen.contains("[All|Focus I]"),
+            "expected Focus filter pill in header:\n{screen}"
+        );
+        assert!(
+            screen.contains("★ auth.rs") || screen.contains("★ verify_token"),
+            "expected Focus star marker:\n{screen}"
+        );
+        assert!(
+            screen.contains("★ Focus: Security critical verification path"),
+            "expected salience reason banner in viewport:\n{screen}"
+        );
+        assert!(
+            screen.contains("○ M types.rs"),
+            "low-salience file must stay unreviewed (○):\n{screen}"
+        );
+
+        // Press `I` to filter rail to Focus-only files (`types.rs` hidden), then `I` again to restore.
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT));
+        assert!(app.focus_only);
+        let focus_screen = render_to_string(&app, 130, 36);
+        assert!(focus_screen.contains("auth.rs"));
+        assert!(!focus_screen.contains("types.rs"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT));
+        assert!(!app.focus_only);
+
+        // Expand Brief and click Step 1 (`src/auth.rs:verify_token`) to jump & expand it!
+        app.brief_expanded = true;
+        app.active_file_idx = 1; // start on types.rs
+        let _ = render_to_string(&app, 130, 36);
+        let step0_rect = find_hit_rect(&app, |t| matches!(t, ClickTarget::JumpBriefStep(0)));
+        app.handle_mouse(click_left(step0_rect.x + 2, step0_rect.y));
+        assert_eq!(app.active_file().unwrap().path, "src/auth.rs");
+        assert!(app.is_active_symbol_expanded());
+    }
+
+    #[test]
+    fn quick_search_two_modes_case_changed_only_and_jump_to_line() {
+        let (tmp, mut app) = sample_app_with_source_file(130);
+        fs::write(tmp.path().join("README.md"), "# Rex Scope\n").unwrap();
+        app.repo_files_cache = Some(vec!["README.md".into(), "src/auth.rs".into()]);
+
+        // 1. Ctrl+P opens Files mode and finds both changed symbols and untracked/other repo files.
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.overlay,
+            Overlay::QuickSearch(QuickSearchState {
+                mode: SearchMode::Files,
+                ..
+            })
+        ));
+        for ch in "README".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let files_screen = render_to_string(&app, 130, 36);
+        assert!(files_screen.contains("[Files]"), "\n{files_screen}");
+        assert!(files_screen.contains("README.md"), "\n{files_screen}");
+
+        // 2. Press Tab to switch to Content mode, clear query, type `CONSTANT_TIME`.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for _ in 0..6 {
+            app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        for ch in "CONSTANT_TIME".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let content_ci = render_to_string(&app, 130, 36);
+        assert!(
+            content_ci.contains("1 matches in 1 file(s)"),
+            "expected case-insensitive content match count:\n{content_ci}"
+        );
+        assert!(content_ci.contains("src/auth.rs (1)"), "\n{content_ci}");
+        assert!(content_ci.contains("[Aa]") && content_ci.contains("[Changed only]"));
+
+        // Click `[Aa]` toggle -> case-sensitive search should now yield 0 matches for uppercase `CONSTANT_TIME`.
+        let aa_rect = find_hit_rect(&app, |t| matches!(t, ClickTarget::QuickSearchToggleCase));
+        app.handle_mouse(click_left(aa_rect.x + 1, aa_rect.y));
+        let content_cs = render_to_string(&app, 130, 36);
+        assert!(
+            content_cs.contains("No matching lines."),
+            "case-sensitive search should reject mismatched case:\n{content_cs}"
+        );
+
+        // Toggle `[Aa]` back off, click `[Changed only]`, then press Enter to jump to L11!
+        app.handle_mouse(click_left(aa_rect.x + 1, aa_rect.y));
+        let _ = render_to_string(&app, 130, 36);
+        let chg_rect = find_hit_rect(&app, |t| matches!(t, ClickTarget::QuickSearchToggleChangedOnly));
+        app.handle_mouse(click_left(chg_rect.x + 1, chg_rect.y));
+        let content_chg = render_to_string(&app, 130, 36);
+        assert!(content_chg.contains("1 matches in 1 file(s)"), "\n{content_chg}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        let cur_row = &app.diff_rows()[app.diff_cursor];
+        assert!(matches!(cur_row, DiffRow::Line { new_line: Some(11), .. }));
+    }
+
+    #[test]
+    fn agent_picker_human_readable_display_and_lsp_hover_overlay_render_and_jump() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+        app.linked_agent_label = Some("antigravity · Create Rex code review plugin".into());
+
+        // Header shows human-readable agent name (no raw hex block id!), cleanly truncated with ellipsis.
+        let header = render_to_string(&app, 150, 36);
+        let header_row = header.lines().next().unwrap_or("");
+        assert!(
+            header_row.contains("agent:antigravity · Create Rex code rev…"),
+            "expected human-readable agent label in header:\n{header_row}"
+        );
+        assert!(
+            !header_row.contains("3058c816"),
+            "header should not show raw block id when human-readable label is known:\n{header_row}"
+        );
+
+        // Open AgentPicker with mock panes and a queued thread.
+        app.state.threads[0].status = ThreadStatus::Queued;
+        let panes = vec![
+            AgentPane {
+                block_id: "blk-agent-3058c816".into(),
+                label: "shell".into(),
+                program: "agy".into(),
+                app: Some("antigravity".into()),
+                title: Some("Create Rex code review plugin".into()),
+                cwd: Some("/Users/dev/Projects/rex-scope".into()),
+                status: AgentActivity::Idle,
+            },
+            AgentPane {
+                block_id: "blk-other-abcdef12".into(),
+                label: "shell".into(),
+                program: "claude".into(),
+                app: None,
+                title: None,
+                cwd: Some("/Users/dev/Projects/maturin".into()),
+                status: AgentActivity::Working,
+            },
+        ];
+        app.overlay = Overlay::AgentPicker {
+            selected: 1,
+            panes,
+        };
+        let picker_screen = render_to_string(&app, 130, 36);
+        assert!(
+            picker_screen.contains("antigravity · Create Rex code review plugin"),
+            "\n{picker_screen}"
+        );
+        assert!(picker_screen.contains("claude (maturin)"), "\n{picker_screen}");
+        assert!(picker_screen.contains("#3058c816"), "\n{picker_screen}");
+        assert!(
+            picker_screen.contains("[Flush 1 queued thread(s) now (f)]"),
+            "\n{picker_screen}"
+        );
+
+        // Press Enter to select the second agent (`claude (maturin)`).
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(
+            app.state.rex.agent_block_id.as_deref(),
+            Some("blk-other-abcdef12")
+        );
+        assert_eq!(app.linked_agent_label.as_deref(), Some("claude (maturin)"));
+
+        // LspHover overlay renders docs + references and Enter jumps to reference line!
+        app.overlay = Overlay::LspHover {
+            info: HoverInfo {
+                server_name: "rust-analyzer".into(),
+                signature_and_docs: "pub fn verify_token(tok: &str) -> bool\nConstant-time compare."
+                    .into(),
+                references: vec![LspLocation {
+                    file: "src/auth.rs".into(),
+                    line: 21,
+                    col: 8,
+                }],
+            },
+            selected_ref: 0,
+        };
+        let hover_screen = render_to_string(&app, 130, 36);
+        assert!(hover_screen.contains("LSP Hover · rust-analyzer"), "\n{hover_screen}");
+        assert!(hover_screen.contains("Constant-time compare."), "\n{hover_screen}");
+        assert!(hover_screen.contains("References (1)"), "\n{hover_screen}");
+        assert!(hover_screen.contains("src/auth.rs:21:8"), "\n{hover_screen}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        let cur_row = &app.diff_rows()[app.diff_cursor];
+        assert!(matches!(cur_row, DiffRow::Line { new_line: Some(21), .. }));
     }
 }

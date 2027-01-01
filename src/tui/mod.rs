@@ -2,19 +2,23 @@ pub mod render;
 
 use crate::agent::{self, DispatchMode};
 use crate::highlight::{self, FileHighlights};
+use crate::lsp::{HoverInfo, LspManager};
 use crate::model::{
-    DiffHunk, DiffLineKind, DiffScope, FileDiff, FileStatus, LineDrift, ReplyAuthor, ReviewState,
-    ReviewThread, RoundSnapshot, SymbolChange, SymbolNode, ThreadAnchor, ThreadId, ThreadIntent,
-    ThreadStatus, review_key,
+    DiffHunk, DiffLineKind, DiffScope, FileDiff, FileStatus, LineDrift, ReplyAuthor,
+    ReviewSalience, ReviewState, ReviewThread, RoundSnapshot, SymbolChange, SymbolNode,
+    ThreadAnchor, ThreadId, ThreadIntent, ThreadStatus, review_key,
 };
 use crate::protocol::{
     Osc7501BlockedKind, Osc7501State, ProgramStatusReport, encode_osc7501, encode_osc7577_clear,
     encode_osc7577_resume,
 };
-use crate::rex::{AgentActivity, RexClient};
+use crate::rex::{AgentActivity, AgentPane, RexClient};
 use crate::store::{self, Store};
+use crate::symbols::{classify_file, extract_symbols};
+use crate::theme::{self, Theme};
 use crate::vcs::{self, BranchInfo, CommitInfo, RepoContext};
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -98,6 +102,50 @@ pub enum ScopeMenuItem {
     RecentCommit(CommitInfo),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    Files,
+    Content,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileSearchHit {
+    ChangedFile {
+        file_idx: usize,
+        path: String,
+        detail: String,
+    },
+    ChangedSymbol {
+        file_idx: usize,
+        sym_idx: usize,
+        file: String,
+        symbol: String,
+        line: u32,
+        detail: String,
+    },
+    RepoFile {
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentMatch {
+    pub file_idx: usize,
+    pub file: String,
+    pub line: u32,
+    pub text: String,
+    pub is_changed_line: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickSearchState {
+    pub mode: SearchMode,
+    pub query: String,
+    pub selected: usize,
+    pub case_sensitive: bool,
+    pub changed_only: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
     None,
@@ -118,6 +166,15 @@ pub enum Overlay {
         selected: usize,
         filter: String,
         commits: Vec<CommitInfo>,
+    },
+    QuickSearch(QuickSearchState),
+    AgentPicker {
+        selected: usize,
+        panes: Vec<AgentPane>,
+    },
+    LspHover {
+        info: HoverInfo,
+        selected_ref: usize,
     },
 }
 
@@ -367,8 +424,12 @@ pub enum ClickTarget {
     ToggleDiffLayout,
     OpenScopeMenu,
     OpenThreadsOverlay,
+    SendAllPending,
+    OpenAgentPicker,
+    ToggleFocusOnly,
     ToggleFocus,
     ToggleBrief,
+    JumpBriefStep(usize),
 
     RailFolder {
         entry_idx: usize,
@@ -436,6 +497,17 @@ pub enum ClickTarget {
         row_idx: usize,
     },
 
+    DismissThread(String),
+    RangeComment,
+    RangeExplain,
+    RangeQuestion,
+    ComposerAddDraft,
+    ComposerSendNow,
+    QuickSearchSetMode(SearchMode),
+    QuickSearchToggleCase,
+    QuickSearchToggleChangedOnly,
+    AgentPickerFlushQueued,
+
     OverlayItem(usize),
 }
 
@@ -491,6 +563,10 @@ pub struct App {
     pub state: ReviewState,
     pub diffs: Vec<FileDiff>,
     pub rex: Option<RexClient>,
+    pub linked_agent_label: Option<String>,
+    pub theme: Theme,
+    pub raw_mode_active: bool,
+    pub lsp: LspManager,
 
     pub view_mode: ViewMode,
     pub diff_layout: DiffLayout,
@@ -504,6 +580,11 @@ pub struct App {
     pub symbol_row_cursor: usize,
     pub diff_cursor: usize,
 
+    pub selection_anchor: Option<usize>,
+    pub gutter_dragging: bool,
+    gutter_drag_start: Option<usize>,
+    gutter_drag_prefer_left: bool,
+
     pub expanded_symbols: BTreeSet<String>,
     pub expanded_gaps: BTreeSet<String>,
     pub expand_all_context: bool,
@@ -511,9 +592,14 @@ pub struct App {
 
     pub file_lines_cache: HashMap<String, Vec<String>>,
     pub file_highlights_cache: HashMap<String, FileHighlights>,
+    pub repo_files_cache: Option<Vec<String>>,
+    pub transient_paths: BTreeSet<String>,
+    pub last_content_matches: Vec<ContentMatch>,
+    pub active_match_idx: Option<usize>,
 
     pub show_muted: bool,
     pub show_unchanged_symbols: bool,
+    pub focus_only: bool,
     pub brief_expanded: bool,
     pub rail_override: Option<bool>,
     pub last_width: u16,
@@ -551,6 +637,10 @@ impl App {
             state,
             diffs,
             rex,
+            linked_agent_label: None,
+            theme: Theme::ansi_fallback(),
+            raw_mode_active: false,
+            lsp: LspManager::new(),
             view_mode: ViewMode::SymbolTree,
             diff_layout: DiffLayout::Unified,
             focus: if is_narrow {
@@ -565,14 +655,23 @@ impl App {
             symbol_index: 0,
             symbol_row_cursor: 0,
             diff_cursor: 0,
+            selection_anchor: None,
+            gutter_dragging: false,
+            gutter_drag_start: None,
+            gutter_drag_prefer_left: false,
             expanded_symbols: BTreeSet::new(),
             expanded_gaps: BTreeSet::new(),
             expand_all_context: false,
             collapsed_folders: BTreeSet::new(),
             file_lines_cache: HashMap::new(),
             file_highlights_cache: HashMap::new(),
+            repo_files_cache: None,
+            transient_paths: BTreeSet::new(),
+            last_content_matches: Vec::new(),
+            active_match_idx: None,
             show_muted: false,
             show_unchanged_symbols: false,
+            focus_only: false,
             brief_expanded: false,
             rail_override: None,
             last_width: initial_width,
@@ -584,6 +683,7 @@ impl App {
 
         app.select_initial_target(launch.file.as_deref(), launch.symbol.as_deref(), is_narrow);
         app.ensure_active_file_cached();
+        app.refresh_linked_agent_label();
         app
     }
 
@@ -702,6 +802,334 @@ impl App {
         }
     }
 
+    pub fn review_block_id(&self) -> Option<&str> {
+        self.state
+            .rex
+            .review_block_id
+            .as_deref()
+            .or_else(|| self.rex.as_ref().and_then(|r| r.current_block.as_deref()))
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn refresh_linked_agent_label(&mut self) {
+        let Some(agent_id) = self.state.rex.agent_block_id.clone() else {
+            self.linked_agent_label = None;
+            return;
+        };
+        if let Some(rex) = self.rex.as_ref()
+            && let Ok(panes) = rex.list_agent_panes()
+            && let Some(pane) = panes.into_iter().find(|p| p.block_id == agent_id)
+        {
+            self.linked_agent_label = Some(pane.display_name());
+        }
+    }
+
+    pub fn linked_agent_display(&self) -> Option<String> {
+        if let Some(label) = self
+            .linked_agent_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(label.to_string());
+        }
+        self.state
+            .rex
+            .agent_block_id
+            .as_deref()
+            .map(|id| format!("#{}", crate::rex::short_block_id(id)))
+    }
+
+    pub fn refresh_theme(&mut self, probe_pty: bool) {
+        let light_hint = theme::detect_colorfgbg_light();
+
+        if probe_pty && let Some(mut pal) = theme::probe_pty_palette(Duration::from_millis(60)) {
+            if let (Some(rex), Some(block_id)) = (self.rex.as_ref(), self.review_block_id())
+                && let Ok(vt) = rex.query_terminal_palette(block_id)
+            {
+                let rex_pal = theme::parse_osc_palette_stream(&vt);
+                for (slot, candidate) in pal.ansi.iter_mut().zip(rex_pal.ansi.iter()) {
+                    if slot.is_none() {
+                        *slot = *candidate;
+                    }
+                }
+            }
+            self.theme = Theme::from_palette_with_hint(pal, light_hint);
+            return;
+        }
+
+        if let (Some(rex), Some(block_id)) = (self.rex.as_ref(), self.review_block_id())
+            && let Ok(vt) = rex.query_terminal_palette(block_id)
+            && let Some(t) = Theme::from_rex_vt_palette(&vt, light_hint)
+        {
+            self.theme = t;
+            return;
+        }
+
+        if self.theme.source == theme::ThemeSource::AnsiFallback {
+            self.theme = Theme::ansi_fallback();
+        }
+    }
+
+    fn outer_scope_descriptor(&self) -> String {
+        match self.state.scope {
+            DiffScope::Uncommitted => "uncommitted".to_string(),
+            DiffScope::Branch => {
+                let base = self
+                    .state
+                    .base_ref
+                    .as_deref()
+                    .or(self.repo.default_branch.as_deref())
+                    .unwrap_or("HEAD");
+                format!("branch vs {base}")
+            }
+            DiffScope::Commit => {
+                let short = self
+                    .state
+                    .commit_ref
+                    .as_deref()
+                    .map(|s| {
+                        let n = s.len().min(7);
+                        &s[..n]
+                    })
+                    .unwrap_or("HEAD");
+                format!("commit {short}")
+            }
+            DiffScope::LastCommit => "last commit".to_string(),
+            DiffScope::LastTurn => "last turn".to_string(),
+            DiffScope::Interdiff => format!("round {} interdiff", self.state.round),
+        }
+    }
+
+    fn repo_basename(&self) -> &str {
+        Path::new(&self.state.repo_root)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repo")
+    }
+
+    pub fn build_outer_tab_title(&self) -> String {
+        format!(
+            "Review: {} ({})",
+            self.repo_basename(),
+            self.outer_scope_descriptor()
+        )
+    }
+
+    pub fn build_outer_panel_title(&self) -> String {
+        let base = self.build_outer_tab_title();
+        if let Some(file_base) = self
+            .active_file()
+            .and_then(|f| Path::new(&f.path).file_name().and_then(|n| n.to_str()))
+            .filter(|s| !s.is_empty())
+        {
+            format!("{base} · {file_base}")
+        } else {
+            base
+        }
+    }
+
+    pub fn pending_send_count(&self) -> usize {
+        self.state
+            .threads
+            .iter()
+            .filter(|t| t.status.is_pending_send())
+            .count()
+    }
+
+    pub fn queued_thread_count(&self) -> usize {
+        self.state
+            .threads
+            .iter()
+            .filter(|t| t.status == ThreadStatus::Queued)
+            .count()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+        self.gutter_dragging = false;
+        self.gutter_drag_start = None;
+    }
+
+    pub fn active_selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.selection_anchor?;
+        if self.focus != Focus::Main {
+            return None;
+        }
+        let cursor = match self.view_mode {
+            ViewMode::SymbolTree => self.symbol_row_cursor,
+            ViewMode::SymbolDiff | ViewMode::FullFileDiff => self.diff_cursor,
+        };
+        Some((anchor.min(cursor), anchor.max(cursor)))
+    }
+
+    pub fn selected_line_span(&self) -> Option<(u32, u32)> {
+        let (lo, hi) = self.active_selection_range()?;
+        let mut min_ln: Option<u32> = None;
+        let mut max_ln: Option<u32> = None;
+        let mut push_ln = |ln: u32| {
+            min_ln = Some(min_ln.map_or(ln, |m| m.min(ln)));
+            max_ln = Some(max_ln.map_or(ln, |m| m.max(ln)));
+        };
+
+        match self.view_mode {
+            ViewMode::SymbolTree => {
+                let rows = self.symbol_tree_rows();
+                for row in rows.iter().skip(lo).take(hi.saturating_sub(lo) + 1) {
+                    if let SymbolTreeRow::CodeLine {
+                        old_line, new_line, ..
+                    } = row
+                        && let Some(ln) = (*new_line).or(*old_line)
+                    {
+                        push_ln(ln);
+                    }
+                }
+            }
+            ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
+                if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
+                    let rows = self.split_diff_rows();
+                    for row in rows.iter().skip(lo).take(hi.saturating_sub(lo) + 1) {
+                        if let SplitRow::Pair { left, right } = row
+                            && let Some(ln) = right
+                                .as_ref()
+                                .and_then(|s| s.line_no)
+                                .or_else(|| left.as_ref().and_then(|s| s.line_no))
+                        {
+                            push_ln(ln);
+                        }
+                    }
+                } else {
+                    let rows = self.diff_rows();
+                    for row in rows.iter().skip(lo).take(hi.saturating_sub(lo) + 1) {
+                        if let DiffRow::Line {
+                            old_line, new_line, ..
+                        } = row
+                            && let Some(ln) = (*new_line).or(*old_line)
+                        {
+                            push_ln(ln);
+                        }
+                    }
+                }
+            }
+        }
+
+        Some((min_ln?, max_ln?))
+    }
+
+    pub fn has_focus_items(&self) -> bool {
+        self.state.brief.as_ref().is_some_and(|b| {
+            !b.steps.is_empty()
+                || b.annotations
+                    .iter()
+                    .any(|a| a.priority == ReviewSalience::Focus)
+        })
+    }
+
+    pub fn file_salience(&self, file_path: &str) -> Option<(ReviewSalience, &str)> {
+        let brief = self.state.brief.as_ref()?;
+        if let Some(res) = brief.salience_for(file_path, None) {
+            return Some(res);
+        }
+        if let Some(ann) = brief
+            .annotations
+            .iter()
+            .find(|a| a.file == file_path && a.priority == ReviewSalience::Focus)
+        {
+            return Some((ReviewSalience::Focus, ann.reason.as_str()));
+        }
+        None
+    }
+
+    pub fn symbol_salience(&self, file_path: &str, sym_id: &str) -> Option<(ReviewSalience, &str)> {
+        self.state
+            .brief
+            .as_ref()
+            .and_then(|b| b.salience_for(file_path, Some(sym_id)))
+    }
+
+    pub fn active_salience_banner(&self) -> Option<(ReviewSalience, String)> {
+        let file = self.active_file()?;
+        let sym_id = if matches!(self.view_mode, ViewMode::SymbolTree | ViewMode::SymbolDiff) {
+            self.active_symbol().map(|s| s.id.as_str())
+        } else {
+            None
+        };
+        let (prio, reason) = self
+            .state
+            .brief
+            .as_ref()
+            .and_then(|b| b.salience_for(&file.path, sym_id))
+            .or_else(|| self.file_salience(&file.path))?;
+        if prio == ReviewSalience::Normal {
+            return None;
+        }
+        let reason_text = if reason.trim().is_empty() {
+            match prio {
+                ReviewSalience::Focus => "Highlighted for focused review".to_string(),
+                ReviewSalience::Low => "Low-salience change".to_string(),
+                ReviewSalience::Normal => return None,
+            }
+        } else {
+            reason.trim().to_string()
+        };
+        Some((prio, reason_text))
+    }
+
+    pub fn jump_to_brief_step(&mut self, step_idx: usize) {
+        let Some(step) = self
+            .state
+            .brief
+            .as_ref()
+            .and_then(|b| b.steps.get(step_idx))
+            .cloned()
+        else {
+            return;
+        };
+        self.clear_selection();
+
+        if let Some(idx) = self.diffs.iter().position(|d| d.path == step.file) {
+            if self.diffs[idx].muted {
+                self.show_muted = true;
+            }
+            self.select_file_by_idx(idx);
+            self.sync_rail_to_active_file();
+        } else {
+            self.open_repo_file(&step.file, None);
+        }
+
+        if let Some(sym_name) = step.symbol.as_deref()
+            && let Some(file) = self.active_file().cloned()
+            && let Some(sym_idx) = file
+                .symbols
+                .iter()
+                .position(|s| s.id == sym_name || s.name == sym_name)
+        {
+            self.symbol_index = sym_idx;
+            let key = format!("{}::{}", file.path, file.symbols[sym_idx].id);
+            self.expanded_symbols.insert(key);
+            self.view_mode = ViewMode::SymbolTree;
+            self.sync_symbol_row_cursor_to_symbol();
+            self.focus = Focus::Main;
+            self.status_message = Some(format!(
+                "Brief step {}: {}:{} — {}",
+                step_idx + 1,
+                step.file,
+                sym_name,
+                step.note
+            ));
+            return;
+        }
+
+        self.focus = Focus::Main;
+        self.status_message = Some(format!(
+            "Brief step {}: {} — {}",
+            step_idx + 1,
+            step.file,
+            step.note
+        ));
+    }
+
     pub fn on_resize(&mut self, width: u16) {
         let was_narrow = self.last_width < NARROW_WIDTH_THRESHOLD;
         let now_narrow = width < NARROW_WIDTH_THRESHOLD;
@@ -803,7 +1231,13 @@ impl App {
 
             if expanded {
                 let code_lines = build_expanded_symbol_lines(file, sym, cached_lines);
-                let sym_threads = self.threads_for_symbol(&file.path, sym);
+                let sym_threads: Vec<&ReviewThread> = self
+                    .threads_for_symbol(&file.path, sym)
+                    .into_iter()
+                    .filter(|t| {
+                        !(t.intent == ThreadIntent::Explain && t.status == ThreadStatus::Resolved)
+                    })
+                    .collect();
                 let mut placed_threads: Vec<&str> = Vec::new();
                 let new_lines_present: BTreeSet<u32> =
                     code_lines.iter().filter_map(|cl| cl.new_line).collect();
@@ -883,7 +1317,16 @@ impl App {
 
         for (idx, diff) in self.diffs.iter().enumerate() {
             if diff.muted {
-                muted_indices.push(idx);
+                if !self.focus_only {
+                    muted_indices.push(idx);
+                }
+                continue;
+            }
+            if self.focus_only
+                && !self
+                    .file_salience(&diff.path)
+                    .is_some_and(|(p, _)| p == ReviewSalience::Focus)
+            {
                 continue;
             }
             let parts: Vec<&str> = diff.path.split('/').collect();
@@ -1090,7 +1533,7 @@ impl App {
         let mut total = 0usize;
         let mut reviewed = 0usize;
         for file in &self.diffs {
-            if file.muted {
+            if file.muted || self.transient_paths.contains(&file.path) {
                 continue;
             }
             let changed_syms: Vec<&SymbolNode> = file
@@ -1191,7 +1634,10 @@ impl App {
         let matching_threads: Vec<&ReviewThread> = match symbol_filter {
             Some(sym) => self.threads_for_symbol(&file.path, sym),
             None => self.threads_for_file(&file.path),
-        };
+        }
+        .into_iter()
+        .filter(|t| !(t.intent == ThreadIntent::Explain && t.status == ThreadStatus::Resolved))
+        .collect();
 
         let cached_lines = if file.status == FileStatus::Deleted {
             None
@@ -1365,7 +1811,32 @@ impl App {
         }
 
         if rows.is_empty() {
-            if let Some(sym) = symbol_filter {
+            if symbol_filter.is_none()
+                && file.hunks.is_empty()
+                && let Some(file_lines) = cached_lines
+                && !file_lines.is_empty()
+            {
+                for (idx, line_text) in file_lines.iter().enumerate() {
+                    let ln = (idx + 1) as u32;
+                    rows.push(DiffRow::Line {
+                        hunk_idx: None,
+                        hunk_hash: file.file_sha.clone(),
+                        kind: DiffLineKind::Context,
+                        old_line: Some(ln),
+                        new_line: Some(ln),
+                        text: line_text.clone(),
+                        emphasis: None,
+                    });
+                    for thread in &matching_threads {
+                        if !placed_thread_ids.contains(&thread.id.as_str())
+                            && thread.anchor.end_line == ln
+                        {
+                            placed_thread_ids.push(thread.id.as_str());
+                            push_thread_rows(&mut rows, thread);
+                        }
+                    }
+                }
+            } else if let Some(sym) = symbol_filter {
                 rows.push(DiffRow::EmptyNotice(format!(
                     "No diff hunks overlap `{}` (L{}–{}). Press Esc for Symbol Tree or 3 for Full Diff.",
                     sym.id, sym.start_line, sym.end_line
@@ -1628,7 +2099,65 @@ impl App {
                 self.handle_commit_picker_key(key, selected, filter, commits);
                 return;
             }
+            Overlay::QuickSearch(qs) => {
+                self.handle_quick_search_key(key, qs);
+                return;
+            }
+            Overlay::AgentPicker { selected, panes } => {
+                self.handle_agent_picker_key(key, selected, panes);
+                return;
+            }
+            Overlay::LspHover { info, selected_ref } => {
+                self.handle_lsp_hover_key(key, info, selected_ref);
+                return;
+            }
             Overlay::None => {}
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('o'))
+        {
+            self.open_quick_search(SearchMode::Files);
+            return;
+        }
+
+        // Brief step jumps: 1..9 when the Agent Review Brief is expanded.
+        if self.brief_expanded
+            && self.state.brief.is_some()
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+            && let KeyCode::Char(ch @ '1'..='9') = key.code
+        {
+            let idx = (ch as u8 - b'1') as usize;
+            if self
+                .state
+                .brief
+                .as_ref()
+                .is_some_and(|b| idx < b.steps.len())
+            {
+                self.jump_to_brief_step(idx);
+                return;
+            }
+        }
+
+        // Multi-line range selection extension with Shift+Down/Up or Shift+J (and Shift+K while selecting).
+        if self.focus == Focus::Main {
+            let extend_down = (key.code == KeyCode::Down
+                && key.modifiers.contains(KeyModifiers::SHIFT))
+                || key.code == KeyCode::Char('J');
+            let extend_up = (key.code == KeyCode::Up
+                && key.modifiers.contains(KeyModifiers::SHIFT))
+                || (key.code == KeyCode::Char('K') && self.selection_anchor.is_some());
+
+            if extend_down {
+                self.extend_range_selection(1);
+                return;
+            }
+            if extend_up {
+                self.extend_range_selection(-1);
+                return;
+            }
         }
 
         match key.code {
@@ -1638,6 +2167,24 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.overlay = Overlay::Help;
+            }
+            KeyCode::Char('/') => {
+                self.open_quick_search(SearchMode::Content);
+            }
+            KeyCode::Char('}') => {
+                self.step_content_match(true);
+            }
+            KeyCode::Char('{') => {
+                self.step_content_match(false);
+            }
+            KeyCode::Char('@') => {
+                self.open_agent_picker();
+            }
+            KeyCode::Char('I') => {
+                self.toggle_focus_only();
+            }
+            KeyCode::Char('K') => {
+                self.trigger_lsp_hover();
             }
             KeyCode::Char('d') => {
                 self.overlay = Overlay::Threads { selected: 0 };
@@ -1692,6 +2239,7 @@ impl App {
                 });
             }
             KeyCode::Char('1') => {
+                self.clear_selection();
                 if self.active_file().is_some_and(|f| !f.symbols.is_empty()) {
                     self.view_mode = ViewMode::SymbolTree;
                     self.focus = Focus::Main;
@@ -1701,6 +2249,7 @@ impl App {
                 }
             }
             KeyCode::Char('2') => {
+                self.clear_selection();
                 if self.active_symbol().is_some() {
                     self.view_mode = ViewMode::SymbolDiff;
                     self.diff_cursor = 0;
@@ -1710,14 +2259,17 @@ impl App {
                 }
             }
             KeyCode::Char('3') | KeyCode::Char('F') => {
+                self.clear_selection();
                 self.view_mode = ViewMode::FullFileDiff;
                 self.diff_cursor = 0;
                 self.focus = Focus::Main;
             }
             KeyCode::Char('f') => {
+                self.clear_selection();
                 self.handle_open_in_file();
             }
             KeyCode::Tab => {
+                self.clear_selection();
                 if self.is_rail_visible(self.last_width) {
                     self.focus = match self.focus {
                         Focus::FileRail => Focus::Main,
@@ -1728,21 +2280,57 @@ impl App {
                 }
             }
             KeyCode::BackTab => {
+                self.clear_selection();
                 self.cycle_scope();
             }
-            KeyCode::Char('[') => self.step_active_file(-1),
-            KeyCode::Char(']') => self.step_active_file(1),
-            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Char('h') | KeyCode::Left => self.handle_left(),
-            KeyCode::Char('l') | KeyCode::Right => self.handle_right(),
-            KeyCode::Char('g') => self.move_cursor_top(),
-            KeyCode::Char('G') => self.move_cursor_bottom(),
-            KeyCode::Char('n') => self.jump_thread(true),
-            KeyCode::Char('N') => self.jump_thread(false),
-            KeyCode::Enter => self.handle_enter(),
+            KeyCode::Char('[') => {
+                self.clear_selection();
+                self.step_active_file(-1);
+            }
+            KeyCode::Char(']') => {
+                self.clear_selection();
+                self.step_active_file(1);
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.clear_selection();
+                self.move_cursor(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.clear_selection();
+                self.move_cursor(-1);
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.clear_selection();
+                self.handle_left();
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.clear_selection();
+                self.handle_right();
+            }
+            KeyCode::Char('g') => {
+                self.clear_selection();
+                self.move_cursor_top();
+            }
+            KeyCode::Char('G') => {
+                self.clear_selection();
+                self.move_cursor_bottom();
+            }
+            KeyCode::Char('n') => {
+                self.clear_selection();
+                self.jump_thread(true);
+            }
+            KeyCode::Char('N') => {
+                self.clear_selection();
+                self.jump_thread(false);
+            }
+            KeyCode::Enter => {
+                self.clear_selection();
+                self.handle_enter();
+            }
             KeyCode::Esc => {
-                if matches!(self.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
+                if self.selection_anchor.is_some() {
+                    self.clear_selection();
+                } else if matches!(self.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
                     && self.active_file().is_some_and(|f| !f.symbols.is_empty())
                 {
                     self.view_mode = ViewMode::SymbolTree;
@@ -1757,7 +2345,8 @@ impl App {
                 self.toggle_file_reviewed_and_save(idx);
             }
             KeyCode::Char('c') => self.open_new_composer(ThreadIntent::Fix),
-            KeyCode::Char('x') => self.open_new_composer(ThreadIntent::Explain),
+            KeyCode::Char('Q') => self.open_new_composer(ThreadIntent::Question),
+            KeyCode::Char('x') => self.instant_explain(false),
             KeyCode::Char('a') => self.resolve_active_thread(),
             KeyCode::Char('A') => self.apply_active_suggestion(),
             KeyCode::Char('R') => self.open_reopen_composer(),
@@ -1783,11 +2372,20 @@ impl App {
         };
 
         if self.composer.is_some() {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-                && modal_area.is_some_and(|r| !rect_contains(r, col, row))
-            {
-                self.composer = None;
-                self.status_message = Some("Cancelled comment.".into());
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                match hit {
+                    Some(ClickTarget::ComposerAddDraft) => {
+                        self.submit_composer(false);
+                    }
+                    Some(ClickTarget::ComposerSendNow) => {
+                        self.submit_composer(true);
+                    }
+                    _ if modal_area.is_some_and(|r| !rect_contains(r, col, row)) => {
+                        self.composer = None;
+                        self.status_message = Some("Cancelled comment.".into());
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -1796,13 +2394,46 @@ impl App {
             match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll_overlay(-1),
                 MouseEventKind::ScrollDown => self.scroll_overlay(1),
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if let Some(ClickTarget::OverlayItem(idx)) = hit {
-                        self.activate_overlay_item(idx);
-                    } else if modal_area.is_some_and(|r| !rect_contains(r, col, row)) {
+                MouseEventKind::Down(MouseButton::Left) => match hit {
+                    Some(ClickTarget::OverlayItem(idx)) => self.activate_overlay_item(idx),
+                    Some(ClickTarget::SendAllPending) => {
+                        self.overlay = Overlay::None;
+                        self.dispatch_pending_threads(true);
+                    }
+                    Some(ClickTarget::QuickSearchSetMode(mode)) => {
+                        if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
+                            if mode == SearchMode::Files {
+                                self.ensure_repo_files_cached();
+                            } else {
+                                self.ensure_all_changed_files_cached();
+                            }
+                            qs.mode = mode;
+                            qs.selected = 0;
+                            self.overlay = Overlay::QuickSearch(qs);
+                        }
+                    }
+                    Some(ClickTarget::QuickSearchToggleCase) => {
+                        if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
+                            qs.case_sensitive = !qs.case_sensitive;
+                            qs.selected = 0;
+                            self.overlay = Overlay::QuickSearch(qs);
+                        }
+                    }
+                    Some(ClickTarget::QuickSearchToggleChangedOnly) => {
+                        if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
+                            qs.changed_only = !qs.changed_only;
+                            qs.selected = 0;
+                            self.overlay = Overlay::QuickSearch(qs);
+                        }
+                    }
+                    Some(ClickTarget::AgentPickerFlushQueued) => {
+                        self.flush_queued_threads();
+                    }
+                    _ if modal_area.is_some_and(|r| !rect_contains(r, col, row)) => {
                         self.overlay = Overlay::None;
                     }
-                }
+                    _ => {}
+                },
                 _ => {}
             }
             return;
@@ -1831,8 +2462,9 @@ impl App {
                     | ClickTarget::SymbolCodeLineExplain { row_idx },
                 ) => {
                     self.focus = Focus::Main;
+                    self.clear_selection();
                     self.set_symbol_row_cursor(row_idx);
-                    self.open_new_composer(ThreadIntent::Explain);
+                    self.instant_explain(false);
                 }
                 Some(
                     ClickTarget::DiffLineSelect { row_idx }
@@ -1841,14 +2473,66 @@ impl App {
                     | ClickTarget::DiffLineExplain { row_idx },
                 ) => {
                     self.focus = Focus::Main;
+                    self.clear_selection();
                     self.diff_cursor = row_idx;
                     self.clamp_diff_cursor();
-                    self.open_new_composer(ThreadIntent::Explain);
+                    self.instant_explain(false);
                 }
                 _ => {}
             },
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.gutter_dragging {
+                    let dragged_row = match hit {
+                        Some(
+                            ClickTarget::SymbolCodeLineGutter { row_idx }
+                            | ClickTarget::SymbolCodeLineSelect { row_idx }
+                            | ClickTarget::SymbolCodeLineComment { row_idx }
+                            | ClickTarget::SymbolCodeLineExplain { row_idx },
+                        ) if self.view_mode == ViewMode::SymbolTree => Some(row_idx),
+                        Some(
+                            ClickTarget::DiffLineGutter { row_idx, .. }
+                            | ClickTarget::DiffLineSelect { row_idx }
+                            | ClickTarget::DiffLineComment { row_idx }
+                            | ClickTarget::DiffLineExplain { row_idx },
+                        ) if matches!(
+                            self.view_mode,
+                            ViewMode::SymbolDiff | ViewMode::FullFileDiff
+                        ) =>
+                        {
+                            Some(row_idx)
+                        }
+                        _ => None,
+                    };
+                    if let Some(target_row) = dragged_row
+                        && Some(target_row) != self.gutter_drag_start
+                    {
+                        if self.selection_anchor.is_none() {
+                            self.selection_anchor = self.gutter_drag_start;
+                        }
+                        match self.view_mode {
+                            ViewMode::SymbolTree => self.set_symbol_row_cursor(target_row),
+                            ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
+                                self.diff_cursor = target_row;
+                                self.clamp_diff_cursor();
+                            }
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.gutter_dragging {
+                    self.gutter_dragging = false;
+                    let prefer_left = self.gutter_drag_prefer_left;
+                    self.gutter_drag_start = None;
+                    if self.selection_anchor.is_none() {
+                        // Single click in gutter (no drag) -> open comment composer immediately.
+                        self.open_new_composer_with_side(ThreadIntent::Fix, prefer_left);
+                    }
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 let Some(target) = hit else {
+                    self.clear_selection();
                     if rail_area.is_some_and(|r| rect_contains(r, col, row)) {
                         self.focus = Focus::FileRail;
                     } else if main_area.is_some_and(|r| rect_contains(r, col, row)) {
@@ -1891,7 +2575,17 @@ impl App {
             ClickTarget::OpenThreadsOverlay => {
                 self.overlay = Overlay::Threads { selected: 0 };
             }
+            ClickTarget::SendAllPending => {
+                self.dispatch_pending_threads(true);
+            }
+            ClickTarget::OpenAgentPicker => {
+                self.open_agent_picker();
+            }
+            ClickTarget::ToggleFocusOnly => {
+                self.toggle_focus_only();
+            }
             ClickTarget::ToggleFocus => {
+                self.clear_selection();
                 if self.is_rail_visible(self.last_width) {
                     self.focus = match self.focus {
                         Focus::FileRail => Focus::Main,
@@ -1903,6 +2597,9 @@ impl App {
                 if self.state.brief.is_some() {
                     self.brief_expanded = !self.brief_expanded;
                 }
+            }
+            ClickTarget::JumpBriefStep(idx) => {
+                self.jump_to_brief_step(idx);
             }
             ClickTarget::RailFolder { entry_idx, key } => {
                 self.focus = Focus::FileRail;
@@ -1965,30 +2662,43 @@ impl App {
             }
             ClickTarget::SymbolCodeLineSelect { row_idx } => {
                 self.focus = Focus::Main;
+                self.clear_selection();
                 self.set_symbol_row_cursor(row_idx);
             }
-            ClickTarget::SymbolCodeLineGutter { row_idx }
-            | ClickTarget::SymbolCodeLineComment { row_idx } => {
+            ClickTarget::SymbolCodeLineGutter { row_idx } => {
                 self.focus = Focus::Main;
+                self.selection_anchor = None;
+                self.gutter_dragging = true;
+                self.gutter_drag_start = Some(row_idx);
+                self.gutter_drag_prefer_left = false;
+                self.set_symbol_row_cursor(row_idx);
+            }
+            ClickTarget::SymbolCodeLineComment { row_idx } => {
+                self.focus = Focus::Main;
+                self.clear_selection();
                 self.set_symbol_row_cursor(row_idx);
                 self.open_new_composer(ThreadIntent::Fix);
             }
             ClickTarget::SymbolCodeLineExplain { row_idx } => {
                 self.focus = Focus::Main;
+                self.clear_selection();
                 self.set_symbol_row_cursor(row_idx);
-                self.open_new_composer(ThreadIntent::Explain);
+                self.instant_explain(false);
             }
             ClickTarget::SymbolThreadRow { row_idx } => {
                 self.focus = Focus::Main;
+                self.clear_selection();
                 self.set_symbol_row_cursor(row_idx);
             }
             ClickTarget::DiffContextGap { row_idx, gap_id } => {
                 self.focus = Focus::Main;
+                self.clear_selection();
                 self.diff_cursor = row_idx;
                 self.expand_gap(&gap_id);
             }
             ClickTarget::DiffLineSelect { row_idx } => {
                 self.focus = Focus::Main;
+                self.clear_selection();
                 self.diff_cursor = row_idx;
                 self.clamp_diff_cursor();
             }
@@ -1997,27 +2707,58 @@ impl App {
                 prefer_left,
             } => {
                 self.focus = Focus::Main;
+                self.selection_anchor = None;
+                self.gutter_dragging = true;
+                self.gutter_drag_start = Some(row_idx);
+                self.gutter_drag_prefer_left = prefer_left;
                 self.diff_cursor = row_idx;
                 self.clamp_diff_cursor();
-                self.open_new_composer_with_side(ThreadIntent::Fix, prefer_left);
             }
             ClickTarget::DiffLineComment { row_idx } => {
                 self.focus = Focus::Main;
+                self.clear_selection();
                 self.diff_cursor = row_idx;
                 self.clamp_diff_cursor();
                 self.open_new_composer(ThreadIntent::Fix);
             }
             ClickTarget::DiffLineExplain { row_idx } => {
                 self.focus = Focus::Main;
+                self.clear_selection();
                 self.diff_cursor = row_idx;
                 self.clamp_diff_cursor();
-                self.open_new_composer(ThreadIntent::Explain);
+                self.instant_explain(false);
             }
             ClickTarget::DiffThreadRow { row_idx } => {
                 self.focus = Focus::Main;
+                self.clear_selection();
                 self.diff_cursor = row_idx;
                 self.clamp_diff_cursor();
             }
+            ClickTarget::DismissThread(tid) => {
+                if store::resolve_thread(&mut self.state, &tid).is_ok() {
+                    let _ = self.store.save(&self.state);
+                    self.status_message = Some(format!("Dismissed {tid}."));
+                }
+            }
+            ClickTarget::RangeComment => {
+                self.open_new_composer(ThreadIntent::Fix);
+            }
+            ClickTarget::RangeExplain => {
+                self.instant_explain(false);
+            }
+            ClickTarget::RangeQuestion => {
+                self.open_new_composer(ThreadIntent::Question);
+            }
+            ClickTarget::ComposerAddDraft => {
+                self.submit_composer(false);
+            }
+            ClickTarget::ComposerSendNow => {
+                self.submit_composer(true);
+            }
+            ClickTarget::QuickSearchSetMode(_)
+            | ClickTarget::QuickSearchToggleCase
+            | ClickTarget::QuickSearchToggleChangedOnly
+            | ClickTarget::AgentPickerFlushQueued => {}
             ClickTarget::OverlayItem(idx) => {
                 self.activate_overlay_item(idx);
             }
@@ -2100,6 +2841,35 @@ impl App {
                     };
                 }
             }
+            Overlay::QuickSearch(mut qs) => {
+                let len = match qs.mode {
+                    SearchMode::Files => self.quick_file_hits(&qs.query).len(),
+                    SearchMode::Content => self
+                        .content_search_matches(&qs.query, qs.case_sensitive, qs.changed_only)
+                        .len(),
+                };
+                if len > 0 {
+                    qs.selected = apply_delta(qs.selected, delta, len);
+                    self.overlay = Overlay::QuickSearch(qs);
+                }
+            }
+            Overlay::AgentPicker { selected, panes } => {
+                if !panes.is_empty() {
+                    self.overlay = Overlay::AgentPicker {
+                        selected: apply_delta(selected, delta, panes.len()),
+                        panes,
+                    };
+                }
+            }
+            Overlay::LspHover { info, selected_ref } => {
+                if !info.references.is_empty() {
+                    let next = apply_delta(selected_ref, delta, info.references.len());
+                    self.overlay = Overlay::LspHover {
+                        info,
+                        selected_ref: next,
+                    };
+                }
+            }
             Overlay::Help | Overlay::None => {}
         }
     }
@@ -2136,7 +2906,741 @@ impl App {
                     self.select_commit_scope(commit_owned);
                 }
             }
+            Overlay::QuickSearch(qs) => {
+                self.activate_quick_search_item(&qs, idx);
+            }
+            Overlay::AgentPicker { panes, .. } => {
+                if let Some(pane) = panes.get(idx) {
+                    self.link_agent_pane(pane.clone());
+                }
+            }
+            Overlay::LspHover { info, .. } => {
+                if let Some(loc) = info.references.get(idx).cloned() {
+                    self.overlay = Overlay::None;
+                    self.open_repo_file(&loc.file, Some(loc.line));
+                    self.status_message =
+                        Some(format!("Jumped to LSP reference {}:{}", loc.file, loc.line));
+                }
+            }
             Overlay::Help | Overlay::None => {}
+        }
+    }
+
+    fn extend_range_selection(&mut self, delta: isize) {
+        match self.view_mode {
+            ViewMode::SymbolTree => {
+                let len = self.symbol_tree_rows().len();
+                if len == 0 {
+                    return;
+                }
+                if self.selection_anchor.is_none() {
+                    self.selection_anchor = Some(self.symbol_row_cursor);
+                }
+                let next = apply_delta(self.symbol_row_cursor, delta, len);
+                self.set_symbol_row_cursor(next);
+            }
+            ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
+                let len = self.active_diff_row_count();
+                if len == 0 {
+                    return;
+                }
+                if self.selection_anchor.is_none() {
+                    self.selection_anchor = Some(self.diff_cursor);
+                }
+                self.diff_cursor = apply_delta(self.diff_cursor, delta, len);
+            }
+        }
+    }
+
+    fn toggle_focus_only(&mut self) {
+        if !self.focus_only && !self.has_focus_items() {
+            self.status_message = Some(
+                "No focus annotations in brief (`rex-scope brief --focus file:reason`).".into(),
+            );
+            return;
+        }
+        self.focus_only = !self.focus_only;
+        let entries = self.rail_entries();
+        self.rail_index = self.rail_index.min(entries.len().saturating_sub(1));
+        self.status_message = Some(if self.focus_only {
+            "File rail filtered to Focus items (press I to show all).".into()
+        } else {
+            "Showing all files in rail.".into()
+        });
+    }
+
+    fn ensure_repo_files_cached(&mut self) {
+        if self.repo_files_cache.is_none() {
+            self.repo_files_cache = Some(vcs::list_repo_files(&self.repo).unwrap_or_default());
+        }
+    }
+
+    fn ensure_all_changed_files_cached(&mut self) {
+        let paths: Vec<String> = self
+            .diffs
+            .iter()
+            .filter(|d| !d.binary && d.status != FileStatus::Deleted)
+            .map(|d| d.path.clone())
+            .collect();
+        for path in paths {
+            if !self.file_lines_cache.contains_key(&path)
+                && let Ok(content) = vcs::read_working_file(&self.repo, &path)
+            {
+                let lines: Vec<String> = content.lines().map(str::to_string).collect();
+                self.file_lines_cache.insert(path, lines);
+            }
+        }
+    }
+
+    pub fn open_quick_search(&mut self, mode: SearchMode) {
+        match mode {
+            SearchMode::Files => self.ensure_repo_files_cached(),
+            SearchMode::Content => self.ensure_all_changed_files_cached(),
+        }
+        self.overlay = Overlay::QuickSearch(QuickSearchState {
+            mode,
+            query: String::new(),
+            selected: 0,
+            case_sensitive: false,
+            changed_only: false,
+        });
+    }
+
+    pub fn quick_file_hits(&self, query: &str) -> Vec<FileSearchHit> {
+        let q = query.trim();
+        let mut scored: Vec<(i32, FileSearchHit)> = Vec::new();
+        let diff_paths: BTreeSet<&str> = self.diffs.iter().map(|d| d.path.as_str()).collect();
+
+        for (file_idx, diff) in self.diffs.iter().enumerate() {
+            if self.transient_paths.contains(&diff.path) {
+                continue;
+            }
+            if let Some(score) = fuzzy_score(&diff.path, q) {
+                scored.push((
+                    score + 200,
+                    FileSearchHit::ChangedFile {
+                        file_idx,
+                        path: diff.path.clone(),
+                        detail: format!("{} +{} -{}", diff.status.code(), diff.added, diff.deleted),
+                    },
+                ));
+            }
+            for (sym_idx, sym) in diff.symbols.iter().enumerate() {
+                if sym.change == SymbolChange::Unchanged {
+                    continue;
+                }
+                let hay = format!("{} {} {}", sym.name, sym.id, diff.path);
+                if let Some(score) = fuzzy_score(&hay, q) {
+                    scored.push((
+                        score + 180,
+                        FileSearchHit::ChangedSymbol {
+                            file_idx,
+                            sym_idx,
+                            file: diff.path.clone(),
+                            symbol: sym.id.clone(),
+                            line: sym.start_line,
+                            detail: format!("{} +{} -{}", sym.kind, sym.added, sym.deleted),
+                        },
+                    ));
+                }
+            }
+        }
+
+        if let Some(repo_files) = &self.repo_files_cache {
+            for path in repo_files {
+                if diff_paths.contains(path.as_str()) {
+                    continue;
+                }
+                if let Some(score) = fuzzy_score(path, q) {
+                    scored.push((score, FileSearchHit::RepoFile { path: path.clone() }));
+                }
+            }
+        }
+
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        scored.truncate(120);
+        scored.into_iter().map(|(_, h)| h).collect()
+    }
+
+    pub fn content_search_matches(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        changed_only: bool,
+    ) -> Vec<ContentMatch> {
+        let needle = query.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let needle_lower = if case_sensitive {
+            String::new()
+        } else {
+            needle.to_ascii_lowercase()
+        };
+        let line_matches = |text: &str| -> bool {
+            if case_sensitive {
+                text.contains(needle)
+            } else {
+                text.to_ascii_lowercase().contains(&needle_lower)
+            }
+        };
+
+        let mut out = Vec::new();
+        for (file_idx, file) in self.diffs.iter().enumerate() {
+            if file.binary || self.transient_paths.contains(&file.path) {
+                continue;
+            }
+            if changed_only {
+                for hunk in &file.hunks {
+                    for line in &hunk.lines {
+                        if !matches!(line.kind, DiffLineKind::Add | DiffLineKind::Delete) {
+                            continue;
+                        }
+                        if line_matches(&line.text) {
+                            let ln = line.new_line.or(line.old_line).unwrap_or(1);
+                            out.push(ContentMatch {
+                                file_idx,
+                                file: file.path.clone(),
+                                line: ln,
+                                text: line.text.clone(),
+                                is_changed_line: true,
+                            });
+                            if out.len() >= 300 {
+                                return out;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut changed_new_lines: BTreeSet<u32> = BTreeSet::new();
+                for hunk in &file.hunks {
+                    for line in &hunk.lines {
+                        if line.kind == DiffLineKind::Add
+                            && let Some(n) = line.new_line
+                        {
+                            changed_new_lines.insert(n);
+                        }
+                    }
+                }
+
+                if let Some(lines) = self.file_lines_cache.get(&file.path) {
+                    for (idx, text) in lines.iter().enumerate() {
+                        if line_matches(text) {
+                            let ln = (idx + 1) as u32;
+                            out.push(ContentMatch {
+                                file_idx,
+                                file: file.path.clone(),
+                                line: ln,
+                                text: text.clone(),
+                                is_changed_line: changed_new_lines.contains(&ln),
+                            });
+                            if out.len() >= 300 {
+                                return out;
+                            }
+                        }
+                    }
+                } else {
+                    for hunk in &file.hunks {
+                        for line in &hunk.lines {
+                            if line_matches(&line.text) {
+                                let ln = line.new_line.or(line.old_line).unwrap_or(1);
+                                out.push(ContentMatch {
+                                    file_idx,
+                                    file: file.path.clone(),
+                                    line: ln,
+                                    text: line.text.clone(),
+                                    is_changed_line: matches!(
+                                        line.kind,
+                                        DiffLineKind::Add | DiffLineKind::Delete
+                                    ),
+                                });
+                                if out.len() >= 300 {
+                                    return out;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn open_repo_file(&mut self, rel_path: &str, target_line: Option<u32>) {
+        self.clear_selection();
+        if let Some(idx) = self.diffs.iter().position(|d| d.path == rel_path) {
+            if self.diffs[idx].muted {
+                self.show_muted = true;
+            }
+            self.select_file_by_idx(idx);
+            self.sync_rail_to_active_file();
+            if let Some(ln) = target_line {
+                self.open_in_full_file_at(ln);
+            } else {
+                self.focus = Focus::Main;
+            }
+            return;
+        }
+
+        let content = match vcs::read_working_file(&self.repo, rel_path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status_message = Some(format!("Cannot open `{rel_path}`: {e}"));
+                return;
+            }
+        };
+
+        let (importance, _muted) = classify_file(rel_path);
+        let mut hasher = Sha256::new();
+        hasher.update(content.as_bytes());
+        let file_sha = hex::encode(hasher.finalize());
+        let symbols = extract_symbols(rel_path, &content, &[]);
+        let lines: Vec<String> = content.lines().map(str::to_string).collect();
+        let highlights = FileHighlights::build(rel_path, &content);
+
+        self.file_lines_cache.insert(rel_path.to_string(), lines);
+        self.file_highlights_cache
+            .insert(rel_path.to_string(), highlights);
+        self.transient_paths.insert(rel_path.to_string());
+
+        let new_idx = self.diffs.len();
+        self.diffs.push(FileDiff {
+            path: rel_path.to_string(),
+            old_path: None,
+            status: FileStatus::Modified,
+            importance,
+            muted: false,
+            binary: false,
+            added: 0,
+            deleted: 0,
+            file_sha,
+            hunks: Vec::new(),
+            symbols,
+        });
+
+        self.active_file_idx = new_idx;
+        self.sync_rail_to_active_file();
+        if let Some(ln) = target_line {
+            self.open_in_full_file_at(ln);
+        } else if self.active_file().is_some_and(|f| !f.symbols.is_empty()) {
+            self.select_first_changed_symbol();
+            self.view_mode = ViewMode::SymbolTree;
+            self.focus = Focus::Main;
+        } else {
+            self.view_mode = ViewMode::FullFileDiff;
+            self.diff_cursor = 0;
+            self.focus = Focus::Main;
+        }
+        self.status_message = Some(format!("Opened repo file `{rel_path}` (read-only view)."));
+    }
+
+    fn activate_quick_search_item(&mut self, qs: &QuickSearchState, idx: usize) {
+        match qs.mode {
+            SearchMode::Files => {
+                let hits = self.quick_file_hits(&qs.query);
+                let Some(hit) = hits.get(idx).cloned() else {
+                    self.overlay = Overlay::None;
+                    return;
+                };
+                self.overlay = Overlay::None;
+                match hit {
+                    FileSearchHit::ChangedFile { file_idx, path, .. } => {
+                        if self.diffs.get(file_idx).is_some_and(|d| d.muted) {
+                            self.show_muted = true;
+                        }
+                        self.select_file_by_idx(file_idx);
+                        self.sync_rail_to_active_file();
+                        self.focus = Focus::Main;
+                        self.status_message = Some(format!("Opened {path}"));
+                    }
+                    FileSearchHit::ChangedSymbol {
+                        file_idx,
+                        sym_idx,
+                        file,
+                        symbol,
+                        ..
+                    } => {
+                        if self.diffs.get(file_idx).is_some_and(|d| d.muted) {
+                            self.show_muted = true;
+                        }
+                        self.select_file_by_idx(file_idx);
+                        self.sync_rail_to_active_file();
+                        self.symbol_index = sym_idx;
+                        self.view_mode = ViewMode::SymbolDiff;
+                        self.diff_cursor = 0;
+                        self.focus = Focus::Main;
+                        self.status_message = Some(format!("Jumped to {file}::{symbol}"));
+                    }
+                    FileSearchHit::RepoFile { path } => {
+                        self.open_repo_file(&path, None);
+                    }
+                }
+            }
+            SearchMode::Content => {
+                let matches =
+                    self.content_search_matches(&qs.query, qs.case_sensitive, qs.changed_only);
+                let Some(chosen) = matches.get(idx).cloned() else {
+                    self.overlay = Overlay::None;
+                    return;
+                };
+                self.overlay = Overlay::None;
+                self.last_content_matches = matches;
+                self.active_match_idx = Some(idx);
+                self.jump_to_content_match(&chosen, idx + 1, self.last_content_matches.len());
+            }
+        }
+    }
+
+    fn jump_to_content_match(&mut self, m: &ContentMatch, one_based_idx: usize, total: usize) {
+        self.clear_selection();
+        if let Some(file_idx) = self.diffs.iter().position(|d| d.path == m.file) {
+            if self.diffs[file_idx].muted {
+                self.show_muted = true;
+            }
+            self.select_file_by_idx(file_idx);
+            self.sync_rail_to_active_file();
+            self.open_in_full_file_at(m.line);
+            self.status_message = Some(format!(
+                "Match {one_based_idx}/{total}: {}:{}  (}} / {{ for next/prev)",
+                m.file, m.line
+            ));
+        }
+    }
+
+    pub fn step_content_match(&mut self, forward: bool) {
+        if self.last_content_matches.is_empty() {
+            self.status_message =
+                Some("No active search matches (press `/` to search changed files).".into());
+            return;
+        }
+        let len = self.last_content_matches.len();
+        let next_idx = match self.active_match_idx {
+            Some(cur) => {
+                if forward {
+                    (cur + 1) % len
+                } else if cur == 0 {
+                    len - 1
+                } else {
+                    cur - 1
+                }
+            }
+            None => 0,
+        };
+        self.active_match_idx = Some(next_idx);
+        let chosen = self.last_content_matches[next_idx].clone();
+        self.jump_to_content_match(&chosen, next_idx + 1, len);
+    }
+
+    fn handle_quick_search_key(&mut self, key: KeyEvent, mut qs: QuickSearchState) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if alt && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+            qs.case_sensitive = !qs.case_sensitive;
+            qs.selected = 0;
+            self.overlay = Overlay::QuickSearch(qs);
+            return;
+        }
+        if alt && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+            qs.changed_only = !qs.changed_only;
+            qs.selected = 0;
+            self.overlay = Overlay::QuickSearch(qs);
+            return;
+        }
+
+        let result_len = match qs.mode {
+            SearchMode::Files => self.quick_file_hits(&qs.query).len(),
+            SearchMode::Content => self
+                .content_search_matches(&qs.query, qs.case_sensitive, qs.changed_only)
+                .len(),
+        };
+
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = Overlay::None;
+            }
+            KeyCode::Tab => {
+                qs.mode = match qs.mode {
+                    SearchMode::Files => {
+                        self.ensure_all_changed_files_cached();
+                        SearchMode::Content
+                    }
+                    SearchMode::Content => {
+                        self.ensure_repo_files_cached();
+                        SearchMode::Files
+                    }
+                };
+                qs.selected = 0;
+                self.overlay = Overlay::QuickSearch(qs);
+            }
+            KeyCode::Down => {
+                if result_len > 0 {
+                    qs.selected = (qs.selected + 1).min(result_len - 1);
+                }
+                self.overlay = Overlay::QuickSearch(qs);
+            }
+            KeyCode::Up => {
+                qs.selected = qs.selected.saturating_sub(1);
+                self.overlay = Overlay::QuickSearch(qs);
+            }
+            KeyCode::Char('n') | KeyCode::Char('j') if ctrl => {
+                if result_len > 0 {
+                    qs.selected = (qs.selected + 1).min(result_len - 1);
+                }
+                self.overlay = Overlay::QuickSearch(qs);
+            }
+            KeyCode::Char('p') | KeyCode::Char('k') if ctrl => {
+                qs.selected = qs.selected.saturating_sub(1);
+                self.overlay = Overlay::QuickSearch(qs);
+            }
+            KeyCode::Enter => {
+                let idx = qs.selected.min(result_len.saturating_sub(1));
+                self.activate_quick_search_item(&qs, idx);
+            }
+            KeyCode::Backspace => {
+                qs.query.pop();
+                qs.selected = 0;
+                self.overlay = Overlay::QuickSearch(qs);
+            }
+            KeyCode::Char(ch) if !ctrl && !alt => {
+                qs.query.push(ch);
+                qs.selected = 0;
+                self.overlay = Overlay::QuickSearch(qs);
+            }
+            _ => {
+                self.overlay = Overlay::QuickSearch(qs);
+            }
+        }
+    }
+
+    pub fn open_agent_picker(&mut self) {
+        let self_block = self.review_block_id().map(str::to_string);
+        let panes: Vec<AgentPane> = self
+            .rex
+            .as_ref()
+            .and_then(|r| r.list_agent_panes().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| self_block.as_deref() != Some(p.block_id.as_str()))
+            .collect();
+        let selected = self
+            .state
+            .rex
+            .agent_block_id
+            .as_deref()
+            .and_then(|linked| panes.iter().position(|p| p.block_id == linked))
+            .unwrap_or(0);
+        self.overlay = Overlay::AgentPicker { selected, panes };
+    }
+
+    fn link_agent_pane(&mut self, pane: AgentPane) {
+        let display = pane.display_name();
+        self.state.rex.agent_block_id = Some(pane.block_id.clone());
+        self.linked_agent_label = Some(display.clone());
+        let _ = self.store.save(&self.state);
+        self.overlay = Overlay::None;
+        self.status_message = Some(format!(
+            "Linked agent {} ({}).",
+            display,
+            pane.status.label()
+        ));
+    }
+
+    pub fn flush_queued_threads(&mut self) {
+        let queued_ids: Vec<ThreadId> = self
+            .state
+            .threads
+            .iter()
+            .filter(|t| t.status == ThreadStatus::Queued)
+            .map(|t| t.id.clone())
+            .collect();
+        if queued_ids.is_empty() {
+            self.status_message = Some("No queued threads to flush.".into());
+            return;
+        }
+        self.overlay = Overlay::None;
+        self.dispatch_thread_ids(queued_ids, true);
+    }
+
+    fn handle_agent_picker_key(&mut self, key: KeyEvent, selected: usize, panes: Vec<AgentPane>) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('@') | KeyCode::Char('q') => {
+                self.overlay = Overlay::None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !panes.is_empty() {
+                    self.overlay = Overlay::AgentPicker {
+                        selected: (selected + 1).min(panes.len() - 1),
+                        panes,
+                    };
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.overlay = Overlay::AgentPicker {
+                    selected: selected.saturating_sub(1),
+                    panes,
+                };
+            }
+            KeyCode::Char('f') => {
+                self.flush_queued_threads();
+            }
+            KeyCode::Enter => {
+                if let Some(pane) = panes.get(selected).cloned() {
+                    self.link_agent_pane(pane);
+                } else {
+                    self.overlay = Overlay::None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn trigger_lsp_hover(&mut self) {
+        let Some(file) = self.active_file().cloned() else {
+            self.status_message = Some("No active file for LSP hover.".into());
+            return;
+        };
+        let Some((line, col)) = self.lsp_cursor_position(&file) else {
+            self.status_message = Some("Move cursor onto a code line or symbol for LSP hover.".into());
+            return;
+        };
+        let content = vcs::read_working_file(&self.repo, &file.path).or_else(|_| {
+            self.file_lines_cache
+                .get(&file.path)
+                .map(|lines| lines.join("\n"))
+                .ok_or_else(|| anyhow::anyhow!("file not readable on disk"))
+        });
+        let content = match content {
+            Ok(c) => c,
+            Err(e) => {
+                self.status_message = Some(format!("LSP: cannot read `{}`: {e}", file.path));
+                return;
+            }
+        };
+
+        match self
+            .lsp
+            .hover_and_references(&self.repo.root, &file.path, &content, line, col)
+        {
+            Ok(info) => {
+                if info.signature_and_docs.is_empty() && info.references.is_empty() {
+                    self.status_message = Some(format!(
+                        "LSP ({}): no hover info or references at {}:{}.",
+                        info.server_name, file.path, line
+                    ));
+                } else {
+                    self.overlay = Overlay::LspHover {
+                        info,
+                        selected_ref: 0,
+                    };
+                }
+            }
+            Err(e) => {
+                self.status_message = Some(format!("LSP: {e}"));
+            }
+        }
+    }
+
+    fn lsp_cursor_position(&self, file: &FileDiff) -> Option<(u32, u32)> {
+        let find_ident_col = |line_text: &str, hint: Option<&str>| -> u32 {
+            if let Some(h) = hint
+                && !h.is_empty()
+                && let Some(pos) = line_text.find(h)
+            {
+                return line_text[..pos].chars().count() as u32;
+            }
+            for (idx, ch) in line_text.char_indices() {
+                if ch.is_ascii_alphabetic() || ch == '_' {
+                    return line_text[..idx].chars().count() as u32;
+                }
+            }
+            0
+        };
+
+        match self.view_mode {
+            ViewMode::SymbolTree => {
+                let rows = self.symbol_tree_rows();
+                match rows.get(self.symbol_row_cursor)? {
+                    SymbolTreeRow::SymbolHeader { sym_idx, .. } => {
+                        let sym = file.symbols.get(*sym_idx)?;
+                        let line_text = self
+                            .file_lines_cache
+                            .get(&file.path)
+                            .and_then(|lines| lines.get(sym.start_line.saturating_sub(1) as usize))
+                            .map(String::as_str)
+                            .unwrap_or(sym.signature.as_str());
+                        Some((sym.start_line, find_ident_col(line_text, Some(&sym.name))))
+                    }
+                    SymbolTreeRow::CodeLine {
+                        old_line,
+                        new_line,
+                        text,
+                        ..
+                    } => {
+                        let ln = (*new_line).or(*old_line)?;
+                        Some((ln, find_ident_col(text, None)))
+                    }
+                    _ => self.active_symbol().map(|s| (s.start_line, 0)),
+                }
+            }
+            ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
+                if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
+                    let rows = self.split_diff_rows();
+                    if let Some(SplitRow::Pair { left, right }) = rows.get(self.diff_cursor)
+                        && let Some(side) = right.as_ref().or(left.as_ref())
+                        && let Some(ln) = side.line_no
+                    {
+                        return Some((ln, find_ident_col(&side.text, None)));
+                    }
+                } else {
+                    let rows = self.diff_rows();
+                    if let Some(DiffRow::Line {
+                        old_line,
+                        new_line,
+                        text,
+                        ..
+                    }) = rows.get(self.diff_cursor)
+                        && let Some(ln) = (*new_line).or(*old_line)
+                    {
+                        return Some((ln, find_ident_col(text, None)));
+                    }
+                }
+                self.active_symbol().map(|s| (s.start_line, 0))
+            }
+        }
+    }
+
+    fn handle_lsp_hover_key(&mut self, key: KeyEvent, info: HoverInfo, selected_ref: usize) {
+        let count = info.references.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('K') => {
+                self.overlay = Overlay::None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if count > 0 {
+                    self.overlay = Overlay::LspHover {
+                        info,
+                        selected_ref: (selected_ref + 1).min(count - 1),
+                    };
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.overlay = Overlay::LspHover {
+                    info,
+                    selected_ref: selected_ref.saturating_sub(1),
+                };
+            }
+            KeyCode::Enter => {
+                if let Some(loc) = info.references.get(selected_ref).cloned() {
+                    self.overlay = Overlay::None;
+                    self.open_repo_file(&loc.file, Some(loc.line));
+                    self.status_message =
+                        Some(format!("Jumped to LSP reference {}:{}", loc.file, loc.line));
+                } else {
+                    self.overlay = Overlay::None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2499,26 +4003,30 @@ impl App {
     fn position_diff_cursor_at_line(&mut self, target_line: u32) {
         if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
             let rows = self.split_diff_rows();
-            if let Some(idx) = rows.iter().position(|r| match r {
-                SplitRow::Pair { left, right } => {
-                    right.as_ref().and_then(|s| s.line_no) == Some(target_line)
-                        || left.as_ref().and_then(|s| s.line_no) == Some(target_line)
-                }
-                SplitRow::Full(_) => false,
-            }) {
+            if let Some(idx) = rows
+                .iter()
+                .position(|r| matches!(r, SplitRow::Pair { right: Some(s), .. } if s.line_no == Some(target_line)))
+                .or_else(|| {
+                    rows.iter().position(|r| {
+                        matches!(r, SplitRow::Pair { left: Some(s), .. } if s.line_no == Some(target_line))
+                    })
+                })
+            {
                 self.diff_cursor = idx;
                 return;
             }
             self.diff_cursor = 0;
         } else {
             let rows = self.diff_rows();
-            if let Some(idx) = rows.iter().position(|r| {
-                matches!(
-                    r,
-                    DiffRow::Line { new_line, old_line, .. }
-                        if *new_line == Some(target_line) || *old_line == Some(target_line)
-                )
-            }) {
+            if let Some(idx) = rows
+                .iter()
+                .position(|r| matches!(r, DiffRow::Line { new_line, .. } if *new_line == Some(target_line)))
+                .or_else(|| {
+                    rows.iter().position(|r| {
+                        matches!(r, DiffRow::Line { old_line, .. } if *old_line == Some(target_line))
+                    })
+                })
+            {
                 self.diff_cursor = idx;
                 return;
             }
@@ -2896,7 +4404,10 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                self.submit_composer();
+                let send_now = key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+                self.submit_composer(send_now);
             }
             KeyCode::Char(ch) => {
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -2909,7 +4420,7 @@ impl App {
         }
     }
 
-    fn submit_composer(&mut self) {
+    fn submit_composer(&mut self, send_now: bool) {
         let Some(comp) = self.composer.take() else {
             return;
         };
@@ -2929,12 +4440,17 @@ impl App {
                     None
                 };
                 let tid = store::add_thread(&mut self.state, anchor, intent, body, suggestion);
+                self.clear_selection();
                 match self.store.save(&self.state) {
                     Ok(()) => {
-                        self.status_message = Some(format!(
-                            "Saved draft {tid} [{}] — press `s` to dispatch.",
-                            intent.label()
-                        ));
+                        if send_now {
+                            self.dispatch_thread_ids(vec![tid], true);
+                        } else {
+                            self.status_message = Some(format!(
+                                "Saved draft {tid} [{}] — press `s` to dispatch.",
+                                intent.label()
+                            ));
+                        }
                     }
                     Err(e) => {
                         self.status_message = Some(format!("Failed to save thread: {e}"));
@@ -2945,9 +4461,13 @@ impl App {
                 match store::reopen_thread(&mut self.state, &thread_id, body) {
                     Ok(()) => match self.store.save(&self.state) {
                         Ok(()) => {
-                            self.status_message = Some(format!(
-                                "Reopened {thread_id} — press `s` to send follow-up."
-                            ));
+                            if send_now {
+                                self.dispatch_thread_ids(vec![ThreadId(thread_id)], true);
+                            } else {
+                                self.status_message = Some(format!(
+                                    "Reopened {thread_id} — press `s` to send follow-up."
+                                ));
+                            }
                         }
                         Err(e) => {
                             self.status_message = Some(format!("Failed to save reopen: {e}"));
@@ -2966,6 +4486,14 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('d') | KeyCode::Char('q') => {
                 self.overlay = Overlay::None;
+            }
+            KeyCode::Char('s') => {
+                self.overlay = Overlay::None;
+                self.dispatch_pending_threads(false);
+            }
+            KeyCode::Char('S') => {
+                self.overlay = Overlay::None;
+                self.dispatch_pending_threads(true);
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if count > 0 {
@@ -3326,6 +4854,15 @@ impl App {
         prefer_left_in_split: bool,
     ) -> Option<(ThreadAnchor, Option<DiffLineKind>)> {
         let file = self.active_file()?;
+
+        if let Some((lo, hi)) = self.active_selection_range()
+            && lo != hi
+            && let Some(range_anchor) =
+                self.build_range_anchor(file, lo, hi, prefer_left_in_split)
+        {
+            return Some(range_anchor);
+        }
+
         match self.view_mode {
             ViewMode::SymbolTree => {
                 let rows = self.symbol_tree_rows();
@@ -3482,6 +5019,127 @@ impl App {
         }
     }
 
+    fn build_range_anchor(
+        &self,
+        file: &FileDiff,
+        lo: usize,
+        hi: usize,
+        prefer_left_in_split: bool,
+    ) -> Option<(ThreadAnchor, Option<DiffLineKind>)> {
+        let mut min_line: Option<u32> = None;
+        let mut max_line: Option<u32> = None;
+        let mut snippet_lines: Vec<String> = Vec::new();
+        let mut first_hash: Option<String> = None;
+        let mut first_kind: Option<DiffLineKind> = None;
+        let mut first_sym_path: Option<String> = None;
+
+        let mut push_code = |ln: u32,
+                             text: &str,
+                             hash: &str,
+                             kind: DiffLineKind,
+                             sym_path: Option<String>| {
+            min_line = Some(min_line.map_or(ln, |m| m.min(ln)));
+            max_line = Some(max_line.map_or(ln, |m| m.max(ln)));
+            if snippet_lines.len() < 12 {
+                snippet_lines.push(text.to_string());
+            }
+            if first_hash.is_none() {
+                first_hash = Some(hash.to_string());
+            }
+            if first_kind.is_none() {
+                first_kind = Some(kind);
+            }
+            if first_sym_path.is_none() {
+                first_sym_path = sym_path;
+            }
+        };
+
+        match self.view_mode {
+            ViewMode::SymbolTree => {
+                let rows = self.symbol_tree_rows();
+                for row in rows.iter().skip(lo).take(hi.saturating_sub(lo) + 1) {
+                    if let SymbolTreeRow::CodeLine {
+                        sym_idx,
+                        kind,
+                        old_line,
+                        new_line,
+                        text,
+                        hunk_hash,
+                        ..
+                    } = row
+                        && let Some(ln) = (*new_line).or(*old_line)
+                    {
+                        let sym_path = file.symbols.get(*sym_idx).map(|s| s.id.clone());
+                        push_code(ln, text, hunk_hash, *kind, sym_path);
+                    }
+                }
+            }
+            ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
+                if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
+                    let rows = self.split_diff_rows();
+                    for row in rows.iter().skip(lo).take(hi.saturating_sub(lo) + 1) {
+                        if let SplitRow::Pair { left, right } = row {
+                            let chosen = if prefer_left_in_split {
+                                left.as_ref().or(right.as_ref())
+                            } else {
+                                right.as_ref().or(left.as_ref())
+                            };
+                            if let Some(side) = chosen
+                                && let Some(ln) = side.line_no
+                            {
+                                let sym_path = if self.view_mode == ViewMode::SymbolDiff {
+                                    self.active_symbol().map(|s| s.id.clone())
+                                } else {
+                                    find_containing_symbol(file, ln).map(|s| s.id.clone())
+                                };
+                                push_code(ln, &side.text, &side.hunk_hash, side.kind, sym_path);
+                            }
+                        }
+                    }
+                } else {
+                    let rows = self.diff_rows();
+                    for row in rows.iter().skip(lo).take(hi.saturating_sub(lo) + 1) {
+                        if let DiffRow::Line {
+                            hunk_hash,
+                            kind,
+                            old_line,
+                            new_line,
+                            text,
+                            ..
+                        } = row
+                            && let Some(ln) = (*new_line).or(*old_line)
+                        {
+                            let sym_path = if self.view_mode == ViewMode::SymbolDiff {
+                                self.active_symbol().map(|s| s.id.clone())
+                            } else {
+                                find_containing_symbol(file, ln).map(|s| s.id.clone())
+                            };
+                            push_code(ln, text, hunk_hash, *kind, sym_path);
+                        }
+                    }
+                }
+            }
+        }
+
+        let start_line = min_line?;
+        let end_line = max_line.unwrap_or(start_line);
+        let sym_path =
+            first_sym_path.or_else(|| find_containing_symbol(file, start_line).map(|s| s.id.clone()));
+
+        Some((
+            ThreadAnchor {
+                file: file.path.clone(),
+                symbol_path: sym_path,
+                start_line,
+                end_line,
+                hunk_hash: first_hash.unwrap_or_else(|| file.file_sha.clone()),
+                snippet: snippet_lines.join("\n"),
+                file_sha: Some(file.file_sha.clone()),
+            },
+            first_kind,
+        ))
+    }
+
     fn open_new_composer(&mut self, intent: ThreadIntent) {
         self.open_new_composer_with_side(intent, false);
     }
@@ -3492,6 +5150,26 @@ impl App {
             return;
         };
         self.composer = Some(ComposerState::new_thread(anchor, intent, line_kind));
+    }
+
+    pub fn instant_explain(&mut self, prefer_left: bool) {
+        let Some((anchor, _line_kind)) = self.build_anchor_at_cursor(prefer_left) else {
+            self.status_message = Some("No file selected to explain.".into());
+            return;
+        };
+        let tid = store::add_thread(
+            &mut self.state,
+            anchor,
+            ThreadIntent::Explain,
+            "Explain this code concisely without editing files.".to_string(),
+            None,
+        );
+        self.clear_selection();
+        if let Err(e) = self.store.save(&self.state) {
+            self.status_message = Some(format!("Failed to save explain thread: {e}"));
+            return;
+        }
+        self.dispatch_thread_ids(vec![tid], true);
     }
 
     fn thread_at_cursor(&self) -> Option<&ReviewThread> {
@@ -3671,6 +5349,7 @@ impl App {
                     .find(|p| Some(p.block_id.as_str()) != self_block)
             })?;
         self.state.rex.agent_block_id = Some(chosen.block_id.clone());
+        self.linked_agent_label = Some(chosen.display_name());
         let _ = self.store.save(&self.state);
         Some(chosen.block_id.clone())
     }
@@ -3685,6 +5364,13 @@ impl App {
             .collect();
         if pending_ids.is_empty() {
             self.status_message = Some("No draft or reopened threads to dispatch.".into());
+            return;
+        }
+        self.dispatch_thread_ids(pending_ids, submit);
+    }
+
+    fn dispatch_thread_ids(&mut self, pending_ids: Vec<ThreadId>, submit: bool) {
+        if pending_ids.is_empty() {
             return;
         }
 
@@ -3708,10 +5394,15 @@ impl App {
 
         let agent_block = self.resolve_agent_block();
         if let (Some(rex), Some(block_id)) = (self.rex.as_ref(), agent_block) {
+            let review_block = self.review_block_id().map(str::to_string);
             match rex.agent_status(&block_id) {
                 Ok(AgentActivity::Working | AgentActivity::Blocked) => {
                     store::mark_threads_sent(&mut self.state, &pending_ids, true);
                     let _ = self.store.save(&self.state);
+                    if let Some(ref rev_blk) = review_block {
+                        let _ =
+                            rex.ensure_watcher_running(&block_id, rev_blk, &self.state.repo_root);
+                    }
                     self.status_message = Some(format!(
                         "Agent busy — queued {count} thread(s) until idle"
                     ));
@@ -3724,6 +5415,10 @@ impl App {
                     }
                     store::mark_threads_sent(&mut self.state, &pending_ids, false);
                     let _ = self.store.save(&self.state);
+                    if let Some(ref rev_blk) = review_block {
+                        let _ =
+                            rex.ensure_watcher_running(&block_id, rev_blk, &self.state.repo_root);
+                    }
                     self.status_message = Some(if submit {
                         format!("Sent & submitted {count} thread(s) to agent ({block_id}).")
                     } else {
@@ -3745,6 +5440,8 @@ impl App {
                 ));
             }
             Err(e) => {
+                store::mark_threads_sent(&mut self.state, &pending_ids, false);
+                let _ = self.store.save(&self.state);
                 self.status_message = Some(format!(
                     "No Rex agent pane and clipboard copy failed: {e}"
                 ));
@@ -3757,15 +5454,36 @@ impl App {
             self.status_message = Some("No active file to open in Rex viewer.".into());
             return;
         };
-        let abs = self.repo.root.join(&file.path);
+        let file_path = file.path.clone();
+        let abs = self.repo.root.join(&file_path);
         let abs_str = abs.to_string_lossy().into_owned();
-        if let (Some(rex), Some(viewer_id)) = (
-            self.rex.as_ref(),
-            self.state.rex.viewer_block_id.as_deref(),
-        ) {
+
+        let Some(rex) = self.rex.as_ref() else {
+            self.status_message =
+                Some("Rex CLI not detected — cannot open Rex file viewer.".into());
+            return;
+        };
+
+        if let Some(review_block) = self.review_block_id().map(str::to_string) {
+            match rex.find_or_open_viewer(
+                &review_block,
+                self.state.rex.viewer_block_id.as_deref(),
+                &abs_str,
+            ) {
+                Ok(viewer_id) => {
+                    self.state.rex.viewer_block_id = Some(viewer_id);
+                    let _ = self.store.save(&self.state);
+                    self.status_message =
+                        Some(format!("Synced `{file_path}` to Rex viewer (auto-sync active)."));
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Failed opening/syncing Rex viewer: {e}"));
+                }
+            }
+        } else if let Some(viewer_id) = self.state.rex.viewer_block_id.as_deref() {
             match rex.sync_viewer(viewer_id, &abs_str) {
                 Ok(()) => {
-                    self.status_message = Some(format!("Synced `{}` to Rex viewer.", file.path));
+                    self.status_message = Some(format!("Synced `{file_path}` to Rex viewer."));
                 }
                 Err(e) => {
                     self.status_message = Some(format!("Failed syncing Rex viewer: {e}"));
@@ -3773,10 +5491,24 @@ impl App {
             }
         } else {
             self.status_message = Some(
-                "No Rex viewer block linked — open one via Rex action `Open Rex File Viewer` (scope/v)."
+                "No Rex review block detected (REX_BLOCK unset) — cannot create viewer split."
                     .into(),
             );
         }
+    }
+
+    fn auto_sync_viewer_if_linked(&self) {
+        let Some(rex) = self.rex.as_ref() else {
+            return;
+        };
+        let Some(viewer_id) = self.state.rex.viewer_block_id.as_deref() else {
+            return;
+        };
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let abs = self.repo.root.join(&file.path);
+        let _ = rex.sync_viewer(viewer_id, &abs.to_string_lossy());
     }
 
     fn cycle_scope(&mut self) {
@@ -3794,8 +5526,16 @@ impl App {
             self.state = fresh_state;
         }
 
+        if harvest_replies {
+            self.refresh_theme(self.raw_mode_active);
+            self.refresh_linked_agent_label();
+        }
+
         self.file_lines_cache.clear();
         self.file_highlights_cache.clear();
+        self.repo_files_cache = None;
+        self.transient_paths.clear();
+        self.clear_selection();
 
         let snapshot_ref = self.state.latest_snapshot().map(|s| s.ref_id.as_str());
         match vcs::load_diffs(
@@ -4314,17 +6054,34 @@ fn find_containing_symbol(file: &FileDiff, line: u32) -> Option<&SymbolNode> {
         .max_by_key(|s| s.depth)
 }
 
+const INSTANT_EXPLAIN_PROMPT: &str = "Explain this code concisely without editing files.";
+
 fn push_symbol_thread_rows(rows: &mut Vec<SymbolTreeRow>, sym_idx: usize, thread: &ReviewThread) {
     rows.push(SymbolTreeRow::ThreadHeader {
         sym_idx,
         thread_id: thread.id.as_str().to_string(),
     });
-    for line in thread.body.lines() {
+    let is_instant_explain =
+        thread.intent == ThreadIntent::Explain && thread.body.trim() == INSTANT_EXPLAIN_PROMPT;
+    if is_instant_explain && thread.replies.is_empty() {
+        let thinking = if thread.status == ThreadStatus::Queued {
+            "Thinking… (queued — waiting for agent explanation)"
+        } else {
+            "Thinking… (waiting for agent explanation)"
+        };
         rows.push(SymbolTreeRow::ThreadBody {
             sym_idx,
             thread_id: thread.id.as_str().to_string(),
-            text: line.to_string(),
+            text: thinking.to_string(),
         });
+    } else if !is_instant_explain {
+        for line in thread.body.lines() {
+            rows.push(SymbolTreeRow::ThreadBody {
+                sym_idx,
+                thread_id: thread.id.as_str().to_string(),
+                text: line.to_string(),
+            });
+        }
     }
     if let Some(suggestion) = &thread.suggestion
         && !suggestion.trim().is_empty()
@@ -4352,11 +6109,25 @@ fn push_thread_rows(rows: &mut Vec<DiffRow>, thread: &ReviewThread) {
     rows.push(DiffRow::ThreadHeader {
         thread_id: thread.id.as_str().to_string(),
     });
-    for line in thread.body.lines() {
+    let is_instant_explain =
+        thread.intent == ThreadIntent::Explain && thread.body.trim() == INSTANT_EXPLAIN_PROMPT;
+    if is_instant_explain && thread.replies.is_empty() {
+        let thinking = if thread.status == ThreadStatus::Queued {
+            "Thinking… (queued — waiting for agent explanation)"
+        } else {
+            "Thinking… (waiting for agent explanation)"
+        };
         rows.push(DiffRow::ThreadBody {
             thread_id: thread.id.as_str().to_string(),
-            text: line.to_string(),
+            text: thinking.to_string(),
         });
+    } else if !is_instant_explain {
+        for line in thread.body.lines() {
+            rows.push(DiffRow::ThreadBody {
+                thread_id: thread.id.as_str().to_string(),
+                text: line.to_string(),
+            });
+        }
     }
     if let Some(suggestion) = &thread.suggestion
         && !suggestion.trim().is_empty()
@@ -4462,6 +6233,56 @@ fn start_fs_watcher(
     Some((watcher, ui_rx))
 }
 
+fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay = haystack.to_ascii_lowercase();
+    let q = needle.to_ascii_lowercase();
+    if hay == q {
+        return Some(1000);
+    }
+    if hay.starts_with(&q) {
+        return Some(750 - hay.len() as i32);
+    }
+    if let Some(pos) = hay.find(&q) {
+        let boundary_bonus = if pos == 0
+            || matches!(
+                hay.as_bytes()[pos - 1],
+                b'/' | b'_' | b'-' | b'.' | b':' | b' '
+            ) {
+            120
+        } else {
+            0
+        };
+        return Some(500 + boundary_bonus - pos as i32);
+    }
+
+    let mut qi = q.chars().peekable();
+    let mut score = 100i32;
+    let mut consecutive = 0i32;
+    for ch in hay.chars() {
+        if qi.peek().copied() == Some(ch) {
+            qi.next();
+            consecutive += 1;
+            score += 10 + consecutive * 4;
+        } else {
+            consecutive = 0;
+            score -= 1;
+        }
+    }
+    if qi.peek().is_none() {
+        Some(score)
+    } else {
+        None
+    }
+}
+
+pub fn encode_osc2_title(title: &str) -> String {
+    let sanitized: String = title.chars().filter(|c| !c.is_control()).collect();
+    format!("\x1b]2;{sanitized}\x1b\\")
+}
+
 fn emit_raw_osc(seq: &str) {
     let mut stdout = io::stdout();
     let _ = stdout.write_all(seq.as_bytes());
@@ -4536,6 +6357,9 @@ pub fn run_tui(
     let watcher_rx = _watcher_guard.as_ref().map(|(_, rx)| rx);
 
     enable_raw_mode().context("failed to enable raw terminal mode")?;
+    app.raw_mode_active = true;
+    app.refresh_theme(true);
+
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
         .context("failed to enter alternate screen")?;
@@ -4544,6 +6368,9 @@ pub fn run_tui(
 
     let mut last_osc7501 = String::new();
     let mut last_resume_file: Option<String> = None;
+    let mut last_outer_title = String::new();
+    let mut last_tab_title = String::new();
+    let mut last_viewer_file: Option<String> = None;
 
     let run_result = (|| -> Result<()> {
         if let Some(ref token) = osc7577_token {
@@ -4567,7 +6394,31 @@ pub fn run_tui(
                 last_osc7501 = osc7501;
             }
 
+            let panel_title = app.build_outer_panel_title();
+            if panel_title != last_outer_title {
+                emit_raw_osc(&encode_osc2_title(&panel_title));
+                if let (Some(rex), Some(review_block)) = (app.rex.as_ref(), app.review_block_id()) {
+                    let _ = rex.set_block_label(review_block, &panel_title);
+                }
+                last_outer_title = panel_title;
+            }
+
+            let tab_title = app.build_outer_tab_title();
+            if tab_title != last_tab_title {
+                if let (Some(rex), Some(review_block)) = (app.rex.as_ref(), app.review_block_id()) {
+                    let _ = rex.set_dedicated_window_label(review_block, &tab_title);
+                }
+                last_tab_title = tab_title;
+            }
+
             let cur_file = app.active_file().map(|f| f.path.clone());
+            if cur_file != last_viewer_file {
+                if app.state.rex.viewer_block_id.is_some() {
+                    app.auto_sync_viewer_if_linked();
+                }
+                last_viewer_file = cur_file.clone();
+            }
+
             if cur_file != last_resume_file
                 && let Some(ref token) = osc7577_token
             {
@@ -4615,6 +6466,7 @@ pub fn run_tui(
         Ok(())
     })();
 
+    app.raw_mode_active = false;
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),

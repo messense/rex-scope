@@ -3,8 +3,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rex_scope::agent::{self, DispatchMode};
 use rex_scope::install::{self, InstallOptions};
 use rex_scope::model::{
-    BriefStep, DiffScope, FileDiff, ReviewBrief, ReviewState, ReviewThread, SymbolChange,
-    ThreadId, ThreadStatus, review_key,
+    BriefAnnotation, BriefStep, DiffScope, FileDiff, ReviewBrief, ReviewSalience, ReviewState,
+    ReviewThread, SymbolChange, ThreadId, ThreadStatus, review_key,
 };
 use rex_scope::rex::{self, AgentActivity, AgentPane};
 use rex_scope::store::{self, Store};
@@ -112,6 +112,8 @@ enum PlacementArg {
     Down,
     Layer,
     Tab,
+    #[value(name = "tab-viewer", alias = "tab_viewer")]
+    TabViewer,
 }
 
 impl PlacementArg {
@@ -121,6 +123,7 @@ impl PlacementArg {
             Self::Down => "down",
             Self::Layer => "layer",
             Self::Tab => "tab",
+            Self::TabViewer => "tab_viewer",
         }
     }
 }
@@ -231,6 +234,10 @@ struct BriefArgs {
     summary: String,
     #[arg(long = "step")]
     steps: Vec<String>,
+    #[arg(long = "focus")]
+    focus: Vec<String>,
+    #[arg(long = "low")]
+    low: Vec<String>,
     #[arg(long = "risk")]
     risks: Vec<String>,
     #[arg(long = "check")]
@@ -253,8 +260,8 @@ struct StatusArgs {
 
 #[derive(Debug, Args)]
 struct InstallArgs {
-    #[arg(long, default_value = "shift+cmd+r")]
-    key: String,
+    #[arg(long)]
+    key: Option<String>,
     #[arg(long, value_enum, default_value_t = PlacementArg::Right)]
     placement: PlacementArg,
     #[arg(long)]
@@ -309,22 +316,8 @@ fn load_review_context(
     Ok((repo, state))
 }
 
-fn default_rex_config_dir() -> Result<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("rex"));
-    }
-    if let Some(home) = env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return Ok(PathBuf::from(home).join(".config").join("rex"));
-    }
-    bail!("neither XDG_CONFIG_HOME nor HOME is set");
-}
-
 fn default_skill_dir() -> Result<PathBuf> {
-    if let Some(home) = env::var_os("HOME")
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
         && !home.is_empty()
     {
         return Ok(PathBuf::from(home).join(".agents").join("skills"));
@@ -415,6 +408,16 @@ fn parse_brief_step(raw: &str) -> BriefStep {
             symbol: None,
             note: String::new(),
         },
+    }
+}
+
+fn parse_brief_annotation(raw: &str, priority: ReviewSalience) -> BriefAnnotation {
+    let step = parse_brief_step(raw);
+    BriefAnnotation {
+        file: step.file,
+        symbol: step.symbol,
+        priority,
+        reason: step.note,
     }
 }
 
@@ -839,21 +842,29 @@ fn cmd_reply(args: ReplyArgs) -> Result<()> {
 fn cmd_brief(args: BriefArgs) -> Result<()> {
     let store = Store::new()?;
     let (_repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
+    let mut annotations = Vec::with_capacity(args.focus.len() + args.low.len());
+    for raw in &args.focus {
+        annotations.push(parse_brief_annotation(raw, ReviewSalience::Focus));
+    }
+    for raw in &args.low {
+        annotations.push(parse_brief_annotation(raw, ReviewSalience::Low));
+    }
     let brief = ReviewBrief {
         summary: args.summary,
         steps: args.steps.iter().map(|s| parse_brief_step(s)).collect(),
-        annotations: Vec::new(),
+        annotations,
         risks: args.risks,
         checks_run: args.checks,
         updated_at: unix_now(),
     };
     let step_count = brief.steps.len();
+    let ann_count = brief.annotations.len();
     store.mutate(state.id.as_str(), |st| {
         st.brief = Some(brief);
         Ok(())
     })?;
     println!(
-        "Saved Agent Review Brief for {} ({step_count} walkthrough step(s)).",
+        "Saved Agent Review Brief for {} ({step_count} walkthrough step(s), {ann_count} salience annotation(s)).",
         state.id
     );
     Ok(())
@@ -929,10 +940,10 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
             .unwrap_or_else(|| "rex-scope".to_string()),
     };
     let opts = InstallOptions {
-        rex_config_dir: default_rex_config_dir()?,
+        rex_config_dir: install::default_rex_config_dir()?,
         skill_dir: default_skill_dir()?,
         binary_path,
-        key: args.key,
+        key: args.key.unwrap_or_default(),
         placement: args.placement.as_str().to_string(),
         dry_run: args.dry_run,
     };
@@ -943,7 +954,7 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
 }
 
 fn cmd_uninstall() -> Result<()> {
-    let rex_dir = default_rex_config_dir()?;
+    let rex_dir = install::default_rex_config_dir()?;
     let skill_dir = default_skill_dir()?;
     let lines = install::uninstall_rex(&rex_dir, &skill_dir)?;
     if lines.is_empty() {
@@ -1063,25 +1074,67 @@ mod tests {
             "Refactored auth",
             "--step",
             "src/auth.rs:verify:Core change",
+            "--focus",
+            "src/auth.rs:verify:Security critical path",
+            "--low",
+            "src/types.rs::Mechanical rename ripple",
             "--risk",
             "Strict expiry",
             "--check",
             "cargo test",
         ])
         .unwrap();
-        assert!(matches!(brief.command, Some(Commands::Brief(_))));
+        assert!(matches!(
+            brief.command,
+            Some(Commands::Brief(ref b)) if b.focus.len() == 1 && b.low.len() == 1
+        ));
 
         let install = Cli::try_parse_from([
+            "rex-scope",
+            "install",
+            "--placement",
+            "tab-viewer",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            install.command,
+            Some(Commands::Install(ref i))
+                if i.key.is_none() && i.placement.as_str() == "tab_viewer"
+        ));
+
+        let install_underscore = Cli::try_parse_from([
             "rex-scope",
             "install",
             "--key",
             "shift+cmd+r",
             "--placement",
-            "layer",
+            "tab_viewer",
             "--dry-run",
         ])
         .unwrap();
-        assert!(matches!(install.command, Some(Commands::Install(_))));
+        assert!(matches!(
+            install_underscore.command,
+            Some(Commands::Install(ref i))
+                if i.key.as_deref() == Some("shift+cmd+r")
+                    && i.placement.as_str() == "tab_viewer"
+        ));
+
+        let ann_focus = parse_brief_annotation(
+            "src/auth.rs:verify:Security critical",
+            ReviewSalience::Focus,
+        );
+        assert_eq!(ann_focus.file, "src/auth.rs");
+        assert_eq!(ann_focus.symbol.as_deref(), Some("verify"));
+        assert_eq!(ann_focus.priority, ReviewSalience::Focus);
+        assert_eq!(ann_focus.reason, "Security critical");
+
+        let ann_low =
+            parse_brief_annotation("src/types.rs:Mechanical rename", ReviewSalience::Low);
+        assert_eq!(ann_low.file, "src/types.rs");
+        assert_eq!(ann_low.symbol, None);
+        assert_eq!(ann_low.priority, ReviewSalience::Low);
+        assert_eq!(ann_low.reason, "Mechanical rename");
 
         let skill =
             Cli::try_parse_from(["rex-scope", "skill", "setup", "--dir", "/tmp/skills"]).unwrap();

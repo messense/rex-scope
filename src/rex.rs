@@ -59,8 +59,80 @@ pub struct AgentPane {
     pub block_id: String,
     pub label: String,
     pub program: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub cwd: Option<String>,
     pub status: AgentActivity,
+}
+
+impl AgentPane {
+    pub fn short_id(&self) -> &str {
+        short_block_id(&self.block_id)
+    }
+
+    pub fn display_name(&self) -> String {
+        let primary = self
+            .app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let p = self.program.trim();
+                (!p.is_empty()).then_some(p)
+            })
+            .unwrap_or("agent");
+
+        let clean_title = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| {
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case(primary)
+                    && *t != self.block_id.as_str()
+            });
+
+        if let Some(title) = clean_title {
+            return format!("{primary} · {title}");
+        }
+
+        if let Some(dir_name) = self
+            .cwd
+            .as_deref()
+            .and_then(|c| Path::new(c).file_name())
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("{primary} ({dir_name})");
+        }
+
+        let clean_label = self.label.trim();
+        if !clean_label.is_empty()
+            && clean_label != self.block_id
+            && !clean_label.eq_ignore_ascii_case(primary)
+            && !clean_label.eq_ignore_ascii_case("shell")
+        {
+            return format!("{primary} · {clean_label}");
+        }
+
+        format!("{primary} (#{})", self.short_id())
+    }
+}
+
+pub fn short_block_id(block_id: &str) -> &str {
+    let tail = block_id
+        .rsplit([':', '-'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(block_id);
+    if tail.len() > 8 {
+        &tail[tail.len() - 8..]
+    } else {
+        tail
+    }
 }
 
 pub fn detect() -> Option<RexClient> {
@@ -234,6 +306,8 @@ struct ProgramStatusRecord {
     #[serde(default)]
     effective_app: Option<String>,
     #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
     updated_at: Option<String>,
     #[serde(default)]
     owner: Option<ProgramStatusOwner>,
@@ -249,6 +323,12 @@ struct ProgramStatusResponse {
 struct TerminalPwdResponse {
     #[serde(default)]
     pwd: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TerminalTitleResponse {
+    #[serde(default)]
+    title: Option<String>,
 }
 
 impl RexClient {
@@ -338,6 +418,13 @@ impl RexClient {
                 None => continue,
             };
 
+            let (status_app, status_title) = extract_status_app_and_title(&status_resp.records);
+            let title = status_title.or_else(|| {
+                self.run_rex(&["block", "call", "-b", &block.block_id, "title"])
+                    .ok()
+                    .and_then(|s| parse_terminal_title(&s))
+            });
+
             let cwd = proc_resp
                 .foreground
                 .as_ref()
@@ -355,6 +442,8 @@ impl RexClient {
                 block_id: block.block_id,
                 label: block.label,
                 program,
+                app: status_app,
+                title,
                 cwd,
                 status,
             });
@@ -947,6 +1036,49 @@ fn detect_agent_program(
     None
 }
 
+fn extract_status_app_and_title(records: &[ProgramStatusRecord]) -> (Option<String>, Option<String>) {
+    if records.is_empty() {
+        return (None, None);
+    }
+    let mut ordered: Vec<&ProgramStatusRecord> = records.iter().collect();
+    ordered.sort_by(|a, b| b.updated_at.as_deref().cmp(&a.updated_at.as_deref()));
+
+    let app = ordered.iter().find_map(|r| {
+        r.effective_app
+            .as_deref()
+            .or(r.app.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let title = ordered.iter().find_map(|r| {
+        r.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    (app, title)
+}
+
+fn parse_terminal_title(raw: &str) -> Option<String> {
+    if let Ok(resp) = serde_json::from_str::<TerminalTitleResponse>(raw)
+        && let Some(t) = resp.title
+    {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(Value::String(s)) = serde_json::from_str::<Value>(raw) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 fn fallback_program_name(
     label: &str,
     proc_resp: &TerminalProcessResponse,
@@ -1175,5 +1307,76 @@ mod tests {
         assert_eq!(windows[0].window_id, "window:1");
         assert_eq!(windows[0].label, "Review: demo");
         assert_eq!(windows[0].layers[0].blocks[0].block_id, "block:abc");
+    }
+
+    #[test]
+    fn agent_pane_display_name_formats_app_title_cwd_and_short_id_cleanly() {
+        let with_title = AgentPane {
+            block_id: "blk-aaaa-3058c816".into(),
+            label: "shell".into(),
+            program: "agy".into(),
+            app: Some("antigravity".into()),
+            title: Some("Create Rex code review plugin".into()),
+            cwd: Some("/Users/me/Projects/rex-scope".into()),
+            status: AgentActivity::Idle,
+        };
+        assert_eq!(
+            with_title.display_name(),
+            "antigravity · Create Rex code review plugin"
+        );
+        assert_eq!(with_title.short_id(), "3058c816");
+
+        let with_cwd = AgentPane {
+            block_id: "blk-bbbb-99887766".into(),
+            label: "shell".into(),
+            program: "claude".into(),
+            app: None,
+            title: None,
+            cwd: Some("/Users/me/Projects/maturin".into()),
+            status: AgentActivity::Working,
+        };
+        assert_eq!(with_cwd.display_name(), "claude (maturin)");
+
+        let fallback = AgentPane {
+            block_id: "block:3058c816".into(),
+            label: "shell".into(),
+            program: "agy".into(),
+            app: None,
+            title: None,
+            cwd: None,
+            status: AgentActivity::Unknown,
+        };
+        assert_eq!(fallback.display_name(), "agy (#3058c816)");
+    }
+
+    #[test]
+    fn extracts_status_app_and_title_and_parses_terminal_title_fallback() {
+        let records = vec![
+            ProgramStatusRecord {
+                state: "idle".into(),
+                app: Some("agy".into()),
+                effective_app: Some("antigravity".into()),
+                title: Some("Older title".into()),
+                updated_at: Some("2027-01-01T00:00:01Z".into()),
+                ..Default::default()
+            },
+            ProgramStatusRecord {
+                state: "working".into(),
+                app: Some("antigravity".into()),
+                title: Some("Latest task".into()),
+                updated_at: Some("2027-01-01T00:00:05Z".into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            extract_status_app_and_title(&records),
+            (Some("antigravity".into()), Some("Latest task".into()))
+        );
+        assert_eq!(
+            parse_terminal_title(r#"{"title":"  Review PR #42  "}"#),
+            Some("Review PR #42".into())
+        );
+        assert_eq!(parse_terminal_title(r#""Plain title""#), Some("Plain title".into()));
+        assert_eq!(parse_terminal_title(r#"{"title":"   "}"#), None);
     }
 }
