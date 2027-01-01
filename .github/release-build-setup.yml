@@ -1,0 +1,14 @@
+- name: Install cargo-portable for Linux builds
+  if: runner.os == 'Linux'
+  uses: messense/setup-cargo-portable@6496d04d90bc36e4479ca514fd992c14ff20b345
+  with:
+    version: "0.11.5"
+    targets: ${{ join(matrix.targets, ' ') }}
+- name: Configure the musl toolchain
+  if: runner.os == 'Linux'
+  shell: bash
+  env:
+    TARGET: ${{ matrix.targets[0] }}
+  run: |
+    cargo portable env --target "$TARGET" --json |
+      jq -r '.env | to_entries[] | "\(.key)=\(.value)"' >> "$GITHUB_ENV"
