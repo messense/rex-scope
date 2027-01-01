@@ -786,3 +786,41 @@ mod tests {
         assert!(fast_msg.contains("watching workspace for saves"), "{fast_msg}");
     }
 }
+
+pub fn open_url(url: &str) -> Result<()> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        bail!("Only HTTP and HTTPS links can be opened");
+    };
+    if !matches!(scheme, "https" | "http")
+        || rest.is_empty()
+        || rest.starts_with('/')
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("Invalid HTTP or HTTPS link");
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut command = Command::new("xdg-open");
+    let mut child = command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || { let _ = child.wait(); });
+    Ok(())
+}
+
+#[test]
+fn reject_non_web_links() {
+    for url in ["file:///etc/passwd", "javascript:alert(1)", "https://", "https://x\ncmd"] {
+        assert!(open_url(url).is_err());
+    }
+}
