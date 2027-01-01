@@ -90,6 +90,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 
 ### Review views and diff scopes
 
+- **Folding.** Press `Z` or click the file title to fold or unfold all visible hunks in a diff, or all visible symbols in the tree. Click a hunk header or press `Enter` on it to toggle just that hunk. Use `←` or `Backspace` inside a hunk to fold it and `→` on its header to expand it. Comments stay visible. Folds are local to the pane and leave review marks unchanged.
 - **File rail and importance grouping.** Core source files appear ahead of tests and configuration, while lockfiles, snapshots, and generated assets stay under a muted group (`M` toggles visibility). Narrow desktop panes (`< 96` columns) collapse the file rail into a clickable `[Files z]` toggle.
 - **Tree-sitter symbols and highlighting.** Browse declarations in Bash, C, C++, C#, CUDA (`.cu`, `.cuh`), Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript, TSX, and Zig. For configuration files, navigate HCL blocks and attributes (`.hcl`, `.tf`, `.tfvars`, `.tofu`, `.tofuvars`), TOML tables and arrays of tables, YAML mapping keys, and JSON object keys. Markdown uses heading navigation. Other text files use fallback highlighting.
 - **Diff scopes.** Press `v` to open the scope menu, `B` to compare with a branch, `C` to pick a commit, or `Shift+Tab` to cycle scopes (`uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff`).

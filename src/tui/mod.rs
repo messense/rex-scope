@@ -3,6 +3,8 @@ pub mod render;
 mod display;
 mod browse;
 mod checkout;
+mod folds;
+use folds::Fold;
 mod markdown;
 mod repo_search;
 mod watch;
@@ -509,6 +511,8 @@ pub enum ClickTarget {
         row_idx: usize,
     },
 
+    ToggleFileFold,
+    ToggleHunkFold { row_idx: usize },
     DiffContextGap {
         row_idx: usize,
         gap_id: String,
@@ -652,6 +656,7 @@ pub struct App {
     gutter_drag_prefer_left: bool,
 
     pub expanded_symbols: BTreeSet<String>,
+    folded_hunks: BTreeMap<String, BTreeSet<String>>,
     pub expanded_gaps: BTreeSet<String>,
     pub expand_all_context: bool,
     pub collapsed_folders: BTreeSet<String>,
@@ -768,6 +773,7 @@ impl App {
             gutter_drag_start: None,
             gutter_drag_prefer_left: false,
             expanded_symbols: BTreeSet::new(),
+            folded_hunks: BTreeMap::new(),
             expanded_gaps: BTreeSet::new(),
             expand_all_context: false,
             collapsed_folders: BTreeSet::new(),
@@ -1263,13 +1269,19 @@ impl App {
 
     pub fn on_resize(&mut self, width: u16) {
         self.display.wrap_offset = 0;
-        let reflow = self.composer.is_some()
-            && self.view_mode != ViewMode::SymbolTree
+        let reflow = self.view_mode != ViewMode::SymbolTree
             && self.effective_diff_layout(self.last_width) != self.effective_diff_layout(width);
         let line = reflow.then(|| self.current_diff_cursor_line()).flatten();
+        let header = if reflow && line.is_none() {
+            self.header_at_cursor()
+        } else {
+            None
+        };
         self.last_width = width;
         if let Some(line) = line {
             self.position_diff_cursor_at_line(line);
+        } else if let Some(idx) = header {
+            self.focus_hunk(idx);
         }
         self.pr.resize(width, &self.theme);
         if !self.is_rail_visible(width) && self.focus == Focus::FileRail {
@@ -1749,6 +1761,7 @@ impl App {
     fn whole_file_hunk(&self) -> Option<&DiffHunk> {
         let file = self.active_file()?;
         if self.view_mode != ViewMode::FullFileDiff
+            || self.hunk_folded(0)
             || file.binary
             || self
                 .state
@@ -1910,6 +1923,39 @@ impl App {
                 }
             }
 
+            if symbol_filter.is_none() {
+                cursor_new = if hunk.new_count == 0 {
+                    hunk.new_start.saturating_add(1)
+                } else {
+                    hunk.new_start.saturating_add(hunk.new_count)
+                };
+                cursor_old = if hunk.old_count == 0 {
+                    hunk.old_start.saturating_add(1)
+                } else {
+                    hunk.old_start.saturating_add(hunk.old_count)
+                };
+            }
+
+            if self.view_mode != ViewMode::SymbolTree && self.hunk_folded(hunk_idx) {
+                // Keep conversations reachable while the patch itself is hidden.
+                for thread in &matching_threads {
+                    if thread.anchor.kind == AnchorKind::Lines
+                        && !placed_thread_ids.contains(&thread.id.as_str())
+                        && hunk.lines.iter().any(|line| {
+                            line.new_line.or(line.old_line) == Some(thread.anchor.end_line)
+                        })
+                    {
+                        placed_thread_ids.push(thread.id.as_str());
+                        push_thread_rows(&mut rows, thread);
+                    }
+                }
+                if symbol_filter.is_some() {
+                    prev_sym_new_end = hunk.lines.iter().rev().find_map(|l| l.new_line);
+                    prev_sym_old_end = hunk.lines.iter().rev().find_map(|l| l.old_line);
+                }
+                continue;
+            }
+
             // Compute intra-line emphasis on hunk lines before filtering / interleaving threads.
             let mut hunk_emphases: Vec<Option<Range<usize>>> = vec![None; hunk.lines.len()];
             compute_emphasis_for_diff_lines(&hunk.lines, &mut hunk_emphases);
@@ -1961,19 +2007,6 @@ impl App {
                         }
                     }
                 }
-            }
-
-            if symbol_filter.is_none() {
-                cursor_new = if hunk.new_count == 0 {
-                    hunk.new_start.saturating_add(1)
-                } else {
-                    hunk.new_start.saturating_add(hunk.new_count)
-                };
-                cursor_old = if hunk.old_count == 0 {
-                    hunk.old_start.saturating_add(1)
-                } else {
-                    hunk.old_start.saturating_add(hunk.old_count)
-                };
             }
         }
 
@@ -2627,6 +2660,7 @@ impl App {
                     );
                 }
             }
+            KeyCode::Char('Z') => self.toggle_file_fold(),
             KeyCode::Char('z') => {
                 self.toggle_rail();
             }
@@ -3159,6 +3193,13 @@ impl App {
                 self.focus = Focus::Main;
                 self.clear_selection();
                 self.set_symbol_row_cursor(row_idx);
+            }
+            ClickTarget::ToggleFileFold => self.toggle_file_fold(),
+            ClickTarget::ToggleHunkFold { row_idx } => {
+                self.clear_selection();
+                self.focus = Focus::Main;
+                self.diff_cursor = row_idx;
+                self.fold_at_cursor(Fold::Toggle);
             }
             ClickTarget::DiffContextGap { row_idx, gap_id } => {
                 self.focus = Focus::Main;
@@ -4737,10 +4778,17 @@ impl App {
 
     fn toggle_diff_layout(&mut self) {
         let cur_line = self.current_diff_cursor_line();
+        let header = if cur_line.is_none() && self.view_mode != ViewMode::SymbolTree {
+            self.header_at_cursor()
+        } else {
+            None
+        };
         self.clear_selection();
         self.diff_layout = self.diff_layout.toggle();
         if let Some(target_ln) = cur_line {
             self.position_diff_cursor_at_line(target_ln);
+        } else if let Some(idx) = header {
+            self.focus_hunk(idx);
         } else {
             self.clamp_diff_cursor();
         }
@@ -4831,6 +4879,7 @@ impl App {
         self.view_mode = ViewMode::FullFileDiff;
         self.focus = Focus::Main;
 
+        self.reveal_line(target_line);
         // If the target line lives inside a collapsed context gap, auto-expand that gap.
         if self.whole_file_hunk().is_none()
             && let Some(gap_id) = self.diff_rows().into_iter().find_map(|r| match r {
@@ -4996,29 +5045,30 @@ impl App {
                     None => {}
                 }
             }
+            Focus::Main if self.view_mode != ViewMode::SymbolTree => {
+                self.fold_at_cursor(Fold::Collapse);
+            }
             Focus::Main => {
-                if self.view_mode == ViewMode::SymbolTree {
-                    let rows = self.symbol_tree_rows();
-                    match rows.get(self.symbol_row_cursor) {
-                        Some(SymbolTreeRow::SymbolHeader {
-                            sym_idx,
-                            expanded: true,
-                        }) => {
-                            let idx = *sym_idx;
-                            self.collapse_symbol_and_focus_header(idx);
-                        }
-                        Some(
-                            SymbolTreeRow::CodeLine { sym_idx, .. }
-                            | SymbolTreeRow::ThreadHeader { sym_idx, .. }
-                            | SymbolTreeRow::ThreadBody { sym_idx, .. }
-                            | SymbolTreeRow::ThreadSuggestion { sym_idx, .. }
-                            | SymbolTreeRow::ThreadReply { sym_idx, .. },
-                        ) => {
-                            let idx = *sym_idx;
-                            self.collapse_symbol_and_focus_header(idx);
-                        }
-                        _ => {}
+                let rows = self.symbol_tree_rows();
+                match rows.get(self.symbol_row_cursor) {
+                    Some(SymbolTreeRow::SymbolHeader {
+                        sym_idx,
+                        expanded: true,
+                    }) => {
+                        let idx = *sym_idx;
+                        self.collapse_symbol_and_focus_header(idx);
                     }
+                    Some(
+                        SymbolTreeRow::CodeLine { sym_idx, .. }
+                        | SymbolTreeRow::ThreadHeader { sym_idx, .. }
+                        | SymbolTreeRow::ThreadBody { sym_idx, .. }
+                        | SymbolTreeRow::ThreadSuggestion { sym_idx, .. }
+                        | SymbolTreeRow::ThreadReply { sym_idx, .. },
+                    ) => {
+                        let idx = *sym_idx;
+                        self.collapse_symbol_and_focus_header(idx);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -5042,19 +5092,20 @@ impl App {
                     None => {}
                 }
             }
+            Focus::Main if self.view_mode != ViewMode::SymbolTree => {
+                self.fold_at_cursor(Fold::Expand);
+            }
             Focus::Main => {
-                if self.view_mode == ViewMode::SymbolTree {
-                    let rows = self.symbol_tree_rows();
-                    match rows.get(self.symbol_row_cursor) {
-                        Some(SymbolTreeRow::SymbolHeader { sym_idx, .. }) => {
-                            let idx = *sym_idx;
-                            self.toggle_symbol_expanded(idx);
-                        }
-                        Some(SymbolTreeRow::UnchangedToggle { .. }) => {
-                            self.toggle_unchanged_symbols();
-                        }
-                        _ => {}
+                let rows = self.symbol_tree_rows();
+                match rows.get(self.symbol_row_cursor) {
+                    Some(SymbolTreeRow::SymbolHeader { sym_idx, .. }) => {
+                        let idx = *sym_idx;
+                        self.toggle_symbol_expanded(idx);
                     }
+                    Some(SymbolTreeRow::UnchangedToggle { .. }) => {
+                        self.toggle_unchanged_symbols();
+                    }
+                    _ => {}
                 }
             }
         }
@@ -5065,15 +5116,7 @@ impl App {
         self.clear_selection();
         self.view_mode = ViewMode::FullFileDiff;
         self.focus = Focus::Main;
-        let positions: Vec<_> = if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
-            self.split_diff_rows().iter().enumerate().filter_map(|(i, row)| {
-                matches!(row, SplitRow::Full(DiffRow::HunkHeader { .. })).then_some(i)
-            }).collect()
-        } else {
-            self.diff_rows().iter().enumerate().filter_map(|(i, row)| {
-                matches!(row, DiffRow::HunkHeader { .. }).then_some(i)
-            }).collect()
-        };
+        let positions: Vec<_> = self.hunk_headers().into_iter().map(|(row, _)| row).collect();
         if positions.is_empty() {
             self.status_message = Some("No hunks in this file.".into());
             return;
@@ -5570,6 +5613,7 @@ impl App {
             self.sync_rail_to_active_file();
             self.ensure_active_file_cached();
 
+            self.reveal_line(thread.anchor.end_line);
             if let Some(sym_path) = thread.anchor.symbol_path.as_deref()
                 && let Some(sym_idx) = self.diffs[idx]
                     .symbols
@@ -5765,7 +5809,9 @@ impl App {
                     }
                 }
                 ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
-                    self.expand_gap_at_cursor();
+                    if !self.fold_at_cursor(Fold::Toggle) {
+                        self.expand_gap_at_cursor();
+                    }
                 }
             },
         }

@@ -1555,6 +1555,17 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
         _ => " Review ".to_string(),
     };
 
+    let title = if let Some(folded) = app.file_folded() {
+        app.hit_map.borrow_mut().push(
+            Rect::new(area.x, area.y, area.width, 1),
+            ClickTarget::ToggleFileFold,
+        );
+        let caret = if folded { "▸" } else { "▾" };
+        format!(" {caret}{title}")
+    } else {
+        title
+    };
+
     let block = Block::default()
         .title(title)
         .title_style(if focused {
@@ -2309,6 +2320,26 @@ fn draw_diff_rows(
     }
 }
 
+fn hunk_header(
+    app: &App,
+    hunk_idx: usize,
+    text: &str,
+    target: Option<(Rect, usize)>,
+) -> Line<'static> {
+    let t = &app.theme;
+    let caret = if let Some((rect, row_idx)) = target {
+        app.hit_map.borrow_mut().push(rect, ClickTarget::ToggleHunkFold { row_idx });
+        if app.hunk_folded(hunk_idx) {
+            Span::styled("▸ ", Style::default().fg(t.accent))
+        } else {
+            Span::styled("▾ ", Style::default().fg(t.text_dim))
+        }
+    } else {
+        Span::raw("  ")
+    };
+    Line::from(vec![caret, Span::styled(text.to_owned(), Style::default().fg(t.text_dim))])
+}
+
 fn draw_diff_row_slice(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -2382,14 +2413,8 @@ fn draw_diff_row_slice(
         let mut item_h: usize = 1;
 
         match row {
-            DiffRow::HunkHeader { text, .. } => {
-                let line = Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        text.clone(),
-                        Style::default().fg(t.text_dim),
-                    ),
-                ]);
+            DiffRow::HunkHeader { hunk_idx, text } => {
+                let line = hunk_header(app, *hunk_idx, text, record_hits.then_some((row_rect, row_idx)));
                 items.push(
                     ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
                 );
@@ -2667,14 +2692,8 @@ fn draw_split_diff_rows(
 
         match row {
             SplitRow::Full(inner_row) => match inner_row {
-                DiffRow::HunkHeader { text, .. } => {
-                    let line = Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(
-                            text.clone(),
-                            Style::default().fg(t.text_dim),
-                        ),
-                    ]);
+                DiffRow::HunkHeader { hunk_idx, text } => {
+                    let line = hunk_header(app, *hunk_idx, text, Some((row_rect, row_idx)));
                     items.push(
                         ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
                     );
@@ -3911,7 +3930,12 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
             ("Enter", "open"), ("Space", "reviewed"), ("Tab", "code"), ("[ / ]", "file"),
         ],
         (_, ViewMode::SymbolTree, _) => [
-            ("Enter", "expand"), ("f", "diff"), ("z", "files"), ("[ / ]", "file"),
+            ("Enter", "expand"), ("Z", "fold file"), ("f", "diff"), ("z", "files"),
+        ],
+        _ if app.hit_map.borrow().regions.iter().any(|(_, target)| {
+            matches!(target, ClickTarget::ToggleHunkFold { row_idx } if *row_idx == app.diff_cursor)
+        }) => [
+            ("c", "comment"), ("Enter", "toggle hunk"), ("Z", "fold file"), ("( / )", "hunk"),
         ],
         _ => [
             ("c", "comment"), ("e", "context"), ("Esc", "symbols"), ("[ / ]", "file"),
@@ -5203,6 +5227,8 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from(" j/k ↑/↓      Move   gg/G: Top/Bottom"),
             Line::from(" Shift+↑/↓ J  Multi-line range (Esc clears)"),
             Line::from(" Enter l →    Expand symbol / toggle folder"),
+            Line::from(" Enter / Z    Toggle hunk / all in file"),
+            Line::from(" ← / →        Collapse / expand hunk"),
             Line::from(" h ← Backspace  Collapse / jump to parent"),
             Line::from(" f 1 2 3      FileDiff / Symbols / Sym / Full"),
             Line::from(" | e E        Unified↔Split / Gap / All ctx"),
@@ -5231,8 +5257,9 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from(format!("  {rex_toggle:<15} Toggle Rex Scope inside Rex")),
             Line::from("  j/k / ↑/↓       Move cursor        gg / G     Top / Bottom"),
             Line::from("  Shift+↑/↓ / J   Multi-line range selection (Esc clears range)"),
-            Line::from("  Enter / l / →   Expand symbol in place / toggle folder / open file"),
-            Line::from("  h ← Backspace   Collapse symbol or folder / jump to parent"),
+            Line::from("  Enter / l / →   Toggle symbol or folder / open file / expand hunk"),
+            Line::from("  h ← Backspace   Collapse symbol, hunk or folder / jump to parent"),
+            Line::from("  Enter / Z       Toggle hunk header / fold or unfold file"),
             Line::from("  f / 1 / 2 / 3   Open in Full Diff / Symbol Tree / SymDiff / FullDiff"),
             Line::from("  | / e / E       Unified↔Split diff / Expand gap / Toggle all context"),
             Line::from("  H / L / 0       Pan code left / right / reset"),
@@ -5252,7 +5279,6 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from("  a / A / R       Resolve or dismiss / Apply suggestion / Reopen thread"),
             Line::from("  S / s / r       Send & submit / Paste drafts / Reload"),
             Line::from("  o / O / q       Rex viewer (read-only) / Open in $EDITOR / Quit"),
-            Line::raw(""),
             Line::from("  Shift or Option with drag selects native terminal text"),
         ]
     };
@@ -5955,6 +5981,97 @@ mod tests {
             terminal.draw(|frame| draw(frame, &app)).unwrap();
             terminal.backend_mut().assert_cursor_position((x + col, y + row));
             assert_eq!(app.hit_map.borrow().overlay_modal_area, Some(area));
+        }
+    }
+
+    #[test]
+    fn fold_hunks_and_files_in_both_layouts_without_changing_review_progress() {
+        for layout in [DiffLayout::Unified, DiffLayout::Split] {
+            let (_tmp, mut app) = sample_app(130);
+            app.state.brief = None;
+            app.focus = Focus::Main;
+            app.view_mode = ViewMode::FullFileDiff;
+            app.diff_layout = layout;
+            app.diffs[0].hunks.push(DiffHunk {
+                header: "@@ -30 +30 @@".into(),
+                hash: "another".into(),
+                old_start: 30,
+                new_start: 30,
+                old_count: 1,
+                new_count: 1,
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Context,
+                    text: "second change".into(),
+                    old_line: Some(30),
+                    new_line: Some(30),
+                }],
+            });
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            app.position_diff_cursor_at_line(11);
+            app.handle_key(key(KeyCode::Backspace));
+            assert!(app.hunk_folded(0) && !app.hunk_folded(1));
+            let screen = render_to_string(&app, 130, 30);
+            assert!(screen.contains("▸ @@ -10") && screen.contains("▾ @@ -30"), "{screen}");
+            assert!(!screen.contains("constant_time_eq") && screen.contains("second change"));
+            assert!(screen.contains("[T1]"));
+            app.handle_key(key(KeyCode::Char('c')));
+            let ComposerMode::NewThread { anchor, .. } = &app.composer.as_ref().unwrap().mode else { panic!() };
+            assert_eq!(anchor.kind, crate::model::AnchorKind::Hunk);
+            assert!(anchor.snippet.contains("constant_time_eq"));
+            app.handle_key(key(KeyCode::Esc));
+            app.handle_key(key(KeyCode::Right));
+            assert!(!app.hunk_folded(0));
+            app.handle_key(key(KeyCode::Char(')')));
+            app.handle_key(key(KeyCode::Enter));
+            assert!(!app.hunk_folded(0) && app.hunk_folded(1));
+            app.handle_key(key(KeyCode::Char('|')));
+            assert_eq!(app.header_at_cursor(), Some(1));
+            app.handle_key(key(KeyCode::Char('|')));
+            app.handle_key(key(KeyCode::Char('Z')));
+            let screen = render_to_string(&app, 130, 30);
+            assert!(!screen.contains("second change") && !screen.contains("constant_time_eq"));
+            assert_eq!(app.hunk_headers()[1].0, app.diff_cursor);
+            let header = find_hit_rect(&app, |t| matches!(t, ClickTarget::ToggleHunkFold { .. }));
+            app.handle_mouse(click_left(header.x, header.y));
+            assert_eq!(app.file_folded(), Some(false));
+            render_to_string(&app, 130, 30);
+            let title = find_hit_rect(&app, |t| matches!(t, ClickTarget::ToggleFileFold));
+            app.handle_mouse(click_left(title.x + 1, title.y));
+            assert_eq!(app.file_folded(), Some(true));
+            app.open_in_full_file_at(30);
+            assert_eq!(app.current_diff_cursor_line(), Some(30));
+            assert!(app.hunk_folded(0) && !app.hunk_folded(1));
+            app.jump_to_thread(&app.state.threads[0].clone());
+            assert!(!app.hunk_folded(0));
+            assert!(app.state.reviewed_hashes.is_empty());
+        }
+    }
+
+    #[test]
+    fn file_fold_toggles_visible_symbols_and_keeps_active_symbol() {
+        let (_tmp, mut app) = sample_app(120);
+        app.show_unchanged_symbols = true;
+        app.symbol_index = 1;
+        app.sync_symbol_row_cursor_to_symbol();
+        let toggle = KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT);
+        app.handle_key(toggle);
+        assert!(app.is_symbol_expanded("src/auth.rs", "verify_token"));
+        assert!(app.is_symbol_expanded("src/auth.rs", "helper"));
+        app.handle_key(toggle);
+        assert_eq!(app.file_folded(), Some(true));
+        assert_eq!(app.symbol_row_cursor, 1);
+        assert_eq!(app.symbol_index, 1);
+    }
+
+    #[test]
+    fn unchanged_context_does_not_fold_the_preceding_hunk() {
+        for layout in [DiffLayout::Unified, DiffLayout::Split] {
+            let (_tmp, mut app) = sample_app_with_source_file(130);
+            app.diff_layout = layout;
+            app.open_in_full_file_at(21);
+            app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+            assert!(!app.hunk_folded(0));
+            assert_eq!(app.current_diff_cursor_line(), Some(21));
         }
     }
 
