@@ -136,15 +136,14 @@ pub fn highlight_symbol_signature(path: &str, sym_kind: &str, sig: &str) -> Vec<
             {
                 end += 1;
             }
-            let word = &core[start..end];
-            if !is_common_keyword(word) {
-                let range = start..end;
-                if let Some(existing) = tokens.iter_mut().find(|(r, _)| *r == range) {
+            let range = start..end;
+            if let Some(existing) = tokens.iter_mut().find(|(r, _)| *r == range) {
+                if existing.1 != TokenKind::Keyword {
                     existing.1 = target_kind;
-                } else {
-                    tokens.push((range, target_kind));
-                    tokens.sort_by_key(|(r, _)| r.start);
                 }
+            } else {
+                tokens.push((range, target_kind));
+                tokens.sort_by_key(|(r, _)| r.start);
             }
         }
     }
@@ -539,6 +538,23 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
             }
             let word = &line[start..i];
             if is_common_keyword(word)
+                || (lang == Some(LangKind::Cuda)
+                    && matches!(
+                        word,
+                        "__host__"
+                            | "__device__"
+                            | "__global__"
+                            | "__shared__"
+                            | "__constant__"
+                            | "__managed__"
+                            | "__grid_constant__"
+                            | "__local__"
+                            | "__tile__"
+                            | "__tile_global__"
+                            | "__forceinline__"
+                            | "__noinline__"
+                            | "__launch_bounds__"
+                    ))
                 || (lang == Some(LangKind::Hcl)
                     && matches!(
                         word,
@@ -763,6 +779,16 @@ mod tests {
     }
 
     #[test]
+    fn cuda_fence_highlights_kernel_qualifier_without_a_parser() {
+        let path = crate::languages::fence_path("cuda");
+        let sig = "__global__ void add()";
+        let spans = highlight_standalone_line(&path, sig, None);
+        assert_eq!(spans.first().unwrap().kind, TokenKind::Keyword);
+        let spans = highlight_symbol_signature(&path, "function", sig);
+        assert_eq!(spans.first().unwrap().kind, TokenKind::Keyword);
+    }
+
+    #[test]
     fn terraform_fence_supports_hcl_comments_without_a_parser() {
         let path = crate::languages::fence_path("terraform");
         let spans = highlight_standalone_line(&path, "resource \"x\" \"y\" { # note", None);
@@ -778,6 +804,13 @@ mod tests {
             ("init.lua", "local function run() end", "run", Function),
             ("test.h", "void run(void);", "run", Function),
             ("test.hpp", "struct Test { void run(); };", "run", Function),
+            (
+                "test.cu",
+                "void run() { add<<<1, 32>>>(); }",
+                "add",
+                Function,
+            ),
+            ("test.cuh", "__device__ void add();", "__device__", Keyword),
             ("Test.java", "class Test { void run() {} }", "run", Function),
             ("Test.cs", "class Test { void run() {} }", "run", Function),
             ("Test.swift", "func run() {}", "run", Function),

@@ -114,7 +114,7 @@ fn declaration<'a>(
     let text = |n| node_text(n, src);
     let kind = match (lang, node.kind()) {
         (
-            C | Cpp,
+            C | Cpp | Cuda,
             "function_definition" | "declaration" | "field_declaration" | "type_definition",
         ) => {
             let mut decl = field("declarator")?;
@@ -136,15 +136,15 @@ fn declaration<'a>(
             };
             return Some((kind, text(decl)));
         }
-        (C | Cpp, "preproc_def" | "preproc_function_def") => "macro",
+        (C | Cpp | Cuda, "preproc_def" | "preproc_function_def") => "macro",
         (
-            C | Cpp,
+            C | Cpp | Cuda,
             "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier",
         ) => {
             field("body")?;
             node.kind().strip_suffix("_specifier")?
         }
-        (Cpp, "alias_declaration") => "type",
+        (Cpp | Cuda, "alias_declaration") => "type",
         (Swift, "class_declaration") => field("declaration_kind")?.kind(),
         (Swift, "init_declaration") => return Some(("constructor", "init")),
         (Kotlin, "companion_object") => {
@@ -236,6 +236,16 @@ mod tests {
                 "demo.cpp",
                 "namespace N {\ntemplate<typename T>\nclass Box { public: T get() { return x; } void set(T); };\n}",
                 &["N", "N::Box", "N::Box::get", "N::Box::set"],
+            ),
+            (
+                "demo.cu",
+                "__global__ void add(int *x) { x[threadIdx.x]++; }\nvoid run(int *x) { add<<<1, 32>>>(x); }",
+                &["add", "run"],
+            ),
+            (
+                "demo.cuh",
+                "namespace gpu { using Index = int; __device__ Index offset(); }",
+                &["gpu", "gpu::Index", "gpu::offset"],
             ),
             (
                 "Demo.java",

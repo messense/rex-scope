@@ -13,6 +13,7 @@ pub(crate) enum LangKind {
     Lua,
     C,
     Cpp,
+    Cuda,
     Java,
     CSharp,
     Swift,
@@ -50,6 +51,7 @@ pub(crate) fn detect_lang(path: &str) -> Option<LangKind> {
         "lua" => Lua,
         "c" | "h" => C,
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" | "cppm" => Cpp,
+        "cu" | "cuh" => Cuda,
         "java" => Java,
         "cs" | "csx" => CSharp,
         "swift" => Swift,
@@ -85,6 +87,8 @@ pub(crate) fn ts_language(kind: LangKind) -> Option<Language> {
             C => tree_sitter_c::LANGUAGE,
             #[cfg(feature = "extra-languages")]
             Cpp => tree_sitter_cpp::LANGUAGE,
+            #[cfg(feature = "extra-languages")]
+            Cuda => tree_sitter_cuda::LANGUAGE,
             #[cfg(feature = "extra-languages")]
             Java => tree_sitter_java::LANGUAGE,
             #[cfg(feature = "extra-languages")]
@@ -127,6 +131,7 @@ pub(crate) fn fence_path(info: &str) -> String {
         "python" => "py",
         "golang" => "go",
         "c++" => "cpp",
+        "cuda" => "cu",
         "csharp" | "c#" => "cs",
         "kotlin" => "kt",
         "ruby" => "rb",

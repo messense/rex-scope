@@ -44,7 +44,7 @@ With Rust and a C/C++ compiler installed, build the latest [rex-scope crate](htt
 cargo install rex-scope --locked
 ```
 
-To build from a local checkout, run `cargo install --path . --locked`. The default build includes all 21 Tree-sitter grammars. Add `--no-default-features` to either Cargo command for a smaller build with Rust, JavaScript, TypeScript, TSX, Go, Python, and Markdown heading navigation.
+To build from a local checkout, run `cargo install --path . --locked`. The default build includes all 22 Tree-sitter grammars. Add `--no-default-features` to either Cargo command for a smaller build with Rust, JavaScript, TypeScript, TSX, Go, Python, and Markdown heading navigation.
 
 ### Connect to Rex
 
@@ -90,7 +90,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 ### Review views and diff scopes
 
 - **File rail and importance grouping.** Core source files appear ahead of tests and configuration, while lockfiles, snapshots, and generated assets stay under a muted group (`M` toggles visibility). Narrow desktop panes (`< 96` columns) collapse the file rail into a clickable `[Files z]` toggle.
-- **Tree-sitter symbols and highlighting.** Browse declarations in Bash, C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript, TSX, and Zig. For configuration files, navigate HCL blocks and attributes (`.hcl`, `.tf`, `.tfvars`, `.tofu`, `.tofuvars`), TOML tables and arrays of tables, YAML mapping keys, and JSON object keys. Markdown uses heading navigation. Other text files use fallback highlighting.
+- **Tree-sitter symbols and highlighting.** Browse declarations in Bash, C, C++, C#, CUDA (`.cu`, `.cuh`), Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript, TSX, and Zig. For configuration files, navigate HCL blocks and attributes (`.hcl`, `.tf`, `.tfvars`, `.tofu`, `.tofuvars`), TOML tables and arrays of tables, YAML mapping keys, and JSON object keys. Markdown uses heading navigation. Other text files use fallback highlighting.
 - **Diff scopes.** Press `v` to open the scope menu, `B` to compare with a branch, `C` to pick a commit, or `Shift+Tab` to cycle scopes (`uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff`).
 - **Reviewed progress.** Press `Space` to toggle hunk-hashed reviewed marks on a symbol, file, or folder, or `V` to toggle the active file. Marks invalidate automatically when the underlying diff hunk changes.
 
