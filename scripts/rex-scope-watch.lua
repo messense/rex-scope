@@ -1,0 +1,76 @@
+-- Companion `rex do` event watcher for rex-scope.
+-- Usage:
+--   rex do rex-scope-watch.lua agent_block=<BLOCK_ID> review_block=<BLOCK_ID> [binary=rex-scope] [cwd=<PATH>]
+
+local args = rex.args or {}
+local target_agent = args.agent_block
+local review_block = args.review_block
+local binary = args.binary or "rex-scope"
+local cwd = args.cwd
+
+local last_state = {}
+
+local function run_scope_cmd(subargs)
+  local cmd = { binary }
+  for _, a in ipairs(subargs) do
+    table.insert(cmd, a)
+  end
+  if type(cwd) == "string" and cwd ~= "" then
+    table.insert(cmd, "--cwd")
+    table.insert(cmd, cwd)
+  end
+  local ok, res = pcall(rex.exec, cmd)
+  if not ok then
+    rex.log("rex-scope-watch: exec error: " .. tostring(res))
+  elseif res and not res.ok and res.stderr and res.stderr ~= "" then
+    rex.log("rex-scope-watch: " .. res.stderr)
+  end
+end
+
+rex.on("terminal.program_status_changed", function(ev)
+  if type(ev) ~= "table" then
+    return
+  end
+
+  local block_id = ev.block_id or ev.block or target_agent
+  if not block_id or block_id == "" then
+    return
+  end
+  if target_agent and target_agent ~= "" and block_id ~= target_agent then
+    return
+  end
+  if review_block and review_block ~= "" and block_id == review_block then
+    return
+  end
+
+  local record = ev.record
+  local state = (type(record) == "table" and record.state) or ev.state
+  if type(state) ~= "string" then
+    return
+  end
+
+  local prev = last_state[block_id]
+  last_state[block_id] = state
+
+  if (state == "idle" or state == "done") and prev ~= state then
+    run_scope_cmd({ "agent", "flush-queued", "--block", block_id })
+    run_scope_cmd({ "agent", "harvest", "--block", block_id })
+  end
+end)
+
+rex.on("block_closed", function(ev)
+  if type(ev) ~= "table" then
+    return
+  end
+
+  local closed_id = ev.block_id or ev.id
+  if not closed_id then
+    return
+  end
+
+  if review_block and review_block ~= "" and closed_id == review_block then
+    rex.stop(0)
+  elseif (not review_block or review_block == "") and target_agent and target_agent ~= "" and closed_id == target_agent then
+    rex.stop(0)
+  end
+end)

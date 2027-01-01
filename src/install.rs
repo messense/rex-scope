@@ -1,0 +1,316 @@
+use anyhow::{Context, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const LUA_MODULE: &str = include_str!("../lua/rex_scope.lua");
+pub const WATCHER_SCRIPT: &str = include_str!("../scripts/rex-scope-watch.lua");
+pub const AGENT_SKILL: &str = include_str!("../skills/rex-scope/SKILL.md");
+
+const BEGIN_MARKER: &str = "-- BEGIN rex-scope";
+const END_MARKER: &str = "-- END rex-scope";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallOptions {
+    pub rex_config_dir: PathBuf,
+    pub skill_dir: PathBuf,
+    pub binary_path: String,
+    pub key: String,
+    pub placement: String,
+    pub dry_run: bool,
+}
+
+pub fn install_rex(opts: &InstallOptions) -> Result<Vec<String>> {
+    let lua_path = opts.rex_config_dir.join("rex_scope.lua");
+    let watcher_path = opts.rex_config_dir.join("rex-scope-watch.lua");
+    let init_path = opts.rex_config_dir.join("init.lua");
+    let skill_path = opts.skill_dir.join("rex-scope").join("SKILL.md");
+
+    let fenced_block = render_init_block(opts);
+    let existing_init = if init_path.exists() {
+        fs::read_to_string(&init_path)
+            .with_context(|| format!("failed to read {}", init_path.display()))?
+    } else {
+        String::new()
+    };
+    let updated_init = upsert_fenced_block(&existing_init, &fenced_block);
+
+    let mut summary = Vec::new();
+    if opts.dry_run {
+        summary.push(format!("[dry-run] write {}", lua_path.display()));
+        summary.push(format!("[dry-run] write {}", watcher_path.display()));
+        summary.push(format!("[dry-run] update {}", init_path.display()));
+        summary.push(format!("[dry-run] write {}", skill_path.display()));
+        return Ok(summary);
+    }
+
+    fs::create_dir_all(&opts.rex_config_dir)
+        .with_context(|| format!("failed to create {}", opts.rex_config_dir.display()))?;
+
+    fs::write(&lua_path, LUA_MODULE)
+        .with_context(|| format!("failed to write {}", lua_path.display()))?;
+    summary.push(format!("wrote {}", lua_path.display()));
+
+    fs::write(&watcher_path, WATCHER_SCRIPT)
+        .with_context(|| format!("failed to write {}", watcher_path.display()))?;
+    summary.push(format!("wrote {}", watcher_path.display()));
+
+    fs::write(&init_path, updated_init)
+        .with_context(|| format!("failed to write {}", init_path.display()))?;
+    summary.push(format!("updated {}", init_path.display()));
+
+    let written_skill = install_skill_only(&opts.skill_dir)?;
+    summary.push(format!("wrote {}", written_skill.display()));
+
+    Ok(summary)
+}
+
+pub fn uninstall_rex(rex_config_dir: &Path, skill_dir: &Path) -> Result<Vec<String>> {
+    let mut summary = Vec::new();
+
+    let init_path = rex_config_dir.join("init.lua");
+    if init_path.exists() {
+        let content = fs::read_to_string(&init_path)
+            .with_context(|| format!("failed to read {}", init_path.display()))?;
+        if let Some(cleaned) = remove_fenced_block(&content) {
+            fs::write(&init_path, cleaned)
+                .with_context(|| format!("failed to update {}", init_path.display()))?;
+            summary.push(format!("removed rex-scope block from {}", init_path.display()));
+        }
+    }
+
+    for filename in ["rex_scope.lua", "rex-scope-watch.lua"] {
+        let path = rex_config_dir.join(filename);
+        if path.exists() {
+            fs::remove_file(&path)
+                .with_context(|| format!("failed to remove {}", path.display()))?;
+            summary.push(format!("removed {}", path.display()));
+        }
+    }
+
+    let skill_subdir = skill_dir.join("rex-scope");
+    let skill_path = skill_subdir.join("SKILL.md");
+    if skill_path.exists() {
+        fs::remove_file(&skill_path)
+            .with_context(|| format!("failed to remove {}", skill_path.display()))?;
+        summary.push(format!("removed {}", skill_path.display()));
+    }
+    if skill_subdir.is_dir() && fs::read_dir(&skill_subdir).map_or(false, |mut d| d.next().is_none()) {
+        let _ = fs::remove_dir(&skill_subdir);
+    }
+
+    Ok(summary)
+}
+
+pub fn install_skill_only(skill_dir: &Path) -> Result<PathBuf> {
+    let dir = skill_dir.join("rex-scope");
+    fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let path = dir.join("SKILL.md");
+    fs::write(&path, AGENT_SKILL)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(path)
+}
+
+fn lua_quote(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    format!("\"{escaped}\"")
+}
+
+fn render_init_block(opts: &InstallOptions) -> String {
+    let binary = if opts.binary_path.trim().is_empty() {
+        "rex-scope"
+    } else {
+        opts.binary_path.trim()
+    };
+    let placement = if opts.placement.trim().is_empty() {
+        "right"
+    } else {
+        opts.placement.trim()
+    };
+    let key_expr = if opts.key.trim().eq_ignore_ascii_case("false") || opts.key.trim().is_empty() {
+        "false".to_string()
+    } else {
+        lua_quote(opts.key.trim())
+    };
+
+    format!(
+        "{BEGIN_MARKER}\n\
+         local rex_scope = require(\"rex_scope\")\n\
+         rex_scope.setup({{\n\
+         \x20\x20binary = {},\n\
+         \x20\x20key = {},\n\
+         \x20\x20placement = {},\n\
+         }})\n\
+         {END_MARKER}",
+        lua_quote(binary),
+        key_expr,
+        lua_quote(placement),
+    )
+}
+
+fn find_fenced_span(content: &str) -> Option<(usize, usize)> {
+    let begin_start = content.find(BEGIN_MARKER)?;
+    let search_from = begin_start + BEGIN_MARKER.len();
+    let rel_end = content[search_from..].find(END_MARKER)?;
+    let end_finish = search_from + rel_end + END_MARKER.len();
+    Some((begin_start, end_finish))
+}
+
+fn upsert_fenced_block(existing: &str, block: &str) -> String {
+    if let Some((start, end)) = find_fenced_span(existing) {
+        let mut out = String::with_capacity(existing.len() + block.len());
+        out.push_str(&existing[..start]);
+        out.push_str(block);
+        out.push_str(&existing[end..]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    if existing.trim().is_empty() {
+        return format!("{block}\n");
+    }
+
+    let mut out = existing.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(block);
+    out.push('\n');
+    out
+}
+
+fn remove_fenced_block(existing: &str) -> Option<String> {
+    let (start, end) = find_fenced_span(existing)?;
+    let before = existing[..start].trim_end_matches('\n');
+    let after = existing[end..].trim_start_matches('\n');
+
+    let mut out = String::new();
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => {}
+        (false, true) => {
+            out.push_str(before);
+            out.push('\n');
+        }
+        (true, false) => {
+            out.push_str(after);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        (false, false) => {
+            out.push_str(before);
+            out.push_str("\n\n");
+            out.push_str(after);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn test_opts(dir: &Path, key: &str, placement: &str, dry_run: bool) -> InstallOptions {
+        InstallOptions {
+            rex_config_dir: dir.join("rex"),
+            skill_dir: dir.join("skills"),
+            binary_path: "/usr/local/bin/rex-scope".into(),
+            key: key.into(),
+            placement: placement.into(),
+            dry_run,
+        }
+    }
+
+    #[test]
+    fn install_is_idempotent_and_preserves_existing_init_lua() {
+        let tmp = tempdir().unwrap();
+        let rex_dir = tmp.path().join("rex");
+        fs::create_dir_all(&rex_dir).unwrap();
+
+        let original_init = "-- user settings\nrex.bind(\"cmd+k\", \"palette.open\")\n";
+        fs::write(rex_dir.join("init.lua"), original_init).unwrap();
+
+        let opts1 = test_opts(tmp.path(), "shift+cmd+r", "right", false);
+        let summary1 = install_rex(&opts1).unwrap();
+        assert_eq!(summary1.len(), 4);
+
+        let init_after_1 = fs::read_to_string(rex_dir.join("init.lua")).unwrap();
+        assert!(init_after_1.starts_with(original_init));
+        assert!(init_after_1.contains(BEGIN_MARKER));
+        assert!(init_after_1.contains(END_MARKER));
+        assert!(init_after_1.contains("placement = \"right\""));
+        assert_eq!(
+            fs::read_to_string(rex_dir.join("rex_scope.lua")).unwrap(),
+            LUA_MODULE
+        );
+        assert_eq!(
+            fs::read_to_string(rex_dir.join("rex-scope-watch.lua")).unwrap(),
+            WATCHER_SCRIPT
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("skills/rex-scope/SKILL.md")).unwrap(),
+            AGENT_SKILL
+        );
+
+        // Append trailing user config after the fenced block, then reinstall with new options.
+        let with_trailing = format!("{init_after_1}\n-- trailing user config\n");
+        fs::write(rex_dir.join("init.lua"), &with_trailing).unwrap();
+
+        let opts2 = test_opts(tmp.path(), "alt+cmd+r", "layer", false);
+        install_rex(&opts2).unwrap();
+
+        let init_after_2 = fs::read_to_string(rex_dir.join("init.lua")).unwrap();
+        assert_eq!(init_after_2.matches(BEGIN_MARKER).count(), 1);
+        assert_eq!(init_after_2.matches(END_MARKER).count(), 1);
+        assert!(init_after_2.contains("-- user settings"));
+        assert!(init_after_2.contains("-- trailing user config"));
+        assert!(init_after_2.contains("key = \"alt+cmd+r\""));
+        assert!(init_after_2.contains("placement = \"layer\""));
+        assert!(!init_after_2.contains("placement = \"right\""));
+
+        // Uninstall cleanly removes fenced block and files while keeping user config intact.
+        let removed = uninstall_rex(&rex_dir, &tmp.path().join("skills")).unwrap();
+        assert!(!removed.is_empty());
+        assert!(!rex_dir.join("rex_scope.lua").exists());
+        assert!(!rex_dir.join("rex-scope-watch.lua").exists());
+        assert!(!tmp.path().join("skills/rex-scope/SKILL.md").exists());
+
+        let init_after_uninstall = fs::read_to_string(rex_dir.join("init.lua")).unwrap();
+        assert!(!init_after_uninstall.contains(BEGIN_MARKER));
+        assert!(!init_after_uninstall.contains(END_MARKER));
+        assert!(init_after_uninstall.contains("-- user settings"));
+        assert!(init_after_uninstall.contains("rex.bind(\"cmd+k\", \"palette.open\")"));
+        assert!(init_after_uninstall.contains("-- trailing user config"));
+    }
+
+    #[test]
+    fn dry_run_writes_nothing() {
+        let tmp = tempdir().unwrap();
+        let opts = test_opts(tmp.path(), "shift+cmd+r", "right", true);
+        let summary = install_rex(&opts).unwrap();
+        assert_eq!(summary.len(), 4);
+        assert!(summary.iter().all(|s| s.starts_with("[dry-run]")));
+        assert!(!tmp.path().join("rex").exists());
+        assert!(!tmp.path().join("skills").exists());
+    }
+
+    #[test]
+    fn install_skill_only_creates_skill_file() {
+        let tmp = tempdir().unwrap();
+        let path = install_skill_only(&tmp.path().join("agent-skills")).unwrap();
+        assert_eq!(path, tmp.path().join("agent-skills/rex-scope/SKILL.md"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), AGENT_SKILL);
+    }
+}
