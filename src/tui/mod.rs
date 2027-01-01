@@ -41,7 +41,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const NARROW_WIDTH_THRESHOLD: u16 = 72;
+pub const NARROW_WIDTH_THRESHOLD: u16 = 96;
 pub const SPLIT_MIN_WIDTH: u16 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +152,9 @@ pub enum Overlay {
     Threads {
         selected: usize,
     },
-    Help,
+    Help {
+        scroll: usize,
+    },
     ScopeMenu {
         selected: usize,
         commits: Vec<CommitInfo>,
@@ -434,6 +436,7 @@ pub enum ClickTarget {
     OpenAgentPicker,
     ToggleFocusOnly,
     ToggleFocus,
+    ToggleRail,
     ToggleBrief,
     JumpBriefStep(usize),
 
@@ -1146,21 +1149,20 @@ impl App {
     }
 
     pub fn on_resize(&mut self, width: u16) {
-        let was_narrow = self.last_width < NARROW_WIDTH_THRESHOLD;
-        let now_narrow = width < NARROW_WIDTH_THRESHOLD;
         self.last_width = width;
         if !self.is_rail_visible(width) && self.focus == Focus::FileRail {
             self.focus = Focus::Main;
         }
-        if !was_narrow
-            && now_narrow
-            && self.rail_override.is_none()
-            && self.active_file().is_some_and(|f| !f.symbols.is_empty())
-            && self.view_mode == ViewMode::FullFileDiff
-        {
-            self.view_mode = ViewMode::SymbolTree;
-        }
         self.clamp_diff_cursor();
+    }
+
+    pub fn toggle_rail(&mut self) {
+        let current = self.is_rail_visible(self.last_width);
+        let next = !current;
+        self.rail_override = Some(next);
+        if !next && self.focus == Focus::FileRail {
+            self.focus = Focus::Main;
+        }
     }
 
     pub fn active_file(&self) -> Option<&FileDiff> {
@@ -2084,9 +2086,38 @@ impl App {
         }
 
         match self.overlay.clone() {
-            Overlay::Help => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
-                    self.overlay = Overlay::None;
+            Overlay::Help { scroll } => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                        self.overlay = Overlay::None;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.overlay = Overlay::Help {
+                            scroll: scroll.saturating_add(1).min(40),
+                        };
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.overlay = Overlay::Help {
+                            scroll: scroll.saturating_sub(1),
+                        };
+                    }
+                    KeyCode::PageDown | KeyCode::Char(' ') => {
+                        self.overlay = Overlay::Help {
+                            scroll: scroll.saturating_add(8).min(40),
+                        };
+                    }
+                    KeyCode::PageUp => {
+                        self.overlay = Overlay::Help {
+                            scroll: scroll.saturating_sub(8),
+                        };
+                    }
+                    KeyCode::Char('g') | KeyCode::Home => {
+                        self.overlay = Overlay::Help { scroll: 0 };
+                    }
+                    KeyCode::Char('G') | KeyCode::End => {
+                        self.overlay = Overlay::Help { scroll: 40 };
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -2222,7 +2253,7 @@ impl App {
                 self.should_quit = true;
             }
             KeyCode::Char('?') => {
-                self.overlay = Overlay::Help;
+                self.overlay = Overlay::Help { scroll: 0 };
             }
             KeyCode::Char('/') => {
                 self.open_quick_search(SearchMode::Content);
@@ -2264,12 +2295,7 @@ impl App {
                 }
             }
             KeyCode::Char('z') => {
-                let current = self.is_rail_visible(self.last_width);
-                let next = !current;
-                self.rail_override = Some(next);
-                if !next && self.focus == Focus::FileRail {
-                    self.focus = Focus::Main;
-                }
+                self.toggle_rail();
             }
             KeyCode::Char('M') => {
                 self.show_muted = !self.show_muted;
@@ -2649,6 +2675,9 @@ impl App {
                     };
                 }
             }
+            ClickTarget::ToggleRail => {
+                self.toggle_rail();
+            }
             ClickTarget::ToggleBrief => {
                 if self.state.brief.is_some() {
                     self.brief_expanded = !self.brief_expanded;
@@ -2945,7 +2974,15 @@ impl App {
                     };
                 }
             }
-            Overlay::Help | Overlay::None => {}
+            Overlay::Help { scroll } => {
+                let next = if delta > 0 {
+                    scroll.saturating_add(delta as usize).min(40)
+                } else {
+                    scroll.saturating_sub(delta.unsigned_abs())
+                };
+                self.overlay = Overlay::Help { scroll: next };
+            }
+            Overlay::None => {}
         }
     }
 
@@ -3011,7 +3048,7 @@ impl App {
                     ));
                 }
             }
-            Overlay::Help | Overlay::None => {}
+            Overlay::Help { .. } | Overlay::None => {}
         }
     }
 

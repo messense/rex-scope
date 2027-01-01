@@ -114,7 +114,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     match &app.overlay {
         Overlay::None => {}
         Overlay::Threads { selected } => draw_threads_overlay(frame, area, app, *selected),
-        Overlay::Help => draw_help_overlay(frame, area, app),
+        Overlay::Help { scroll } => draw_help_overlay(frame, area, app, *scroll),
         Overlay::ScopeMenu { selected, commits } => {
             draw_scope_menu_overlay(frame, area, app, *selected, commits);
         }
@@ -196,20 +196,55 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
     if !rail_visible {
-        let file_label = app
+        push_header_span(
+            &mut spans,
+            &mut x,
+            area,
+            "[Files z]".into(),
+            bar_style.fg(t.accent),
+            app,
+            Some(ClickTarget::ToggleRail),
+        );
+        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+
+        let raw_file_label = app
             .active_file()
-            .map(|f| f.path.as_str())
+            .map(|f| {
+                if area.width < 76 {
+                    std::path::Path::new(&f.path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(f.path.as_str())
+                } else {
+                    f.path.as_str()
+                }
+            })
             .unwrap_or("(no files)");
         let file_pos = if app.diffs.is_empty() {
             String::new()
         } else {
             format!(" [{}/{}]", app.active_file_idx + 1, app.diffs.len())
         };
+        let split_reserve = if matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
+            && app.is_split_degraded(area.width)
+        {
+            16usize
+        } else {
+            0
+        };
+        let fixed_right = scope_pill.chars().count()
+            + app.view_mode.label().chars().count()
+            + file_pos.chars().count()
+            + split_reserve
+            + 20;
+        let max_file_chars = (area.width as usize).saturating_sub(fixed_right).clamp(8, 36);
+        let file_label = truncate_ellipsis(raw_file_label, max_file_chars);
+
         push_header_span(
             &mut spans,
             &mut x,
             area,
-            file_label.to_string(),
+            file_label,
             bar_style.add_modifier(Modifier::BOLD),
             app,
             None,
@@ -571,10 +606,16 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
     if app.is_rail_visible(area.width) {
-        let rail_width = ((u32::from(area.width) * 28) / 100).clamp(24, 36) as u16;
+        let rail_width = if area.width >= 120 {
+            ((u32::from(area.width) * 24) / 100).clamp(24, 34) as u16
+        } else if area.width >= NARROW_WIDTH_THRESHOLD {
+            ((u32::from(area.width) * 22) / 100).clamp(20, 25) as u16
+        } else {
+            ((u32::from(area.width) * 25) / 100).clamp(16, 22) as u16
+        };
         let panes = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(rail_width), Constraint::Min(20)])
+            .constraints([Constraint::Length(rail_width), Constraint::Min(24)])
             .split(area);
 
         draw_file_rail(frame, panes[0], app);
@@ -1537,7 +1578,8 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 emphasis,
                 ..
             } => {
-                let gutter_w: u16 = 15; // "  {ptr}{old:4} {new:4} │ {sigil} "
+                let compact_gutter = total_w < 72;
+                let gutter_w: u16 = if compact_gutter { 9 } else { 15 };
                 {
                     let mut map = app.hit_map.borrow_mut();
                     map.push(row_rect, ClickTarget::SymbolCodeLineSelect { row_idx });
@@ -1547,7 +1589,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     );
                 }
 
-                let chips = if selected && focused && range_info.is_none() && total_w >= 56 {
+                let chips = if selected && focused && range_info.is_none() && total_w >= 82 {
                     Some((
                         ClickTarget::SymbolCodeLineComment { row_idx },
                         ClickTarget::SymbolCodeLineExplain { row_idx },
@@ -1833,7 +1875,8 @@ fn draw_diff_row_slice(
                 emphasis,
                 ..
             } => {
-                let gutter_w: u16 = 13; // "{ptr}{old:4} {new:4} │ {sigil} "
+                let compact_gutter = total_w < 72;
+                let gutter_w: u16 = if compact_gutter { 7 } else { 13 };
                 if record_hits {
                     let mut map = app.hit_map.borrow_mut();
                     map.push(row_rect, ClickTarget::DiffLineSelect { row_idx });
@@ -1845,7 +1888,7 @@ fn draw_diff_row_slice(
                         },
                     );
                 }
-                let chips = if record_hits && selected && focused && range_info.is_none() && total_w >= 56 {
+                let chips = if record_hits && selected && focused && range_info.is_none() && total_w >= 82 {
                     Some((
                         ClickTarget::DiffLineComment { row_idx },
                         ClickTarget::DiffLineExplain { row_idx },
@@ -2252,8 +2295,6 @@ fn render_unified_code_line(
     } else {
         " "
     };
-    let old_s = old_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
-    let new_s = new_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
     let (sigil, sigil_fg) = match kind {
         DiffLineKind::Add => ("+", t.added_fg),
         DiffLineKind::Delete => ("-", t.deleted_fg),
@@ -2270,15 +2311,33 @@ fn render_unified_code_line(
     }
     let ptr_style = with_opt_bg(Style::default().fg(t.accent), base_bg);
 
-    let mut spans: Vec<Span<'static>> = vec![
-        Span::styled(lead_indent.to_string(), gutter_style),
-        Span::styled(pointer.to_string(), ptr_style),
-        Span::styled(format!("{old_s} {new_s} │ "), gutter_style),
-        Span::styled(format!("{sigil} "), sigil_style),
-    ];
-
-    let gutter_chars = lead_indent.chars().count() + 1 + 4 + 1 + 4 + 3 + 2;
     let total_w = area.width as usize;
+    let compact_gutter = total_w < 72;
+
+    let (spans_prefix, gutter_chars) = if compact_gutter {
+        let ln_s = new_line
+            .or(old_line)
+            .map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
+        let pref = vec![
+            Span::styled(lead_indent.to_string(), gutter_style),
+            Span::styled(pointer.to_string(), ptr_style),
+            Span::styled(format!("{ln_s}│"), gutter_style),
+            Span::styled(format!("{sigil} "), sigil_style),
+        ];
+        (pref, lead_indent.chars().count() + 1 + 4 + 1 + 2)
+    } else {
+        let old_s = old_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
+        let new_s = new_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
+        let pref = vec![
+            Span::styled(lead_indent.to_string(), gutter_style),
+            Span::styled(pointer.to_string(), ptr_style),
+            Span::styled(format!("{old_s} {new_s} │ "), gutter_style),
+            Span::styled(format!("{sigil} "), sigil_style),
+        ];
+        (pref, lead_indent.chars().count() + 1 + 4 + 1 + 4 + 3 + 2)
+    };
+    let mut spans: Vec<Span<'static>> = spans_prefix;
+
     let chip_w = if chips.is_some() { 24 } else { 0 };
     let code_budget = total_w.saturating_sub(gutter_chars + chip_w);
 
@@ -4026,9 +4085,14 @@ fn draw_lsp_definitions_overlay(
     frame.render_widget(List::new(items), inner);
 }
 
-fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize) {
     let t = &app.theme;
-    let modal = centered_rect(area, 86, area.height.saturating_sub(2).min(28));
+    let pct_w = if area.width < NARROW_WIDTH_THRESHOLD {
+        96
+    } else {
+        86
+    };
+    let modal = centered_rect(area, pct_w, area.height.saturating_sub(2).min(28));
     app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
     frame.render_widget(Clear, modal);
 
@@ -4043,58 +4107,124 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App) {
         "Ctrl+Enter"
     };
 
+    let inner_w = modal.width.saturating_sub(2) as usize;
+    let inner_h = modal.height.saturating_sub(2) as usize;
+    let compact = inner_w < 78;
+
+    let heading = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let lines: Vec<Line<'static>> = if compact {
+        vec![
+            Line::from(Span::styled("Navigation & Diff", heading)),
+            Line::from(format!(" {rex_toggle:<12} Toggle Rex Scope")),
+            Line::from(" j/k ↑/↓      Move   gg/G: Top/Bottom"),
+            Line::from(" Shift+↑/↓ J  Multi-line range (Esc clears)"),
+            Line::from(" Enter l →    Expand symbol / toggle folder"),
+            Line::from(" h ←          Collapse / jump to parent"),
+            Line::from(" f 1 2 3      FileDiff / Symbols / Sym / Full"),
+            Line::from(" | e E        Unified↔Split / Gap / All ctx"),
+            Line::from(" u [ ] z M    All syms / Prev-Next / Rail / Muted"),
+            Line::raw(""),
+            Line::from(Span::styled("Search, LSP & Agent", heading)),
+            Line::from(" Ctrl+P  /    Quick open files / Content search"),
+            Line::from(" } {          Next / prev content search match"),
+            Line::from(" v B C        Scope menu / Branch / Commit"),
+            Line::from(" b 1..9 I     Brief / Jump step / Focus filter"),
+            Line::from(" gd F12 K     Go to Def (Ctrl+T back) / Hover"),
+            Line::from(" Space V      Mark reviewed / Mark active file"),
+            Line::from(format!(" c Q x        Comment ({send_now_key}=send) / Q / Explain")),
+            Line::from(" n N d @      Next-Prev thread / Drawer / Agent"),
+            Line::from(" a A R        Resolve / Apply / Reopen thread"),
+            Line::from(" s S o r q    Send drafts / Viewer / Reload / Quit"),
+            Line::raw(""),
+            Line::from(Span::styled("Mouse (Shift/Option drag copies text)", heading)),
+            Line::from(" Click header tabs, [Files z], rail & Brief steps"),
+            Line::from(" Click/drag line gutter for range · Right-click Explain"),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled("Navigation, Symbols & Diff", heading)),
+            Line::from(format!("  {rex_toggle:<15} Toggle Rex Scope inside Rex")),
+            Line::from("  j/k / ↑/↓       Move cursor        gg / G     Top / Bottom"),
+            Line::from("  Shift+↑/↓ / J   Multi-line range selection (Esc clears range)"),
+            Line::from("  Enter / l / →   Expand symbol in place / toggle folder / open file"),
+            Line::from("  h / ←           Collapse symbol or folder / jump to parent"),
+            Line::from("  f / 1 / 2 / 3   Open in Full Diff / Symbol Tree / SymDiff / FullDiff"),
+            Line::from("  | / e / E       Unified↔Split diff / Expand gap / Toggle all context"),
+            Line::from("  u / [ / ] / z   All symbols / Prev-Next file / Toggle rail   M: Muted"),
+            Line::raw(""),
+            Line::from(Span::styled("Search, Salience, LSP & Agent Loop", heading)),
+            Line::from("  Ctrl+P / /      Quick open any repo file & symbols / Content search (}/{} next/prev)"),
+            Line::from("  v / Shift+Tab   Scope menu / Cycle scope    B: Branch   C: Commit"),
+            Line::from("  b / 1..9 / I    Toggle Brief / Jump brief step / Focus-only filter"),
+            Line::from("  gd / F12 / K    LSP Go to Definition (Ctrl+T/Alt+← back) / Hover + Refs"),
+            Line::from("  Space / V       Mark reviewed (symbol/file/folder) / Mark active file"),
+            Line::from(format!(
+                "  c / Q / x       Comment (Enter=draft, {send_now_key}=send) / Question / Instant Explain"
+            )),
+            Line::from("  n / N / d / @   Next-Prev thread / Threads drawer / Link Agent Picker"),
+            Line::from("  a / A / R       Resolve or dismiss / Apply suggestion / Reopen thread"),
+            Line::from("  s / S / o / r   Dispatch drafts (paste/submit) / Rex viewer / Reload   q: Quit"),
+            Line::raw(""),
+            Line::from(Span::styled(
+                "Mouse  (hold Shift or Option to drag-select native terminal text)",
+                heading,
+            )),
+            Line::from("  Click header tabs/scope/layout/drafts/agent · Click rail folders/files/✓"),
+            Line::from("  Click or drag line-number gutter for single/multi-line · Right-click: Explain"),
+            Line::from("  Click Brief steps to jump · Click inline chips & modal buttons · Wheel scrolls"),
+        ]
+    };
+
+    // Compute wrapped visual line count so scroll clamps cleanly without blank overshoot.
+    let wrapped_rows: usize = lines
+        .iter()
+        .map(|line| {
+            let w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+            if inner_w == 0 || w == 0 {
+                1
+            } else {
+                w.div_ceil(inner_w)
+            }
+        })
+        .sum();
+    let max_scroll = wrapped_rows.saturating_sub(inner_h);
+    let clamped_scroll = scroll.min(max_scroll);
+
+    let title = if max_scroll > 0 {
+        format!(
+            " Keybindings & Mouse [j/k: scroll {}/{} · Esc/?: close] ",
+            clamped_scroll + 1,
+            max_scroll + 1
+        )
+    } else {
+        " Keybindings & Mouse [Esc or ? to close] ".to_string()
+    };
+
     let block = Block::default()
-        .title(" Keybindings & Mouse [Esc or ? to close] ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(t.border_active))
         .style(modal_block_style(t));
 
-    let heading = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
-    let lines = vec![
-        Line::from(Span::styled("Navigation, Symbols & Diff", heading)),
-        Line::from(format!(
-            "  {rex_toggle:<15} Toggle Rex Scope inside Rex"
-        )),
-        Line::from("  j/k / ↑/↓       Move cursor        gg / G     Top / Bottom"),
-        Line::from("  Shift+↑/↓ / J   Multi-line range selection (Esc clears range)"),
-        Line::from("  Enter / l / →   Expand symbol in place / toggle folder / open file"),
-        Line::from("  h / ←           Collapse symbol or folder / jump to parent"),
-        Line::from("  f / 1 / 2 / 3   Open in Full Diff / Symbol Tree / SymDiff / FullDiff"),
-        Line::from("  | / e / E       Unified↔Split diff / Expand gap / Toggle all context"),
-        Line::from("  u / [ / ] / z   All symbols / Prev-Next file / Toggle rail   M: Muted"),
-        Line::raw(""),
-        Line::from(Span::styled("Search, Salience, LSP & Agent Loop", heading)),
-        Line::from("  Ctrl+P / /      Quick open any repo file & symbols / Content search (}/{} next/prev)"),
-        Line::from("  v / Shift+Tab   Scope menu / Cycle scope    B: Branch   C: Commit"),
-        Line::from("  b / 1..9 / I    Toggle Brief / Jump brief step / Focus-only filter"),
-        Line::from("  gd / F12 / K    LSP Go to Definition (Ctrl+T/Alt+← back) / Hover + Refs"),
-        Line::from("  Space / V       Mark reviewed (symbol/file/folder) / Mark active file"),
-        Line::from(format!(
-            "  c / Q / x       Comment (Enter=draft, {send_now_key}=send) / Question / Instant Explain"
-        )),
-        Line::from("  n / N / d / @   Next-Prev thread / Threads drawer / Link Agent Picker"),
-        Line::from("  a / A / R       Resolve or dismiss / Apply suggestion / Reopen thread"),
-        Line::from("  s / S / o / r   Dispatch drafts (paste/submit) / Rex viewer / Reload   q: Quit"),
-        Line::raw(""),
-        Line::from(Span::styled(
-            "Mouse  (hold Shift or Option to drag-select native terminal text)",
-            heading,
-        )),
-        Line::from("  Click header tabs/scope/layout/drafts/agent · Click rail folders/files/✓"),
-        Line::from("  Click or drag line-number gutter for single/multi-line · Right-click: Explain"),
-        Line::from("  Click Brief steps to jump · Click inline chips & modal buttons · Wheel scrolls"),
-    ];
-
     frame.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false })
+            .scroll((clamped_scroll as u16, 0)),
         modal,
     );
 }
 
 fn centered_rect(area: Rect, percent_w: u16, height: u16) -> Rect {
-    let w = ((u32::from(area.width) * u32::from(percent_w)) / 100)
+    let effective_pct = if area.width < NARROW_WIDTH_THRESHOLD {
+        percent_w.max(94)
+    } else {
+        percent_w
+    };
+    let max_w = u32::from(area.width.saturating_sub(2).max(24)).min(u32::from(area.width));
+    let w = ((u32::from(area.width) * u32::from(effective_pct)) / 100)
         .max(24)
-        .min(u32::from(area.width)) as u16;
+        .min(max_w) as u16;
     let h = height.min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
@@ -4475,8 +4605,8 @@ mod tests {
             "file rail must be hidden on <72 cols:\n{screen}"
         );
         assert!(
-            screen.contains("src/auth.rs [1/2]"),
-            "expected mobile top file breadcrumb:\n{screen}"
+            screen.contains("[Files z] auth.rs [1/2]"),
+            "expected compact top file breadcrumb with [Files z] toggle:\n{screen}"
         );
         assert!(
             screen.contains("verify_token"),
@@ -6163,5 +6293,85 @@ while True:
         );
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].style.fg, Some(app.theme.text));
+    }
+
+    #[test]
+    fn desktop_responsive_narrow_medium_wide_rail_gutter_and_scrollable_help() {
+        let (_tmp, mut app) = sample_app(80);
+        // 1. ~560pt (~80 cols) auto-hides rail by default so Unified Diff gets full width.
+        assert!(!app.is_rail_visible(80));
+        assert!(app.is_rail_visible(104));
+        assert!(app.is_rail_visible(140));
+
+        // Add a long code line to verify Unified Diff shows plenty of code at 80 cols.
+        app.diffs[0].hunks[0].lines.push(DiffLine {
+            kind: DiffLineKind::Add,
+            old_line: None,
+            new_line: Some(25),
+            text: "    let verified = check_desktop_viewport_width_without_truncation(token);".into(),
+        });
+        app.view_mode = ViewMode::FullFileDiff;
+        app.focus = Focus::Main;
+
+        let narrow_80 = render_to_string(&app, 80, 24);
+        assert!(narrow_80.contains("[Files z]"), "\n{narrow_80}");
+        assert!(
+            narrow_80.contains("check_desktop_viewport_width_without_tr"),
+            "at 80 cols with auto-hidden rail, Unified Diff should show ~60 chars of code:\n{narrow_80}"
+        );
+
+        // Clicking [Files z] toggles the rail open, switching to compact gutter (<72 main inner)
+        // and hiding 24-char inline chips so code stays readable.
+        let toggle_rect = find_hit_rect(&app, |t| matches!(t, ClickTarget::ToggleRail));
+        app.handle_mouse(click_left(toggle_rect.x + 1, toggle_rect.y));
+        assert!(app.is_rail_visible(80));
+        let pinned_80 = render_to_string(&app, 80, 24);
+        assert!(pinned_80.contains("Files ("), "\n{pinned_80}");
+        assert!(
+            !pinned_80.contains("[c:Comment]"),
+            "inline 24-char chips should hide when main inner width < 82:\n{pinned_80}"
+        );
+        // Toggle rail back off with z.
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(!app.is_rail_visible(80));
+
+        // Resizing from wide (130) to narrow (80) keeps FullFileDiff active (no forced view switch).
+        app.rail_override = None;
+        app.on_resize(130);
+        app.view_mode = ViewMode::FullFileDiff;
+        app.on_resize(80);
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        assert_eq!(app.focus, Focus::Main);
+
+        // 2. Medium desktop split (104 cols) & wide desktop (140 cols) keep rail + readable diff.
+        app.on_resize(104);
+        let med_104 = render_to_string(&app, 104, 28);
+        assert!(med_104.contains("Files ("), "\n{med_104}");
+        assert!(med_104.contains("check_desktop_viewport_width"), "\n{med_104}");
+
+        app.on_resize(140);
+        let wide_140 = render_to_string(&app, 140, 32);
+        assert!(wide_140.contains("Files ("), "\n{wide_140}");
+        assert!(
+            wide_140.contains("check_desktop_viewport_width_without_truncation"),
+            "\n{wide_140}"
+        );
+
+        // 3. `?` Help overlay on tight 76x18 pane scrolls cleanly so bottom Mouse section is reachable.
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::Help { scroll: 0 }));
+        let help_top = render_to_string(&app, 76, 18);
+        assert!(help_top.contains("Navigation & Diff"), "\n{help_top}");
+        assert!(help_top.contains("j/k: scroll"), "\n{help_top}");
+
+        // Scroll to bottom with `G` -> Mouse section becomes fully visible!
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+        let help_bot = render_to_string(&app, 76, 18);
+        assert!(
+            help_bot.contains("Mouse (Shift/Option drag copies text)"),
+            "scrolling Help modal must reveal Mouse section without permanent clipping:\n{help_bot}"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Overlay::None);
     }
 }
