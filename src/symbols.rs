@@ -64,12 +64,14 @@ fn is_muted(filename: &str, dir_segments: &[&str]) -> bool {
 fn is_test_file(filename: &str, dir_segments: &[&str]) -> bool {
     if dir_segments
         .iter()
-        .any(|seg| *seg == "tests" || *seg == "__tests__")
+        .any(|seg| matches!(*seg, "test" | "tests" | "__tests__"))
     {
         return true;
     }
-    if let Some((stem, _ext)) = filename.rsplit_once('.')
-        && (stem.ends_with("_test") || stem.ends_with(".test") || stem.ends_with(".spec"))
+    if let Some((stem, ext)) = filename.rsplit_once('.')
+        && (stem.ends_with("_test") || stem.ends_with(".test") || stem.ends_with(".spec")
+            || (ext == "py" && stem.starts_with("test_"))
+            || (ext == "rb" && stem.ends_with("_spec")))
     {
         return true;
     }
@@ -854,6 +856,12 @@ mod tests {
         assert_eq!(classify_file("build/output.rs"), (FileImportance::Muted, true));
         assert_eq!(classify_file("assets/vendor.min.js"), (FileImportance::Muted, true));
 
+        for path in ["test/example.js", "src/test_login.py", "spec/login_spec.rb"] {
+            assert_eq!(classify_file(path), (FileImportance::Tests, false));
+        }
+        for path in ["src/test_helpers.rs", "src/specification.py", "src/foo_spec.go"] {
+            assert_ne!(classify_file(path).0, FileImportance::Tests);
+        }
         assert_eq!(classify_file("tests/integration.rs"), (FileImportance::Tests, false));
         assert_eq!(classify_file("src/parser_test.go"), (FileImportance::Tests, false));
         assert_eq!(classify_file("src/app.test.tsx"), (FileImportance::Tests, false));

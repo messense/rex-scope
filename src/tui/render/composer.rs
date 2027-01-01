@@ -8,10 +8,16 @@ pub(super) struct InlineComposer {
     pub(super) whole_file: bool,
 }
 
+fn composer_block(width: u16) -> Block<'static> {
+    Block::default()
+        .borders(Borders::LEFT)
+        .padding(Padding::horizontal(if width >= 64 { 2 } else { 1 }))
+}
+
 impl InlineComposer {
     pub(super) fn new(app: &App, comp: &ComposerState, area: Rect) -> Self {
         let theme = &app.theme;
-        let width = usize::from(area.width.saturating_sub(3));
+        let width = usize::from(composer_block(area.width).inner(area).width);
         let max_height = (area.height / 2).max(3).min(area.height.saturating_sub(1));
         let mut fields = Vec::new();
         let mut cursor_row = 0;
@@ -106,10 +112,8 @@ impl InlineComposer {
 
     pub(super) fn draw(mut self, frame: &mut Frame<'_>, app: &App, area: Rect) {
         let t = &app.theme;
-        let block = Block::default()
-            .borders(Borders::LEFT)
+        let block = composer_block(area.width)
             .border_style(Style::default().fg(t.thread_fg))
-            .padding(Padding::horizontal(1))
             .style(modal_block_style(t));
         let inner = block.inner(area);
         if let Some((x, y)) = self.cursor
@@ -139,9 +143,10 @@ impl InlineComposer {
             if app.store.is_some() {
                 buttons.push(Span::raw(" "));
                 x += 1;
-                let send = if cfg!(target_os = "macos") && footer.right().saturating_sub(x) >= 21 {
+                let available = footer.right().saturating_sub(x) as usize;
+                let send = if cfg!(target_os = "macos") && available >= 33 {
                     " Cmd/Ctrl+Enter Send "
-                } else if footer.right().saturating_sub(x) >= 17 {
+                } else if available >= 29 {
                     " Ctrl+Enter Send "
                 } else {
                     " Send "
@@ -150,7 +155,11 @@ impl InlineComposer {
                     &mut buttons,
                     &mut x,
                     footer,
-                    send.into(),
+                    match app.preview_agent() {
+                        Some(label) => truncate_ellipsis(&format!("{send}→ {label}"), available),
+                        None if available >= 19 => " Ctrl+Enter Review ".into(),
+                        None => " Review ".into(),
+                    },
                     chip_accent_style(t),
                     app,
                     Some(ClickTarget::ComposerSendNow),

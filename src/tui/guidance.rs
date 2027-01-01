@@ -22,7 +22,7 @@ impl App {
             .filter(|n| self.note_in_scope(n))
             .collect();
         if notes.is_empty() {
-            self.status_message = Some("No agent notes in this scope.".into());
+            self.show_status("No agent notes in this scope.".into());
             return;
         }
         let index = notes
@@ -80,7 +80,7 @@ impl App {
                 AnchorKind::File => {}
             }
         }
-        self.status_message = None;
+        self.clear_status();
     }
 
     fn act_on_note(&mut self, ask: bool) {
@@ -92,13 +92,12 @@ impl App {
             .find(|n| Some(&n.id) == active.as_ref() && !n.dismissed)
             .cloned()
         else {
-            self.status_message = Some("Select an agent note with gn first.".into());
+            self.show_status("Select an agent note with gn first.".into());
             return;
         };
         if ask {
             if self.active_file().is_none_or(|file| note.is_stale(file)) {
-                self.status_message =
-                    Some("Code changed. Select current code to ask a question.".into());
+                self.show_status("Code changed. Select current code to ask a question.".into());
                 return;
             }
             let mut comp = ComposerState::new_thread(note.anchor, ThreadIntent::Question, None);
@@ -113,37 +112,40 @@ impl App {
                     Ok(())
                 })
             {
-                self.status_message = Some(format!("Cannot dismiss note: {err}"));
+                self.show_status(format!("Cannot dismiss note: {err}"));
                 return;
             }
             if let Some(n) = self.state.agent_notes.iter_mut().find(|n| n.id == note.id) {
                 n.dismissed = true;
             }
-            self.status_message = Some(format!("Dismissed note {}.", note.id));
+            self.show_status(format!("Dismissed note {}.", note.id));
         }
+    }
+
+    pub(super) fn toggle_agent_notes(&mut self) -> bool {
+        if !self.state.agent_notes.iter().any(|n| self.note_in_scope(n)) {
+            self.show_status("No agent notes in this scope.".into());
+            return false;
+        }
+        self.guidance.visible = !self.guidance.visible;
+        self.guidance.scroll = 0;
+        if self.guidance.visible {
+            self.show_status("Agent notes visible".into());
+        } else {
+            self.clear_status();
+        }
+        true
     }
 
     pub(super) fn guidance_key(&mut self, key: KeyCode) -> bool {
         match key {
-            KeyCode::Char('a') => {
-                if !self.state.agent_notes.iter().any(|n| self.note_in_scope(n)) {
-                    self.status_message = Some("No agent notes in this scope.".into());
-                } else {
-                    self.guidance.visible = !self.guidance.visible;
-                    self.guidance.scroll = 0;
-                    self.status_message = if self.guidance.visible {
-                        Some("Agent notes visible · gn next".into())
-                    } else {
-                        None
-                    };
-                }
-            }
+            KeyCode::Char('a') => { self.toggle_agent_notes(); }
             KeyCode::Char('n' | 'N') => self.step_note(key == KeyCode::Char('n')),
             KeyCode::Char('q' | 'x') => self.act_on_note(key == KeyCode::Char('q')),
             KeyCode::Char('w' | 'W') => {
                 let len = self.state.brief.as_ref().map_or(0, |b| b.steps.len());
                 if len == 0 {
-                    self.status_message = Some("No walkthrough steps in this review.".into());
+                    self.show_status("No walkthrough steps in this review.".into());
                 } else {
                     let i = match (
                         self.guidance.step.filter(|i| *i < len),

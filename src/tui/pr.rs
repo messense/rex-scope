@@ -1,13 +1,14 @@
+use super::render::popup::{self, Popup};
 use super::{App, ClickTarget, DiffLayout, DiffRow, Overlay, SplitRow, apply_delta, render};
 use crate::forge::{Forge, GitHub, Location, PullRequest, PullRequestTarget};
 use crate::theme::Theme;
 use anyhow::Result;
 use crossterm::event::KeyCode;
 use ratatui::Frame;
-use ratatui::layout::{Margin, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Padding, Paragraph};
+use ratatui::widgets::Paragraph;
 use std::ops::Range;
 use std::path::{Component, Path};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -46,7 +47,7 @@ impl Page {
     fn layout(&mut self, width: u16, theme: &Theme) {
         self.links.clear();
         self.lines.clear();
-        let width = usize::from(width.saturating_sub(6));
+        let width = usize::from(Popup::new(Rect::new(0, 0, width, 0), 112).capacity().width);
         let label = Style::default()
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD);
@@ -257,11 +258,7 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down => self.pr.scroll(1),
             KeyCode::Char('k') | KeyCode::Up => self.pr.scroll(-1),
             KeyCode::PageDown | KeyCode::PageUp | KeyCode::Char(' ') => {
-                let height = self
-                    .hit_map
-                    .borrow()
-                    .overlay_modal_area
-                    .map_or(8, |rect| rect.height.saturating_sub(3) as isize);
+                let height = self.hit_map.borrow().popup_height.saturating_sub(1).max(1) as isize;
                 self.pr.scroll(if key == KeyCode::PageUp {
                     -height
                 } else {
@@ -356,31 +353,27 @@ impl App {
             if let Some(idx) = idx {
                 self.diff_cursor = idx;
             } else {
-                self.status_message =
-                    Some("Old side unavailable in this scope. Showing local file.".into());
+                self.show_status("Old side unavailable in this scope. Showing local file.".into());
                 return;
             }
         }
         if !loc.old_side && loc.line.is_some() && self.current_diff_cursor_line() != loc.line {
-            self.status_message =
-                Some("PR line unavailable in this scope. Showing local file.".into());
+            self.show_status("PR line unavailable in this scope. Showing local file.".into());
         } else if loc.outdated {
-            self.status_message = Some("Outdated PR comment. Original line may have moved.".into());
+            self.show_status("Outdated PR comment. Original line may have moved.".into());
         }
     }
 }
 
 pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let modal = area.inner(Margin::new(1, 1));
+    let popup = Popup::new(area, 112);
     let t = &app.theme;
-    let mut map = app.hit_map.borrow_mut();
-    map.overlay_modal_area = Some(modal);
     let mut title = " Pull request ".to_string();
     let mut hint = " / find PR · r refresh · Esc close ".to_string();
     if let Response::Ready(page) = &app.pr.response {
         if let Ok(pr) = &page.data {
-            title = format!(" Pull request  {}/{} ", page.cursor + 1, page.lines.len());
-            hint = match (pr.allow_local_jumps, modal.width) {
+            title = format!(" Pull request · read-only  {}/{} ", page.cursor + 1, page.lines.len());
+            hint = match (pr.allow_local_jumps, popup.capacity().width) {
                 (false, _) => " / find PR · n/N · o web · r · Esc ",
                 (_, 0..=50) => " / PR · n/N · Enter · o · r · Esc ",
                 (_, 51..=72) => " / find PR · n/N · Enter jump · o web · r · Esc ",
@@ -402,15 +395,18 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         });
     }
     let border = Style::default().fg(t.accent);
-    let block = Block::bordered()
-        .padding(Padding::horizontal(1))
-        .border_style(border)
-        .style(Style::default().fg(t.text).bg(t.surface_bg))
-        .title(Line::styled(title, border.add_modifier(Modifier::BOLD)))
-        .title_bottom(Line::styled(hint, Style::default().fg(t.text_muted)));
-    let mut inner = block.inner(modal);
-    frame.render_widget(Clear, modal);
-    frame.render_widget(block, modal);
+    let rows = match &app.pr.response {
+        Response::Ready(page) => page.lines.len().max(1),
+        _ => 1,
+    };
+    let mut inner = popup.draw(
+        frame,
+        app,
+        title.trim(),
+        hint.trim(),
+        rows + usize::from(app.pr.lookup.is_some()),
+    );
+    let mut map = app.hit_map.borrow_mut();
     if let Some(lookup) = &app.pr.lookup
         && inner.height > 0
     {
@@ -418,17 +414,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let area = Rect { height: 1, ..inner };
         let max = usize::from(area.width.saturating_sub(label.width() as u16 + 1));
         let input = lookup.input.as_str();
-        let mut value = input;
-        if input.width() > max {
-            let mut width = 0;
-            for (i, c) in input.char_indices().rev() {
-                width += unicode_width::UnicodeWidthChar::width(c).unwrap_or_default();
-                if width > max {
-                    value = &input[i + c.len_utf8()..];
-                    break;
-                }
-            }
-        }
+        let value = popup::tail(input, max);
         let field = if input.is_empty() {
             Span::styled(
                 "Number or pull request URL",

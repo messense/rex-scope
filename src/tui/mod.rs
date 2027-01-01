@@ -1,3 +1,5 @@
+mod batch;
+pub mod actions;
 mod pr;
 pub mod render;
 mod display;
@@ -7,10 +9,12 @@ mod folds;
 use folds::Fold;
 mod guidance;
 mod history;
+mod inline_threads;
 mod markdown;
 mod repo_search;
 mod review_nav;
 mod rounds;
+mod status;
 mod watch;
 
 #[cfg(test)]
@@ -55,7 +59,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const NARROW_WIDTH_THRESHOLD: u16 = 96;
 pub const SPLIT_MIN_WIDTH: u16 = 100;
@@ -170,6 +174,7 @@ pub enum Overlay {
     None,
     Threads {
         selected: usize,
+        scroll: usize,
     },
     Help {
         scroll: usize,
@@ -197,6 +202,7 @@ pub enum Overlay {
     LspHover {
         info: HoverInfo,
         selected_ref: usize,
+        scroll: usize,
     },
     LspDefinitions {
         server_name: String,
@@ -545,6 +551,7 @@ pub enum ClickTarget {
     ComposerAddDraft,
     ComposerSendNow,
     PreviewAction(KeyCode),
+    PreviewItem(ThreadId),
     QuickSearchSetMode(SearchMode),
     QuickSearchToggleCase,
     QuickSearchToggleChangedOnly,
@@ -563,7 +570,13 @@ pub struct UiHitMap {
     pub brief_max_scroll: usize,
     pub max_code_offset: usize,
     help_max_scroll: usize,
+    popup_height: usize,
+    hover_max_scroll: usize,
+    hover_page: usize,
+    thread_page: usize,
+    thread_max_scroll: usize,
     pub preview_max_scroll: usize,
+    preview_start: usize,
     wrap_extra: usize,
     code_rows: Vec<display::CodeRow>,
     active_note: Option<String>,
@@ -660,6 +673,7 @@ pub struct App {
     pub diff_cursor: usize,
     pub code_offset: usize,
     display: display::DisplayState,
+    inline_threads: inline_threads::InlineThreads,
 
     pub selection_anchor: Option<usize>,
     pub gutter_dragging: bool,
@@ -690,6 +704,7 @@ pub struct App {
     pub show_muted: bool,
     pub show_unchanged_symbols: bool,
     nav: review_nav::ReviewNav,
+    batch: batch::Batch,
     pub focus_only: bool,
     pub brief_expanded: bool,
     pub brief_scroll: usize,
@@ -699,6 +714,7 @@ pub struct App {
     pub hit_map: RefCell<UiHitMap>,
 
     pub status_message: Option<String>,
+    status_deadline: Option<Instant>,
     rounds: Option<rounds::Panel>,
     pub should_quit: bool,
     pub explicit_quit: bool,
@@ -782,6 +798,7 @@ impl App {
             diff_cursor: 0,
             code_offset: 0,
             display: display::DisplayState::default(),
+            inline_threads: inline_threads::InlineThreads::default(),
             selection_anchor: None,
             gutter_dragging: false,
             gutter_drag_start: None,
@@ -808,6 +825,7 @@ impl App {
             show_muted: false,
             show_unchanged_symbols: false,
             nav: review_nav::ReviewNav::default(),
+            batch: batch::Batch::default(),
             focus_only: false,
             brief_expanded: false,
             brief_scroll: 0,
@@ -815,11 +833,13 @@ impl App {
             last_width: initial_width,
             hit_map: RefCell::new(UiHitMap::default()),
             status_message: None,
+            status_deadline: None,
             rounds: None,
             should_quit: false,
             explicit_quit: false,
         };
 
+        app.nav.hide_tests = app.store.as_ref().is_some_and(|store| store.tests_hidden(&app.state.repo_root));
         app.select_initial_target(launch.file.as_deref(), launch.symbol.as_deref(), is_narrow);
         app.ensure_active_file_cached();
         app.refresh_linked_agent_label();
@@ -839,6 +859,7 @@ impl App {
                 if self.diffs[idx].muted {
                     self.show_muted = true;
                 }
+                self.reveal_test(idx);
                 self.active_file_idx = idx;
                 self.sync_rail_to_active_file();
             } else {
@@ -847,7 +868,7 @@ impl App {
                     return;
                 }
             }
-        } else if let Some(first_normal) = self.diffs.iter().position(|d| !d.muted) {
+        } else if let Some(first_normal) = self.diffs.iter().position(|d| !d.muted && !self.test_hidden(d)) {
             self.active_file_idx = first_normal;
             self.sync_rail_to_active_file();
         } else if !self.diffs.is_empty() {
@@ -936,7 +957,7 @@ impl App {
     }
 
     pub fn effective_diff_layout(&self, width: u16) -> DiffLayout {
-        if self.diff_layout == DiffLayout::Split && width < SPLIT_MIN_WIDTH {
+        if self.is_split_degraded(width) {
             DiffLayout::Unified
         } else {
             self.diff_layout
@@ -944,7 +965,7 @@ impl App {
     }
 
     pub fn is_split_degraded(&self, width: u16) -> bool {
-        self.diff_layout == DiffLayout::Split && width < SPLIT_MIN_WIDTH
+        self.diff_layout == DiffLayout::Split && (width < SPLIT_MIN_WIDTH || self.content_width(width) < 80)
     }
 
     fn short_commit_ref(&self) -> String {
@@ -1267,7 +1288,7 @@ impl App {
         }
 
         if self.active_file().is_none_or(|file| file.path != step.file) {
-            self.status_message = Some(format!("Walkthrough file unavailable: {}", step.file));
+            self.show_status(format!("Walkthrough file unavailable: {}", step.file));
             return;
         }
         if let Some(sym_name) = step.symbol.as_deref()
@@ -1286,7 +1307,7 @@ impl App {
             self.view_mode = ViewMode::SymbolTree;
             self.sync_symbol_row_cursor_to_symbol();
         } else if let Some(symbol) = step.symbol {
-            self.status_message = Some(format!("Walkthrough symbol unavailable: {}::{symbol}", step.file));
+            self.show_status(format!("Walkthrough symbol unavailable: {}::{symbol}", step.file));
             return;
         }
         self.focus = Focus::Main;
@@ -1294,7 +1315,7 @@ impl App {
         if !self.brief_expanded && self.active_salience_banner().is_none_or(|(_, reason)| reason != step.note) {
             progress.push_str(&format!(" · {}", step.note));
         }
-        self.status_message = Some(progress);
+        self.show_status(progress);
     }
 
     pub fn on_resize(&mut self, width: u16) {
@@ -1308,6 +1329,7 @@ impl App {
             None
         };
         self.last_width = width;
+        if self.wraps_code() { self.code_offset = 0; }
         if let Some(line) = line {
             self.position_diff_cursor_at_line(line);
         } else if let Some(idx) = header {
@@ -1326,14 +1348,14 @@ impl App {
     pub fn toggle_rail(&mut self) {
         let current = self.is_rail_visible(self.last_width);
         let next = !current;
-        self.rail_override = Some(next);
+        self.change_rail_visibility(next);
         if !next && self.focus == Focus::FileRail {
             self.focus = Focus::Main;
         }
     }
 
     pub fn active_file(&self) -> Option<&FileDiff> {
-        self.diffs.get(self.active_file_idx)
+        self.diffs.get(self.active_file_idx).filter(|file| !self.test_hidden(file))
     }
 
     pub fn active_symbol(&self) -> Option<&SymbolNode> {
@@ -1415,13 +1437,7 @@ impl App {
 
             if expanded {
                 let code_lines = build_expanded_symbol_lines(file, sym, cached_lines);
-                let sym_threads: Vec<&ReviewThread> = self
-                    .threads_for_symbol(&file.path, sym)
-                    .into_iter()
-                    .filter(|t| {
-                        !(t.intent == ThreadIntent::Explain && t.status == ThreadStatus::Resolved)
-                    })
-                    .collect();
+                let sym_threads = self.inline_threads_for(file, Some(sym));
                 let mut placed_threads: Vec<&str> = Vec::new();
                 let new_lines_present: BTreeSet<u32> =
                     code_lines.iter().filter_map(|cl| cl.new_line).collect();
@@ -1447,7 +1463,7 @@ impl App {
                             && thread.anchor.end_line == ln
                             {
                                 placed_threads.push(thread.id.as_str());
-                                push_symbol_thread_rows(&mut rows, sym_idx, thread);
+                                push_symbol_thread_rows(&self.inline_threads, &mut rows, sym_idx, thread);
                             }
                         }
                     }
@@ -1456,7 +1472,7 @@ impl App {
                 for thread in &sym_threads {
                     if !placed_threads.contains(&thread.id.as_str()) {
                         placed_threads.push(thread.id.as_str());
-                        push_symbol_thread_rows(&mut rows, sym_idx, thread);
+                        push_symbol_thread_rows(&self.inline_threads, &mut rows, sym_idx, thread);
                     }
                 }
             }
@@ -1836,25 +1852,18 @@ impl App {
         file: &FileDiff,
         symbol_filter: Option<&SymbolNode>,
     ) -> Vec<DiffRow> {
+        let matching_threads = self.inline_threads_for(file, symbol_filter);
         if file.binary {
             let mut rows = vec![DiffRow::EmptyNotice(format!(
                 "Binary file `{}` ({}).",
                 file.path,
                 file.status.code()
             ))];
-            for thread in self.threads_for_file(&file.path) {
-                push_thread_rows(&mut rows, thread);
+            for thread in matching_threads {
+                push_thread_rows(&self.inline_threads, &mut rows, thread);
             }
             return rows;
         }
-
-        let matching_threads: Vec<&ReviewThread> = match symbol_filter {
-            Some(sym) => self.threads_for_symbol(&file.path, sym),
-            None => self.threads_for_file(&file.path),
-        }
-        .into_iter()
-        .filter(|t| !(t.intent == ThreadIntent::Explain && t.status == ThreadStatus::Resolved))
-        .collect();
 
         let cached_lines = if file.status == FileStatus::Deleted {
             None
@@ -1945,7 +1954,7 @@ impl App {
             for thread in &matching_threads {
                 if thread.anchor.kind == AnchorKind::Hunk && thread.anchor.hunk_hash == hunk.hash {
                     placed_thread_ids.push(thread.id.as_str());
-                    push_thread_rows(&mut rows, thread);
+                    push_thread_rows(&self.inline_threads, &mut rows, thread);
                 }
             }
 
@@ -1972,7 +1981,7 @@ impl App {
                         })
                     {
                         placed_thread_ids.push(thread.id.as_str());
-                        push_thread_rows(&mut rows, thread);
+                        push_thread_rows(&self.inline_threads, &mut rows, thread);
                     }
                 }
                 if symbol_filter.is_some() {
@@ -2029,7 +2038,7 @@ impl App {
                             && thread.anchor.end_line == ln
                         {
                             placed_thread_ids.push(thread.id.as_str());
-                            push_thread_rows(&mut rows, thread);
+                            push_thread_rows(&self.inline_threads, &mut rows, thread);
                         }
                     }
                 }
@@ -2081,7 +2090,7 @@ impl App {
                             && thread.anchor.end_line == ln
                         {
                             placed_thread_ids.push(thread.id.as_str());
-                            push_thread_rows(&mut rows, thread);
+                            push_thread_rows(&self.inline_threads, &mut rows, thread);
                         }
                     }
                 }
@@ -2101,10 +2110,10 @@ impl App {
         let mut file_threads = Vec::new();
         for thread in &matching_threads {
             if thread.anchor.kind == AnchorKind::File {
-                push_thread_rows(&mut file_threads, thread);
+                push_thread_rows(&self.inline_threads, &mut file_threads, thread);
             } else if !placed_thread_ids.contains(&thread.id.as_str()) {
                 placed_thread_ids.push(thread.id.as_str());
-                push_thread_rows(&mut rows, thread);
+                push_thread_rows(&self.inline_threads, &mut rows, thread);
             }
         }
 
@@ -2174,7 +2183,7 @@ impl App {
                         && thread.anchor.end_line == new_ln
                 {
                     placed_thread_ids.push(thread.id.as_str());
-                    push_thread_rows(rows, thread);
+                    push_thread_rows(&self.inline_threads, rows, thread);
                 }
             }
         }
@@ -2343,7 +2352,6 @@ impl App {
             } else if let Some(input) = &mut self.goto_line {
                 if line.bytes().all(|c| c.is_ascii_digit()) && input.len() + line.len() <= 10 {
                     input.push_str(line);
-                    self.status_message = Some(format!("Go to line  :{input}▏"));
                 }
             } else {
                 match &mut self.overlay {
@@ -2442,8 +2450,8 @@ impl App {
                 }
                 return;
             }
-            Overlay::Threads { selected } => {
-                self.handle_threads_overlay_key(key, selected);
+            Overlay::Threads { selected, scroll } => {
+                self.handle_threads_overlay_key(key, selected, scroll);
                 return;
             }
             Overlay::ScopeMenu { selected, commits } => {
@@ -2470,8 +2478,8 @@ impl App {
                 self.handle_agent_picker_key(key, selected, panes);
                 return;
             }
-            Overlay::LspHover { info, selected_ref } => {
-                self.handle_lsp_hover_key(key, info, selected_ref);
+            Overlay::LspHover { info, selected_ref, scroll } => {
+                self.handle_lsp_hover_key(key, info, selected_ref, scroll);
                 return;
             }
             Overlay::LspDefinitions {
@@ -2492,16 +2500,16 @@ impl App {
         }
         if let Some(mut input) = self.goto_line.take() {
             match key.code {
-                KeyCode::Esc => { self.status_message = None; return; }
+                KeyCode::Esc => { self.clear_status(); return; }
                 KeyCode::Enter => {
                     if let Ok(line @ 1..) = input.parse::<u32>() {
                         self.push_jump_origin();
                         self.open_in_full_file_at(line);
                         if self.current_diff_cursor_line() != Some(line) {
-                            self.status_message = Some(format!("Line {line} is outside this file."));
+                            self.show_status(format!("Line {line} is outside this file."));
                         }
                     } else {
-                        self.status_message = Some("Enter a positive line number.".into());
+                        self.show_status("Enter a positive line number.".into());
                     }
                     return;
                 }
@@ -2509,7 +2517,6 @@ impl App {
                 KeyCode::Backspace => { input.pop(); }
                 _ => {}
             }
-            self.status_message = Some(format!("Go to line  :{input}▏"));
             self.goto_line = Some(input);
             return;
         }
@@ -2542,11 +2549,17 @@ impl App {
 
         if self.pending_g {
             self.pending_g = false;
-            self.status_message = None;
+            self.clear_status();
             if self.guidance_key(key.code) || self.review_nav_key(key.code) {
                 return;
             }
             match key.code {
+                KeyCode::Char('~') => {
+                    self.display.wrap_override = None;
+                    self.code_offset = 0;
+                    self.show_status("Automatic wrapping".into());
+                    return;
+                }
                 KeyCode::Char('b') => { self.jump_back(); return; }
                 KeyCode::Char('F') => { self.history_step(true); return; }
                 KeyCode::Char('g') => {
@@ -2571,7 +2584,7 @@ impl App {
                     return;
                 }
                 KeyCode::Esc => {
-                    self.status_message = None;
+                    self.clear_status();
                     return;
                 }
                 _ => {}
@@ -2665,12 +2678,12 @@ impl App {
 
         match key.code {
             KeyCode::Char('w') => {
-                self.display.wrap = !self.display.wrap;
+                self.display.wrap_override = Some(!self.wraps_code());
                 self.code_offset = 0;
             }
             KeyCode::Char('<') => self.resize_rail(-4),
             KeyCode::Char('>') => self.resize_rail(4),
-            KeyCode::Char('H' | 'L') if self.display.wrap => {
+            KeyCode::Char('H' | 'L') if self.wraps_code() => {
                 self.scroll_wrapped_line(if key.code == KeyCode::Char('H') { -8 } else { 8 });
             }
             KeyCode::Char('H') => {
@@ -2695,7 +2708,7 @@ impl App {
             }
             KeyCode::Char(':') => {
                 self.goto_line = Some(String::new());
-                self.status_message = Some("Go to line  :▏".into());
+                self.clear_status();
             }
             KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_quick_search(SearchMode::Find);
@@ -2721,7 +2734,7 @@ impl App {
                 self.trigger_lsp_hover();
             }
             KeyCode::Char('d') => {
-                self.overlay = Overlay::Threads { selected: 0 };
+                self.open_threads();
             }
             KeyCode::Char('v') => {
                 self.open_scope_menu();
@@ -2738,7 +2751,7 @@ impl App {
                     self.brief_expanded = !self.brief_expanded;
                     self.brief_scroll = 0;
                 } else {
-                    self.status_message = Some(
+                    self.show_status(
                         "No agent brief attached yet (`rex-scope brief --summary ...`).".into(),
                     );
                 }
@@ -2764,7 +2777,7 @@ impl App {
             KeyCode::Char('E') => {
                 self.expand_all_context = !self.expand_all_context;
                 self.clamp_diff_cursor();
-                self.status_message = Some(if self.expand_all_context {
+                self.show_status(if self.expand_all_context {
                     "Expanded all unchanged file context.".into()
                 } else {
                     "Collapsed unchanged file context.".into()
@@ -2777,7 +2790,7 @@ impl App {
                     self.focus = Focus::Main;
                     self.sync_symbol_row_cursor_to_symbol();
                 } else {
-                    self.status_message = Some("No symbols extracted for this file.".into());
+                    self.show_status("No symbols extracted for this file.".into());
                 }
             }
             KeyCode::Char('2') => {
@@ -2787,7 +2800,7 @@ impl App {
                     self.diff_cursor = 0;
                     self.focus = Focus::Main;
                 } else {
-                    self.status_message = Some("No symbol selected to diff.".into());
+                    self.show_status("No symbol selected to diff.".into());
                 }
             }
             KeyCode::Char('3') | KeyCode::Char('F') => {
@@ -2841,7 +2854,7 @@ impl App {
             }
             KeyCode::Char('g') => {
                 self.pending_g = true;
-                self.status_message = Some("g  n notes  w walk  ] next  / paths  R re-review  ? help".into());
+                self.clear_status();
             }
             KeyCode::Char('G') => {
                 self.clear_selection();
@@ -2879,7 +2892,7 @@ impl App {
             KeyCode::Char('c') => self.open_new_composer(ThreadIntent::Fix),
             KeyCode::Char('U') => {
                 let Some(comp) = self.recoverable.take() else {
-                    self.status_message = Some("No cancelled or deleted draft.".into());
+                    self.show_status("No cancelled or deleted draft.".into());
                     return;
                 };
                 match &comp.mode {
@@ -2904,6 +2917,7 @@ impl App {
             KeyCode::Char('y') => self.copy_review(),
             KeyCode::Char('Q') => self.open_new_composer(ThreadIntent::Question),
             KeyCode::Char('x') => self.instant_explain(false),
+            KeyCode::Char('t') if key.modifiers.is_empty() => self.toggle_inline_threads(),
             KeyCode::Char('a') => self.resolve_active_thread(),
             KeyCode::Char('A') => self.apply_active_suggestion(),
             KeyCode::Char('R') => self.open_reopen_composer(),
@@ -2961,12 +2975,12 @@ impl App {
         }
 
         if self.checkout.is_some() {
-            self.checkout_mouse(mouse, modal_area);
+            self.checkout_mouse(mouse, modal_area, hit);
             return;
         }
 
         if self.repo_search.is_some() {
-            self.repo_search_mouse(mouse, modal_area);
+            self.repo_search_mouse(mouse, modal_area, hit);
             return;
         }
 
@@ -2975,6 +2989,7 @@ impl App {
                 MouseEventKind::ScrollUp => self.scroll_overlay(-1),
                 MouseEventKind::ScrollDown => self.scroll_overlay(1),
                 MouseEventKind::Down(MouseButton::Left) => match hit {
+                    Some(ClickTarget::PreviewItem(id)) if matches!(self.overlay, Overlay::Preview { edit: None, .. }) => self.preview_click(id),
                     Some(ClickTarget::PreviewAction(code)) if matches!(self.overlay, Overlay::Preview { .. }) => {
                         self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
                     }
@@ -2983,7 +2998,7 @@ impl App {
                         if matches!(self.overlay, Overlay::Threads { .. })
                             && modal_area.is_some_and(|r| rect_contains(r, col, row)) => {
                         self.overlay = Overlay::None;
-                        self.dispatch_pending_threads(true);
+                        self.preview_or_submit_paste();
                     }
                     Some(ClickTarget::QuickSearchSetMode(mode)) => {
                         if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
@@ -3013,7 +3028,11 @@ impl App {
                         self.flush_queued_threads();
                     }
                     _ if modal_area.is_some_and(|r| !rect_contains(r, col, row)) => {
-                        self.overlay = Overlay::None;
+                        if matches!(self.overlay, Overlay::AgentPicker { .. }) {
+                            self.close_picker();
+                        } else {
+                            self.overlay = Overlay::None;
+                        }
                     }
                     _ => {}
                 },
@@ -3164,11 +3183,9 @@ impl App {
             ClickTarget::ToggleDiffLayout => self.toggle_diff_layout(),
             ClickTarget::OpenScopeMenu => self.open_scope_menu(),
             ClickTarget::OpenThreadsOverlay => {
-                self.overlay = Overlay::Threads { selected: 0 };
+                self.open_threads();
             }
-            ClickTarget::SendAllPending => {
-                self.dispatch_pending_threads(true);
-            }
+            ClickTarget::SendAllPending => self.preview_or_submit_paste(),
             ClickTarget::OpenAgentPicker => {
                 self.open_agent_picker();
             }
@@ -3336,12 +3353,7 @@ impl App {
                 self.diff_cursor = row_idx;
                 self.clamp_diff_cursor();
             }
-            ClickTarget::DismissThread(tid) => {
-                if store::resolve_thread(&mut self.state, &tid).is_ok() {
-                    let _ = self.save_review();
-                    self.status_message = Some(format!("Dismissed {tid}."));
-                }
-            }
+            ClickTarget::DismissThread(tid) => self.resolve_inline_thread(&tid),
             ClickTarget::RangeComment => {
                 self.open_new_composer(ThreadIntent::Fix);
             }
@@ -3357,7 +3369,7 @@ impl App {
             ClickTarget::ComposerSendNow => {
                 self.submit_composer(true);
             }
-            ClickTarget::PreviewAction(_)
+            ClickTarget::PreviewItem(_) | ClickTarget::PreviewAction(_)
             | ClickTarget::QuickSearchSetMode(_)
             | ClickTarget::QuickSearchToggleCase
             | ClickTarget::QuickSearchToggleChangedOnly
@@ -3407,18 +3419,20 @@ impl App {
 
     fn scroll_overlay(&mut self, delta: isize) {
         match self.overlay.clone() {
-            Overlay::Preview { scroll, edit } => {
+            Overlay::Preview { edit, .. } => {
+                let map = self.hit_map.borrow();
                 self.overlay = Overlay::Preview {
-                    scroll: scroll.saturating_add_signed(delta).min(self.hit_map.borrow().preview_max_scroll),
+                    scroll: map.preview_start.saturating_add_signed(delta).min(map.preview_max_scroll),
                     edit,
                 };
             }
             Overlay::PullRequest => self.pr.scroll(delta),
-            Overlay::Threads { selected } => {
+            Overlay::Threads { selected, .. } => {
                 let len = self.state.threads.len();
                 if len > 0 {
                     self.overlay = Overlay::Threads {
                         selected: apply_delta(selected, delta, len),
+                        scroll: 0,
                     };
                 }
             }
@@ -3481,12 +3495,13 @@ impl App {
                     };
                 }
             }
-            Overlay::LspHover { info, selected_ref } => {
+            Overlay::LspHover { info, selected_ref, scroll } => {
                 if !info.references.is_empty() {
                     let next = apply_delta(selected_ref, delta, info.references.len());
                     self.overlay = Overlay::LspHover {
                         info,
                         selected_ref: next,
+                        scroll,
                     };
                 }
             }
@@ -3569,7 +3584,7 @@ impl App {
                     self.overlay = Overlay::None;
                     self.push_jump_origin();
                     self.open_repo_file(&loc.file, Some(loc.line));
-                    self.status_message = Some(format!(
+                    self.show_status(format!(
                         "Jumped to LSP reference {}:{} (Ctrl+T to go back).",
                         loc.file, loc.line
                     ));
@@ -3580,7 +3595,7 @@ impl App {
                     self.overlay = Overlay::None;
                     self.push_jump_origin();
                     self.open_repo_file(&loc.file, Some(loc.line));
-                    self.status_message = Some(format!(
+                    self.show_status(format!(
                         "Jumped to definition {}:{} (Ctrl+T to go back).",
                         loc.file, loc.line
                     ));
@@ -3618,7 +3633,7 @@ impl App {
 
     fn toggle_focus_only(&mut self) {
         if !self.focus_only && !self.has_focus_items() {
-            self.status_message = Some(
+            self.show_status(
                 "No focus annotations in brief (`rex-scope brief --focus file:reason`).".into(),
             );
             return;
@@ -3626,7 +3641,7 @@ impl App {
         self.focus_only = !self.focus_only;
         let entries = self.rail_entries();
         self.rail_index = self.rail_index.min(entries.len().saturating_sub(1));
-        self.status_message = Some(if self.focus_only {
+        self.show_status(if self.focus_only {
             "File rail filtered to Focus items (press I to show all).".into()
         } else {
             "Showing all files in rail.".into()
@@ -3886,7 +3901,7 @@ impl App {
         let content = match vcs::read_working_file(&self.repo, rel_path) {
             Ok(c) => c,
             Err(e) => {
-                self.status_message = Some(format!("Cannot open `{rel_path}`: {e}"));
+                self.show_status(format!("Cannot open `{rel_path}`: {e}"));
                 return;
             }
         };
@@ -3930,7 +3945,7 @@ impl App {
             self.diff_cursor = 0;
             self.focus = Focus::Main;
         }
-        self.status_message = Some(format!("Opened repo file `{rel_path}` (read-only view)."));
+        self.show_status(format!("Opened repo file `{rel_path}` (read-only view)."));
     }
 
     fn activate_quick_search_item(&mut self, qs: &QuickSearchState, idx: usize) {
@@ -3951,7 +3966,7 @@ impl App {
                         self.select_file_by_idx(file_idx);
                         self.sync_rail_to_active_file();
                         self.focus = Focus::Main;
-                        self.status_message = Some(format!("Opened {path}"));
+                        self.show_status(format!("Opened {path}"));
                     }
                     FileSearchHit::ChangedSymbol {
                         file_idx,
@@ -3969,7 +3984,7 @@ impl App {
                         self.view_mode = ViewMode::SymbolDiff;
                         self.diff_cursor = 0;
                         self.focus = Focus::Main;
-                        self.status_message = Some(format!("Jumped to {file}::{symbol}"));
+                        self.show_status(format!("Jumped to {file}::{symbol}"));
                     }
                     FileSearchHit::RepoFile { path } => {
                         self.open_repo_file(&path, None);
@@ -4001,8 +4016,8 @@ impl App {
             self.select_file_by_idx(file_idx);
             self.sync_rail_to_active_file();
             self.open_in_full_file_at(m.line);
-            self.status_message = Some(format!(
-                "Match {one_based_idx}/{total}: {}:{}  (}} / {{ for next/prev)",
+            self.show_status(format!(
+                "Match {one_based_idx}/{total} · {}:{}",
                 m.file, m.line
             ));
         }
@@ -4010,8 +4025,7 @@ impl App {
 
     pub fn step_content_match(&mut self, forward: bool) {
         if self.last_content_matches.is_empty() {
-            self.status_message =
-                Some("No active search matches (press `/` to search changed files).".into());
+            self.show_status("No active search matches (press `/` to search changed files).".into());
             return;
         }
         let len = self.last_content_matches.len();
@@ -4127,7 +4141,7 @@ impl App {
         if self.store.is_some() {
             return false;
         }
-        self.status_message = Some("Agent actions are disabled with --no-persist.".into());
+        self.show_status("Agent actions are disabled with --no-persist.".into());
         true
     }
 
@@ -4151,10 +4165,23 @@ impl App {
             .as_deref()
             .and_then(|linked| panes.iter().position(|p| p.block_id == linked))
             .unwrap_or(0);
+        self.batch.picking = matches!(self.overlay, Overlay::Preview { .. });
         self.overlay = Overlay::AgentPicker { selected, panes };
     }
 
     fn link_agent_pane(&mut self, pane: AgentPane) {
+        if let Some(store) = &self.store
+            && let Err(err) = store.mutate(self.state.id.as_str(), |disk| {
+                anyhow::ensure!(disk.rex.agent_block_id == self.state.rex.agent_block_id
+                    && !disk.threads.iter().any(|t| t.status == ThreadStatus::Queued),
+                    "Agent changed or feedback queued. Refresh first.");
+                disk.rex.agent_block_id = Some(pane.block_id.clone());
+                Ok(())
+            })
+        {
+            self.show_status(format!("Cannot link agent: {err}"));
+            return;
+        }
         let display = pane.display_name();
         if self
             .pending_paste_submit
@@ -4165,9 +4192,8 @@ impl App {
         }
         self.state.rex.agent_block_id = Some(pane.block_id.clone());
         self.linked_agent_label = Some(display.clone());
-        let _ = self.save_review();
-        self.overlay = Overlay::None;
-        self.status_message = Some(format!(
+        self.close_picker();
+        self.show_status(format!(
             "Linked agent {} ({}).",
             display,
             pane.status.label()
@@ -4175,25 +4201,27 @@ impl App {
     }
 
     pub fn flush_queued_threads(&mut self) {
+        let submit = self.state.threads.iter().any(|t| t.status == ThreadStatus::Queued && t.wants_auto_submit());
         let queued_ids: Vec<ThreadId> = self
             .state
             .threads
             .iter()
-            .filter(|t| t.status == ThreadStatus::Queued)
+            .filter(|t| t.status == ThreadStatus::Queued && t.wants_auto_submit() == submit)
             .map(|t| t.id.clone())
             .collect();
         if queued_ids.is_empty() {
-            self.status_message = Some("No queued threads to flush.".into());
+            self.show_status("No queued threads to flush.".into());
             return;
         }
         self.overlay = Overlay::None;
-        self.dispatch_thread_ids(queued_ids, true);
+        self.batch.picking = false;
+        self.dispatch_thread_ids(queued_ids, submit);
     }
 
     fn handle_agent_picker_key(&mut self, key: KeyEvent, selected: usize, panes: Vec<AgentPane>) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('@') | KeyCode::Char('q') => {
-                self.overlay = Overlay::None;
+                self.close_picker();
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if !panes.is_empty() {
@@ -4216,7 +4244,7 @@ impl App {
                 if let Some(pane) = panes.get(selected).cloned() {
                     self.link_agent_pane(pane);
                 } else {
-                    self.overlay = Overlay::None;
+                    self.close_picker();
                 }
             }
             _ => {}
@@ -4225,11 +4253,11 @@ impl App {
 
     pub fn trigger_lsp_hover(&mut self) {
         let Some(file) = self.active_file().cloned() else {
-            self.status_message = Some("No active file for LSP hover.".into());
+            self.show_status("No active file for LSP hover.".into());
             return;
         };
         let Some((line, col)) = self.lsp_cursor_position(&file) else {
-            self.status_message = Some("Move cursor onto a code line or symbol for LSP hover.".into());
+            self.show_status("Move cursor onto a code line or symbol for LSP hover.".into());
             return;
         };
         let content = self.read_view_file(&file.path).or_else(|_| {
@@ -4241,7 +4269,7 @@ impl App {
         let content = match content {
             Ok(c) => c,
             Err(e) => {
-                self.status_message = Some(format!("LSP: cannot read `{}`: {e}", file.path));
+                self.show_status(format!("LSP: cannot read `{}`: {e}", file.path));
                 return;
             }
         };
@@ -4252,7 +4280,7 @@ impl App {
         {
             Ok(info) => {
                 if info.signature_and_docs.is_empty() && info.references.is_empty() {
-                    self.status_message = Some(format!(
+                    self.show_status(format!(
                         "LSP ({}): no hover info or references at {}:{}.",
                         info.server_name, file.path, line
                     ));
@@ -4260,23 +4288,23 @@ impl App {
                     self.overlay = Overlay::LspHover {
                         info,
                         selected_ref: 0,
+                        scroll: 0,
                     };
                 }
             }
             Err(e) => {
-                self.status_message = Some(format!("LSP: {e}"));
+                self.show_status(format!("LSP: {e}"));
             }
         }
     }
 
     pub fn trigger_lsp_definition(&mut self) {
         let Some(file) = self.active_file().cloned() else {
-            self.status_message = Some("No active file for LSP go-to-definition.".into());
+            self.show_status("No active file for LSP go-to-definition.".into());
             return;
         };
         let Some((line, candidates)) = self.lsp_definition_candidates(&file) else {
-            self.status_message =
-                Some("Move cursor onto a code line or symbol for go-to-definition.".into());
+            self.show_status("Move cursor onto a code line or symbol for go-to-definition.".into());
             return;
         };
         let content = self.read_view_file(&file.path).or_else(|_| {
@@ -4288,7 +4316,7 @@ impl App {
         let content = match content {
             Ok(c) => c,
             Err(e) => {
-                self.status_message = Some(format!("LSP: cannot read `{}`: {e}", file.path));
+                self.show_status(format!("LSP: cannot read `{}`: {e}", file.path));
                 return;
             }
         };
@@ -4329,7 +4357,7 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    self.status_message = Some(format!("LSP: {e}"));
+                    self.show_status(format!("LSP: {e}"));
                     return;
                 }
             }
@@ -4347,7 +4375,7 @@ impl App {
             } else {
                 server_name.as_str()
             };
-            self.status_message = Some(format!(
+            self.show_status(format!(
                 "LSP ({srv}): no definition found at {}:{}.",
                 file.path, line
             ));
@@ -4358,7 +4386,7 @@ impl App {
             let loc = &locations[0];
             self.push_jump_origin();
             self.open_repo_file(&loc.file, Some(loc.line));
-            self.status_message = Some(format!(
+            self.show_status(format!(
                 "Definition {}:{} (Ctrl+T to go back).",
                 loc.file, loc.line
             ));
@@ -4475,8 +4503,7 @@ impl App {
         Some((line, col))
     }
 
-    fn handle_lsp_hover_key(&mut self, key: KeyEvent, info: HoverInfo, selected_ref: usize) {
-        let count = info.references.len();
+    fn handle_lsp_hover_key(&mut self, key: KeyEvent, info: HoverInfo, selected_ref: usize, scroll: usize) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('K') => {
                 self.overlay = Overlay::None;
@@ -4485,26 +4512,22 @@ impl App {
                 self.overlay = Overlay::None;
                 self.trigger_lsp_definition();
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if count > 0 {
-                    self.overlay = Overlay::LspHover {
-                        info,
-                        selected_ref: (selected_ref + 1).min(count - 1),
-                    };
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.overlay = Overlay::LspHover {
-                    info,
-                    selected_ref: selected_ref.saturating_sub(1),
-                };
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_overlay(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_overlay(-1),
+            KeyCode::PageDown | KeyCode::PageUp => {
+                let map = self.hit_map.borrow();
+                let offset = scroll.min(map.hover_max_scroll);
+                let scroll = if key.code == KeyCode::PageDown {
+                    (offset + map.hover_page).min(map.hover_max_scroll)
+                } else { offset.saturating_sub(map.hover_page) };
+                self.overlay = Overlay::LspHover { info, selected_ref, scroll };
             }
             KeyCode::Enter => {
                 if let Some(loc) = info.references.get(selected_ref).cloned() {
                     self.overlay = Overlay::None;
                     self.push_jump_origin();
                     self.open_repo_file(&loc.file, Some(loc.line));
-                    self.status_message = Some(format!(
+                    self.show_status(format!(
                         "Jumped to LSP reference {}:{} (Ctrl+T to go back).",
                         loc.file, loc.line
                     ));
@@ -4552,7 +4575,7 @@ impl App {
                     self.overlay = Overlay::None;
                     self.push_jump_origin();
                     self.open_repo_file(&loc.file, Some(loc.line));
-                    self.status_message = Some(format!(
+                    self.show_status(format!(
                         "Definition {}:{} (Ctrl+T to go back).",
                         loc.file, loc.line
                     ));
@@ -4640,35 +4663,35 @@ impl App {
                 self.state.scope = DiffScope::Branch;
                 let _ = self.save_review();
                 self.reload_all(false);
-                self.status_message = Some(format!("Diff scope: {}", self.scope_pill_label()));
+                self.show_status(format!("Diff scope: {}", self.scope_pill_label()));
             }
             ScopeMenuItem::Uncommitted => {
                 self.overlay = Overlay::None;
                 self.state.scope = DiffScope::Uncommitted;
                 let _ = self.save_review();
                 self.reload_all(false);
-                self.status_message = Some("Diff scope: uncommitted".into());
+                self.show_status("Diff scope: uncommitted".into());
             }
             ScopeMenuItem::LastCommit => {
                 self.overlay = Overlay::None;
                 self.state.scope = DiffScope::LastCommit;
                 let _ = self.save_review();
                 self.reload_all(false);
-                self.status_message = Some("Diff scope: last-commit".into());
+                self.show_status("Diff scope: last-commit".into());
             }
             ScopeMenuItem::LastTurn => {
                 self.overlay = Overlay::None;
                 self.state.scope = DiffScope::LastTurn;
                 let _ = self.save_review();
                 self.reload_all(false);
-                self.status_message = Some("Diff scope: last-turn".into());
+                self.show_status("Diff scope: last-turn".into());
             }
             ScopeMenuItem::Interdiff => {
                 self.overlay = Overlay::None;
                 self.state.scope = DiffScope::Interdiff;
                 let _ = self.save_review();
                 self.reload_all(false);
-                self.status_message = Some("Diff scope: interdiff".into());
+                self.show_status("Diff scope: interdiff".into());
             }
             ScopeMenuItem::PickBranch => {
                 self.open_branch_picker();
@@ -4688,7 +4711,7 @@ impl App {
         self.state.scope = DiffScope::Branch;
         let _ = self.save_review();
         self.reload_all(false);
-        self.status_message = Some(format!("Comparing branch against `{branch_name}`."));
+        self.show_status(format!("Comparing branch against `{branch_name}`."));
     }
 
     fn select_commit_scope(&mut self, head: &CommitInfo, base: Option<&CommitInfo>) {
@@ -4700,7 +4723,7 @@ impl App {
         self.state.scope = DiffScope::Commit;
         let _ = self.save_review();
         self.reload_all(false);
-        self.status_message = Some(match base {
+        self.show_status(match base {
             Some(_) => format!("Comparing Git trees {}", self.short_commit_ref()),
             None => format!("Inspecting commit {} — {}", head.short_sha, head.subject),
         });
@@ -4860,11 +4883,8 @@ impl App {
         } else {
             self.clamp_diff_cursor();
         }
-        self.status_message = Some(if self.is_split_degraded(self.last_width) {
-            format!(
-                "Diff layout: Split→Unified (width {} < {SPLIT_MIN_WIDTH}).",
-                self.last_width
-            )
+        self.show_status(if self.is_split_degraded(self.last_width) {
+            "Diff layout: Split→Unified (narrow code pane).".into()
         } else {
             format!("Diff layout: {}.", self.diff_layout.label())
         });
@@ -4961,7 +4981,7 @@ impl App {
         }
 
         self.position_diff_cursor_at_line(target_line);
-        self.status_message = Some(format!("Opened {file_path}:{target_line} in Full Diff."));
+        self.show_status(format!("Opened {file_path}:{target_line} in Full Diff."));
     }
 
     fn handle_open_in_file(&mut self) {
@@ -5045,7 +5065,7 @@ impl App {
         };
         if let Some(id) = gap_id {
             self.expand_gap(&id, amount);
-            self.status_message = Some("Expanded unchanged context lines.".into());
+            self.show_status("Expanded unchanged context lines.".into());
         }
     }
 
@@ -5200,7 +5220,7 @@ impl App {
         self.focus = Focus::Main;
         let positions: Vec<_> = self.hunk_headers().into_iter().map(|(row, _)| row).collect();
         if positions.is_empty() {
-            self.status_message = Some("No hunks in this file.".into());
+            self.show_status("No hunks in this file.".into());
             return;
         }
         self.diff_cursor = if from_diff {
@@ -5213,6 +5233,10 @@ impl App {
     }
 
     fn jump_thread(&mut self, forward: bool) {
+        if self.inline_threads.hidden {
+            self.show_status("Inline threads hidden".into());
+            return;
+        }
         match self.view_mode {
             ViewMode::SymbolTree => {
                 let rows = self.symbol_tree_rows();
@@ -5251,10 +5275,9 @@ impl App {
                     let next = next_wrapping_pos(&sym_positions, self.symbol_row_cursor, forward);
                     self.set_symbol_row_cursor(next);
                     self.focus = Focus::Main;
-                    self.status_message =
-                        Some("Jumped to symbol with thread (Enter/l to expand).".into());
+                    self.show_status("Jumped to symbol with thread (Enter/l to expand).".into());
                 } else {
-                    self.status_message = Some("No threads in current view.".into());
+                    self.show_status("No threads in current view.".into());
                 }
             }
             ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
@@ -5279,7 +5302,7 @@ impl App {
                     };
 
                 if positions.is_empty() {
-                    self.status_message = Some("No threads in current view.".into());
+                    self.show_status("No threads in current view.".into());
                 } else {
                     self.diff_cursor = next_wrapping_pos(&positions, self.diff_cursor, forward);
                     self.focus = Focus::Main;
@@ -5346,7 +5369,7 @@ impl App {
                     && (!comp.body.is_empty() || !comp.suggestion.is_empty())
                 {
                     self.recoverable = Some(comp);
-                    self.status_message = Some("Cancelled comment · U to recover".into());
+                    self.show_status("Cancelled comment · U to recover".into());
                 }
             }
             KeyCode::Tab => {
@@ -5439,7 +5462,7 @@ impl App {
         };
         let body = comp.body.trim().to_string();
         if body.is_empty() {
-            self.status_message = Some("Empty comment discarded.".into());
+            self.show_status("Empty comment discarded.".into());
             return;
         }
 
@@ -5456,7 +5479,7 @@ impl App {
                     let Some(thread) = self.state.threads.iter_mut()
                         .find(|t| t.id == *id && t.status == ThreadStatus::Draft)
                     else {
-                        self.status_message = Some("Draft no longer available.".into());
+                        self.show_status("Draft no longer available.".into());
                         return;
                     };
                     thread.body = body;
@@ -5464,7 +5487,7 @@ impl App {
                     thread.suggestion = suggestion;
                     id.clone()
                 } else {
-                    let note = self.state.pending_note().or(comp.recovered_note);
+                    let note = comp.recovered_note.or_else(|| if self.batch.included.is_none() { self.state.pending_note() } else { None });
                     let id = store::add_thread(&mut self.state, anchor, intent, body, suggestion);
                     self.state.threads.last_mut().unwrap().review_note = note;
                     id
@@ -5473,19 +5496,18 @@ impl App {
                 match self.save_review() {
                     Ok(()) => {
                         if self.store.is_none() {
-                            self.status_message =
-                                Some(format!("Draft {tid} kept in memory only. Agent disabled."));
+                            self.show_status(format!("Draft {tid} kept in memory only. Agent disabled."));
                         } else if send_now {
                             self.dispatch_thread_ids(vec![tid], true);
                         } else {
-                            self.status_message = Some(format!(
-                                "Saved draft {tid} [{}] — press `s` to dispatch.",
+                            self.show_status(format!(
+                                "Saved draft {tid} [{}] · p preview",
                                 intent.label()
                             ));
                         }
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("Failed to save thread: {e}"));
+                        self.show_status(format!("Failed to save thread: {e}"));
                     }
                 }
             }
@@ -5494,23 +5516,23 @@ impl App {
                     Ok(()) => match self.save_review() {
                         Ok(()) => {
                             if self.store.is_none() {
-                                self.status_message = Some(format!(
+                                self.show_status(format!(
                                     "Reopened {thread_id} in memory only. Agent disabled."
                                 ));
                             } else if send_now {
                                 self.dispatch_thread_ids(vec![ThreadId(thread_id)], true);
                             } else {
-                                self.status_message = Some(format!(
-                                    "Reopened {thread_id} — press `s` to send follow-up."
+                                self.show_status(format!(
+                                    "Reopened {thread_id} · p preview"
                                 ));
                             }
                         }
                         Err(e) => {
-                            self.status_message = Some(format!("Failed to save reopen: {e}"));
+                            self.show_status(format!("Failed to save reopen: {e}"));
                         }
                     },
                     Err(e) => {
-                        self.status_message = Some(format!("Cannot reopen {thread_id}: {e}"));
+                        self.show_status(format!("Cannot reopen {thread_id}: {e}"));
                     }
                 }
             }
@@ -5520,7 +5542,7 @@ impl App {
     fn change_draft(&mut self, selected: usize, delete: bool) {
         let Some(thread) = self.state.threads.get(selected) else { return };
         if thread.status != ThreadStatus::Draft {
-            self.status_message = Some("Only unsent drafts can be edited or deleted.".into());
+            self.show_status("Only unsent drafts can be edited or deleted.".into());
             return;
         }
         let mut comp = ComposerState::new_thread(thread.anchor.clone(), thread.intent, None);
@@ -5529,14 +5551,16 @@ impl App {
         self.overlay = Overlay::None;
         if delete {
             comp.recovered_note.clone_from(&thread.review_note);
+            let before = self.state.threads.clone();
             let removed = self.state.threads.remove(selected);
-            if let Err(err) = self.save_review() {
+            if let Err(err) = self.save_batch_edits(&before) {
                 self.state.threads.insert(selected, removed);
-                self.status_message = Some(format!("Could not delete draft: {err}"));
+                self.show_status(format!("Could not delete draft: {err}"));
                 return;
             }
+            self.batch.forget(&removed.id);
             self.recoverable = Some(comp);
-            self.status_message = Some(format!("Deleted draft {} · U to recover", removed.id));
+            self.show_status(format!("Deleted draft {} · U to recover", removed.id));
         } else {
             comp.editing = Some(thread.id.clone());
             self.jump_to_thread(&thread.clone());
@@ -5544,86 +5568,20 @@ impl App {
         }
     }
 
-    fn preview_agent(&self) -> Option<String> {
-        self.rex.as_ref()?;
-        self.linked_agent_display()
-    }
-
-    fn open_preview(&mut self) {
-        if self.pending_send_count() == 0 {
-            self.status_message = Some("No pending threads to preview.".into());
-            return;
-        }
-        if self.state.rex.agent_block_id.is_none() {
-            self.resolve_agent_block();
-        }
-        self.overlay = Overlay::Preview { scroll: 0, edit: None };
-    }
-
-    fn handle_preview_key(&mut self, key: KeyEvent, scroll: usize, edit: Option<String>) {
-        if let Some(mut text) = edit {
-            match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    let note = (!text.trim().is_empty()).then(|| text.trim().to_owned());
-                    for thread in self.state.threads.iter_mut().filter(|t| t.status.is_pending_send()) {
-                        thread.review_note.clone_from(&note);
-                    }
-                    if let Err(e) = self.save_review() {
-                        self.status_message = Some(format!("Could not save note: {e}"));
-                        return;
-                    }
-                }
-                code => {
-                    match code {
-                        KeyCode::Char(c) => text.push(c),
-                        KeyCode::Enter => text.push('\n'),
-                        KeyCode::Backspace => { text.pop(); }
-                        _ => {}
-                    }
-                    self.overlay = Overlay::Preview { scroll, edit: Some(text) };
-                    return;
-                }
-            }
-            self.open_preview();
-            return;
-        }
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q' | 'p') => self.overlay = Overlay::None,
-            KeyCode::Char('j') | KeyCode::Down => self.scroll_overlay(1),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll_overlay(-1),
-            KeyCode::PageDown => self.scroll_overlay(6),
-            KeyCode::PageUp => self.scroll_overlay(-6),
-            KeyCode::Char('e') => {
-                let note = self.state.pending_note().unwrap_or_default();
-                self.overlay = Overlay::Preview { scroll: 0, edit: Some(note) };
-            }
-            KeyCode::Char('y') => self.copy_review(),
-            KeyCode::Char('@') if self.rex.is_some() => self.open_agent_picker(),
-            KeyCode::Char(c @ ('s' | 'S')) if self.preview_agent().is_some() => {
-                self.overlay = Overlay::None;
-                self.dispatch_pending_threads(c == 'S');
-            }
-            _ => {}
-        }
-    }
-
     fn copy_review(&mut self) {
-        let drafts: Vec<_> = self.state.threads.iter()
-            .filter(|t| t.status.is_pending_send()).collect();
+        let drafts: Vec<_> = self.selected_drafts().collect();
         if drafts.is_empty() {
-            self.status_message = Some("No pending threads to copy.".into());
+            self.show_status("No pending threads to copy.".into());
             return;
         }
         let prompt = agent::build_dispatch_prompt(&self.state, &drafts, DispatchMode::Inline);
-        self.status_message = Some(match RexClient::copy_to_clipboard(&prompt) {
+        self.show_status(match RexClient::copy_to_clipboard(&prompt) {
             Ok(()) => format!("Copied {} thread(s) · drafts kept", drafts.len()),
             Err(err) => format!("Could not copy review: {err}"),
         });
     }
 
-    fn handle_threads_overlay_key(&mut self, key: KeyEvent, selected: usize) {
-        let count = self.state.threads.len();
+    fn handle_threads_overlay_key(&mut self, key: KeyEvent, selected: usize, scroll: usize) {
         match key.code {
             KeyCode::Char('e') => self.change_draft(selected, false),
             KeyCode::Delete | KeyCode::Char('D') => self.change_draft(selected, true),
@@ -5640,17 +5598,19 @@ impl App {
                 self.overlay = Overlay::None;
                 self.dispatch_pending_threads(true);
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if count > 0 {
-                    self.overlay = Overlay::Threads {
-                        selected: (selected + 1).min(count - 1),
-                    };
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.overlay = Overlay::Threads {
-                    selected: selected.saturating_sub(1),
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_overlay(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_overlay(-1),
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
+                let map = self.hit_map.borrow();
+                let max = map.thread_max_scroll;
+                let offset = scroll.min(max);
+                let scroll = match key.code {
+                    KeyCode::PageUp => offset.saturating_sub(map.thread_page),
+                    KeyCode::PageDown => (offset + map.thread_page).min(max),
+                    KeyCode::Home => 0,
+                    _ => max,
                 };
+                self.overlay = Overlay::Threads { selected, scroll };
             }
             KeyCode::Enter => {
                 if let Some(thread) = self.state.threads.get(selected).cloned() {
@@ -5664,10 +5624,8 @@ impl App {
                     .threads
                     .get(selected)
                     .map(|t| t.id.as_str().to_string())
-                    && store::resolve_thread(&mut self.state, &tid).is_ok()
                 {
-                    let _ = self.save_review();
-                    self.status_message = Some(format!("Resolved {tid}."));
+                    self.resolve_inline_thread(&tid);
                 }
             }
             KeyCode::Char('R') => {
@@ -5692,6 +5650,7 @@ impl App {
             if self.diffs[idx].muted {
                 self.show_muted = true;
             }
+            self.reveal_test(idx);
             self.active_file_idx = idx;
             self.sync_rail_to_active_file();
             self.ensure_active_file_cached();
@@ -5709,7 +5668,15 @@ impl App {
                 self.view_mode = ViewMode::FullFileDiff;
             }
 
-            if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
+            if self.inline_threads.hidden {
+                if thread.anchor.kind == AnchorKind::Hunk
+                    && let Some(i) = self.diffs[idx].hunks.iter().position(|h| h.hash == thread.anchor.hunk_hash)
+                {
+                    self.focus_hunk(i);
+                } else {
+                    self.position_diff_cursor_at_line(thread.anchor.end_line);
+                }
+            } else if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
                 let rows = self.split_diff_rows();
                 self.diff_cursor = rows
                     .iter()
@@ -5723,12 +5690,12 @@ impl App {
                     .unwrap_or(0);
             }
             self.focus = Focus::Main;
-            self.status_message = Some(format!(
+            self.show_status(format!(
                 "Jumped to {} ({})",
                 thread.id, thread.anchor.location()
             ));
         } else {
-            self.status_message = Some(format!(
+            self.show_status(format!(
                 "File `{}` not in current diff scope.",
                 thread.anchor.file
             ));
@@ -5831,6 +5798,7 @@ impl App {
     }
 
     fn select_file_by_idx(&mut self, file_idx: usize) {
+        self.reveal_test(file_idx);
         if self.active_file_idx == file_idx {
             self.ensure_active_file_cached();
             return;
@@ -5854,6 +5822,9 @@ impl App {
     }
 
     fn handle_enter(&mut self) {
+        if self.focus == Focus::Main && self.toggle_resolved_thread() {
+            return;
+        }
         match self.focus {
             Focus::FileRail => {
                 let entries = self.rail_entries();
@@ -5932,12 +5903,13 @@ impl App {
         let Some(file) = self.diffs.get(file_idx) else {
             return;
         };
+        if self.test_hidden(file) { return; }
         let now_reviewed = !self.is_file_reviewed(file);
         self.set_file_reviewed_state(file_idx, now_reviewed);
         let file = &self.diffs[file_idx];
         match self.save_review() {
             Ok(()) => {
-                self.status_message = Some(if now_reviewed {
+                self.show_status(if now_reviewed {
                     format!("Marked `{}` reviewed.", file.path)
                 } else {
                     format!("Unmarked `{}`.", file.path)
@@ -5945,7 +5917,7 @@ impl App {
                 self.after_mark(now_reviewed);
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to persist review mark: {e}"));
+                self.show_status(format!("Failed to persist review mark: {e}"));
             }
         }
     }
@@ -5970,7 +5942,7 @@ impl App {
         }
         match self.save_review() {
             Ok(()) => {
-                self.status_message = Some(if mark {
+                self.show_status(if mark {
                     format!("Marked `{folder_key}/` ({} files) reviewed.", files.len())
                 } else {
                     format!("Unmarked `{folder_key}/` ({} files).", files.len())
@@ -5978,7 +5950,7 @@ impl App {
                 self.after_mark(mark);
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to persist review mark: {e}"));
+                self.show_status(format!("Failed to persist review mark: {e}"));
             }
         }
     }
@@ -6032,7 +6004,7 @@ impl App {
 
         match self.save_review() {
             Ok(()) => {
-                self.status_message = Some(if now_reviewed {
+                self.show_status(if now_reviewed {
                     format!("Marked `{label}` reviewed.")
                 } else {
                     format!("Unmarked `{label}`.")
@@ -6040,7 +6012,7 @@ impl App {
                 self.after_mark(now_reviewed);
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to persist review mark: {e}"));
+                self.show_status(format!("Failed to persist review mark: {e}"));
             }
         }
     }
@@ -6338,7 +6310,7 @@ impl App {
 
     fn open_new_composer_with_side(&mut self, intent: ThreadIntent, prefer_left: bool) {
         let Some((anchor, line_kind)) = self.build_anchor_at_cursor(prefer_left) else {
-            self.status_message = Some("No file selected to comment on.".into());
+            self.show_status("No file selected to comment on.".into());
             return;
         };
         // Keep the input below the last row even when the selection was made upwards.
@@ -6359,7 +6331,7 @@ impl App {
             return;
         }
         let Some((anchor, _line_kind)) = self.build_anchor_at_cursor(prefer_left) else {
-            self.status_message = Some("No file selected to explain.".into());
+            self.show_status("No file selected to explain.".into());
             return;
         };
         let tid = store::add_thread(
@@ -6371,7 +6343,7 @@ impl App {
         );
         self.clear_selection();
         if let Err(e) = self.save_review() {
-            self.status_message = Some(format!("Failed to save explain thread: {e}"));
+            self.show_status(format!("Failed to save explain thread: {e}"));
             return;
         }
         self.dispatch_thread_ids(vec![tid], true);
@@ -6468,32 +6440,26 @@ impl App {
 
     fn resolve_active_thread(&mut self) {
         let Some(tid) = self.thread_at_cursor().map(|t| t.id.as_str().to_string()) else {
-            self.status_message = Some("No thread at cursor to resolve.".into());
+            self.show_status("No thread at cursor to resolve.".into());
             return;
         };
-        match store::resolve_thread(&mut self.state, &tid) {
-            Ok(()) => match self.save_review() {
-                Ok(()) => self.status_message = Some(format!("Resolved {tid}.")),
-                Err(e) => self.status_message = Some(format!("Failed to save resolve: {e}")),
-            },
-            Err(e) => self.status_message = Some(format!("Failed to resolve {tid}: {e}")),
-        }
+        self.resolve_inline_thread(&tid);
     }
 
     fn apply_active_suggestion(&mut self) {
         let Some(thread) = self.thread_at_cursor().cloned() else {
-            self.status_message = Some("No thread at cursor.".into());
+            self.show_status("No thread at cursor.".into());
             return;
         };
         if thread.intent != ThreadIntent::Suggestion || thread.suggestion.is_none() {
-            self.status_message = Some(format!(
+            self.show_status(format!(
                 "Thread {} has no local suggestion replacement to apply.",
                 thread.id
             ));
             return;
         }
         if let Err(e) = store::apply_suggestion_to_file(&self.repo.root, &thread) {
-            self.status_message = Some(format!("Failed to apply suggestion {}: {e}", thread.id));
+            self.show_status(format!("Failed to apply suggestion {}: {e}", thread.id));
             return;
         }
         if let Some(t) = self.state.threads.iter_mut().find(|t| t.id == thread.id) {
@@ -6501,11 +6467,11 @@ impl App {
             t.drift = Some(LineDrift::AppliedLocally);
         }
         if let Err(e) = self.save_review() {
-            self.status_message = Some(format!("Applied file change, but failed saving state: {e}"));
+            self.show_status(format!("Applied file change, but failed saving state: {e}"));
             return;
         }
         self.reload_all(false);
-        self.status_message = Some(format!(
+        self.show_status(format!(
             "Applied suggestion {} locally and marked resolved.",
             thread.id
         ));
@@ -6513,7 +6479,7 @@ impl App {
 
     fn open_reopen_composer(&mut self) {
         let Some(thread) = self.thread_at_cursor() else {
-            self.status_message = Some("No thread at cursor to reopen.".into());
+            self.show_status("No thread at cursor to reopen.".into());
             return;
         };
         if !matches!(
@@ -6523,7 +6489,7 @@ impl App {
                 | ThreadStatus::NeedsHuman
                 | ThreadStatus::Resolved
         ) {
-            self.status_message = Some(format!(
+            self.show_status(format!(
                 "Thread {} is `{}` — only addressed/explained/needs_human threads can be reopened.",
                 thread.id,
                 thread.status.label()
@@ -6533,68 +6499,41 @@ impl App {
         self.composer = Some(ComposerState::reopen(thread.id.as_str().to_string()));
     }
 
-    fn resolve_agent_block(&mut self) -> Option<String> {
-        if let Some(id) = self.state.rex.agent_block_id.clone() {
-            return Some(id);
+    fn preview_or_submit_paste(&mut self) {
+        if self.pending_send_count() > 0 {
+            self.open_preview();
+        } else if let Some(pending) = self.pending_paste_submit.clone() {
+            self.submit_pending_paste(pending);
         }
-        let rex = self.rex.as_ref()?;
-        let panes = rex.list_agent_panes().ok()?;
-        let self_block = rex.current_block.as_deref();
-        let chosen = panes
-            .iter()
-            .find(|p| {
-                Some(p.block_id.as_str()) != self_block
-                    && p.cwd
-                        .as_deref()
-                        .is_some_and(|c| Path::new(c).starts_with(&self.state.repo_root))
-            })?;
-        self.state.rex.agent_block_id = Some(chosen.block_id.clone());
-        self.linked_agent_label = Some(chosen.display_name());
-        let _ = self.save_review();
-        Some(chosen.block_id.clone())
     }
 
     fn dispatch_pending_threads(&mut self, submit: bool) {
-        let pending_ids: Vec<ThreadId> = self
-            .state
-            .threads
-            .iter()
-            .filter(|t| t.status.is_pending_send())
-            .map(|t| t.id.clone())
-            .collect();
-        if pending_ids.is_empty() {
-            if let Some(pending) = self.pending_paste_submit.clone() {
-                if submit {
-                    self.submit_pending_paste(pending);
-                } else {
-                    self.status_message = Some(format!(
-                        "Already pasted {} thread(s) to agent ({}) — press Shift+S to submit, or Enter in agent pane.",
-                        pending.thread_ids.len(),
-                        pending.block_id
-                    ));
-                }
-                return;
+        if let Some(pending) = self.pending_paste_submit.clone()
+            && (self.pending_send_count() == 0 || (submit && self.selected_drafts().next().is_none()))
+        {
+            if submit {
+                self.submit_pending_paste(pending);
+            } else {
+                self.show_status(format!("Already pasted {} thread(s) to agent ({}) — press Shift+S to submit.",
+                    pending.thread_ids.len(), pending.block_id));
             }
-            self.status_message = Some("No draft or reopened threads to dispatch.".into());
             return;
         }
-        self.dispatch_thread_ids(pending_ids, submit);
+        self.open_preview();
     }
 
     fn submit_pending_paste(&mut self, pending: PendingPasteSubmit) {
         let Some(rex) = self.rex.as_ref() else {
             self.pending_paste_submit = None;
-            self.status_message = Some("No Rex connection to submit pasted prompt.".into());
+            self.show_status("No Rex connection to submit pasted prompt.".into());
             return;
         };
 
-        if matches!(
-            rex.agent_status(&pending.block_id),
-            Ok(AgentActivity::Working | AgentActivity::Blocked)
-        ) {
+        if self.state.rex.agent_block_id.as_ref() != Some(&pending.block_id)
+            || !matches!(rex.agent_status(&pending.block_id), Ok(AgentActivity::Idle | AgentActivity::Done)) {
             self.pending_paste_submit = None;
-            self.status_message = Some(format!(
-                "Agent ({}) is already running; pasted prompt was not re-submitted.",
+            self.show_status(format!(
+                "Cannot verify idle agent ({}). Pasted prompt was not re-submitted.",
                 pending.block_id
             ));
             return;
@@ -6604,20 +6543,20 @@ impl App {
         match rex.inspect_pasted_prompt(&pending.block_id, &pending.review_id, &id_strs) {
             PastedPromptCheck::EmptyOrSubmitted => {
                 self.pending_paste_submit = None;
-                self.status_message = Some(format!(
+                self.show_status(format!(
                     "Pasted prompt was already submitted or cleared in agent ({}).",
                     pending.block_id
                 ));
             }
             PastedPromptCheck::DifferentDraftPresent => {
                 self.pending_paste_submit = None;
-                self.status_message = Some(format!(
+                self.show_status(format!(
                     "Agent ({}) input box changed; kept unsent draft without auto-submitting.",
                     pending.block_id
                 ));
             }
             PastedPromptCheck::Unavailable => {
-                self.status_message = Some(format!(
+                self.show_status(format!(
                     "Could not verify agent ({}) input box; press Enter in agent pane to submit.",
                     pending.block_id
                 ));
@@ -6626,14 +6565,14 @@ impl App {
                 match rex.submit_block_input(&pending.block_id) {
                     Ok(()) => {
                         self.pending_paste_submit = None;
-                        self.status_message = Some(format!(
+                        self.show_status(format!(
                             "Submitted {} pasted thread(s) to agent ({}).",
                             pending.thread_ids.len(),
                             pending.block_id
                         ));
                     }
                     Err(e) => {
-                        self.status_message = Some(format!(
+                        self.show_status(format!(
                             "Failed to submit pasted prompt in agent ({}): {e}",
                             pending.block_id
                         ));
@@ -6643,158 +6582,9 @@ impl App {
         }
     }
 
-    fn dispatch_thread_ids(&mut self, pending_ids: Vec<ThreadId>, submit: bool) {
-        if self.agent_disabled() || pending_ids.is_empty() {
-            return;
-        }
-
-        if let Ok(ref_id) = vcs::capture_snapshot(&self.repo) {
-            self.record_round(ref_id, &pending_ids);
-        }
-        self.state.round += 1;
-
-        let pending_refs: Vec<&ReviewThread> = self
-            .state
-            .threads
-            .iter()
-            .filter(|t| pending_ids.contains(&t.id))
-            .collect();
-        let prompt = agent::build_dispatch_prompt(&self.state, &pending_refs, DispatchMode::Auto);
-        let count = pending_ids.len();
-
-        let agent_block = self.resolve_agent_block();
-        if let (Some(store), Some(rex), Some(block_id)) =
-            (&self.store, self.rex.as_ref(), agent_block)
-        {
-            let review_block = self.review_block_id().map(str::to_string);
-            let agent_busy = matches!(
-                rex.agent_status(&block_id),
-                Ok(AgentActivity::Working | AgentActivity::Blocked)
-            );
-            let has_draft = !agent_busy && rex.has_unsent_input_draft(&block_id);
-
-            if agent_busy || has_draft {
-                store::mark_threads_queued(&mut self.state, &pending_ids, submit);
-                let _ = self.save_review();
-                if let Some(ref rev_blk) = review_block {
-                    let _ = rex.ensure_watcher_running(
-                        &block_id,
-                        rev_blk,
-                        self.state.id.as_str(),
-                        &self.state.repo_root,
-                    );
-                }
-                self.status_message = Some(if has_draft {
-                    if self
-                        .pending_paste_submit
-                        .as_ref()
-                        .is_some_and(|p| p.block_id == block_id)
-                    {
-                        format!(
-                            "Agent input box still has pasted prompt — queued {count} new thread(s); submit in agent pane first."
-                        )
-                    } else {
-                        format!(
-                            "Agent input box has an unsent draft — queued {count} thread(s) until clear."
-                        )
-                    }
-                } else {
-                    format!("Agent busy — queued {count} thread(s) until idle")
-                });
-                return;
-            }
-
-            // Atomically claim the threads under store lock before sending so a background
-            // watcher cannot race and duplicate-send the same thread(s).
-            let claimed_ids: Vec<ThreadId> = match store.mutate(self.state.id.as_str(), |st| {
-                let mut claimed = Vec::new();
-                for t in &mut st.threads {
-                    if pending_ids.contains(&t.id)
-                        && (t.status.is_pending_send() || t.status == ThreadStatus::Queued)
-                    {
-                        t.status = ThreadStatus::Sent;
-                        t.auto_submit = false;
-                        claimed.push(t.id.clone());
-                    }
-                }
-                st.round = self.state.round;
-                st.snapshots = self.state.snapshots.clone();
-                Ok(claimed)
-            }) {
-                Ok(ids) => ids,
-                Err(_) => pending_ids.clone(),
-            };
-
-            if claimed_ids.is_empty() {
-                self.status_message =
-                    Some("Thread(s) already dispatched by background watcher.".into());
-                return;
-            }
-
-            let claimed_refs: Vec<&ReviewThread> = self
-                .state
-                .threads
-                .iter()
-                .filter(|t| claimed_ids.contains(&t.id))
-                .collect();
-            let claimed_prompt =
-                agent::build_dispatch_prompt(&self.state, &claimed_refs, DispatchMode::Auto);
-            let claimed_count = claimed_ids.len();
-
-            if let Err(e) = rex.send_to_block(&block_id, &claimed_prompt, submit) {
-                store::mark_threads_queued(&mut self.state, &claimed_ids, submit);
-                let _ = self.save_review();
-                self.status_message = Some(format!("Failed to send to Rex pane (queued): {e}"));
-                return;
-            }
-            store::mark_threads_sent(&mut self.state, &claimed_ids, false);
-            let _ = self.save_review();
-            if let Some(ref rev_blk) = review_block {
-                let _ = rex.ensure_watcher_running(
-                    &block_id,
-                    rev_blk,
-                    self.state.id.as_str(),
-                    &self.state.repo_root,
-                );
-            }
-            if submit {
-                self.pending_paste_submit = None;
-            } else {
-                self.pending_paste_submit = Some(PendingPasteSubmit {
-                    block_id: block_id.clone(),
-                    thread_ids: claimed_ids.clone(),
-                    review_id: self.state.id.as_str().to_string(),
-                });
-            }
-            self.status_message = Some(if submit {
-                format!("Sent & submitted {claimed_count} thread(s) to agent ({block_id}).")
-            } else {
-                format!(
-                    "Pasted {claimed_count} thread(s) to agent ({block_id}) — press Shift+S to submit, or Enter in agent pane."
-                )
-            });
-            return;
-        }
-
-        match RexClient::copy_to_clipboard(&prompt) {
-            Ok(()) => {
-                store::mark_threads_sent(&mut self.state, &pending_ids, false);
-                let _ = self.save_review();
-                self.status_message = Some(format!(
-                    "No Rex agent pane — copied {count} thread(s) prompt to clipboard."
-                ));
-            }
-            Err(e) => {
-                self.status_message = Some(format!(
-                    "Clipboard copy failed, drafts kept: {e}"
-                ));
-            }
-        }
-    }
-
     fn sync_viewer_active_file(&mut self) {
         let Some(file) = self.active_file() else {
-            self.status_message = Some("No active file to open in Rex viewer.".into());
+            self.show_status("No active file to open in Rex viewer.".into());
             return;
         };
         let file_path = file.path.clone();
@@ -6802,8 +6592,7 @@ impl App {
         let abs_str = abs.to_string_lossy().into_owned();
 
         let Some(rex) = self.rex.as_ref() else {
-            self.status_message =
-                Some("Rex CLI not detected — cannot open Rex file viewer.".into());
+            self.show_status("Rex CLI not detected — cannot open Rex file viewer.".into());
             return;
         };
 
@@ -6816,24 +6605,23 @@ impl App {
                 Ok(viewer_id) => {
                     self.state.rex.viewer_block_id = Some(viewer_id);
                     let _ = self.save_review();
-                    self.status_message =
-                        Some(format!("Synced `{file_path}` to Rex viewer (auto-sync active)."));
+                    self.show_status(format!("Synced `{file_path}` to Rex viewer (auto-sync active)."));
                 }
                 Err(e) => {
-                    self.status_message = Some(format!("Failed opening/syncing Rex viewer: {e}"));
+                    self.show_status(format!("Failed opening/syncing Rex viewer: {e}"));
                 }
             }
         } else if let Some(viewer_id) = self.state.rex.viewer_block_id.as_deref() {
             match rex.sync_viewer(viewer_id, &abs_str) {
                 Ok(()) => {
-                    self.status_message = Some(format!("Synced `{file_path}` to Rex viewer."));
+                    self.show_status(format!("Synced `{file_path}` to Rex viewer."));
                 }
                 Err(e) => {
-                    self.status_message = Some(format!("Failed syncing Rex viewer: {e}"));
+                    self.show_status(format!("Failed syncing Rex viewer: {e}"));
                 }
             }
         } else {
-            self.status_message = Some(
+            self.show_status(
                 "No Rex review block detected (REX_BLOCK unset) — cannot create viewer split."
                     .into(),
             );
@@ -6864,7 +6652,7 @@ impl App {
                 self.diff_snapshots.push(files);
                 self.pending_editor_launch = Some(request);
             }
-            Err(err) => self.status_message = Some(format!("Cannot open diff: {err}")),
+            Err(err) => self.show_status(format!("Cannot open diff: {err}")),
         }
     }
 
@@ -6879,12 +6667,12 @@ impl App {
                 Some(RailEntry::Folder { .. })
             )
         {
-            self.status_message = Some("Folder selected — move to a file to open in $EDITOR.".into());
+            self.show_status("Folder selected — move to a file to open in $EDITOR.".into());
             return;
         }
 
         let Some(file) = self.active_file().cloned() else {
-            self.status_message = Some("No file selected to open in $EDITOR.".into());
+            self.show_status("No file selected to open in $EDITOR.".into());
             return;
         };
 
@@ -6902,7 +6690,7 @@ impl App {
                 self.pending_editor_launch = Some(req);
             }
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.show_status(err.to_string());
             }
         }
     }
@@ -7063,7 +6851,7 @@ impl App {
         self.state.scope = self.state.scope.next(has_interdiff);
         let _ = self.save_review();
         self.reload_all(false);
-        self.status_message = Some(format!("Diff scope: {}", self.scope_pill_label()));
+        self.show_status(format!("Diff scope: {}", self.scope_pill_label()));
     }
 
     pub fn disk_shared_state_differs(&self) -> bool {
@@ -7117,6 +6905,7 @@ impl App {
         if let Some(store) = &self.store
             && let Ok(fresh_state) = store.load_by_id(self.state.id.as_str())
         {
+            self.reconcile_batch(&fresh_state);
             self.state.name = fresh_state.name;
             self.state.status = fresh_state.status;
             self.state.threads = fresh_state.threads;
@@ -7129,9 +6918,7 @@ impl App {
             self.state.round = fresh_state.round;
             self.state.snapshots = fresh_state.snapshots;
             self.state.updated_at = fresh_state.updated_at;
-            if fresh_state.rex.agent_block_id.is_some() {
-                self.state.rex.agent_block_id = fresh_state.rex.agent_block_id;
-            }
+            self.state.rex.agent_block_id = fresh_state.rex.agent_block_id;
             if fresh_state.rex.viewer_block_id.is_some() {
                 self.state.rex.viewer_block_id = fresh_state.rex.viewer_block_id;
             }
@@ -7177,7 +6964,7 @@ impl App {
                 self.pending_hashes = view.pending_hashes;
             }
             Err(e) => {
-                self.status_message = Some(format!("Diff reload error: {e}"));
+                self.show_status(format!("Diff reload error: {e}"));
                 return;
             }
         }
@@ -7247,6 +7034,12 @@ impl App {
         } else if self.active_file_idx >= self.diffs.len() {
             self.active_file_idx = 0;
         }
+        if self.nav.hide_tests && self.active_file().is_none()
+            && let Some(idx) = self.diffs.iter().position(|f| !f.muted && self.passes_filters(f))
+        {
+            self.active_file_idx = idx;
+            self.nav.revealed_test = None;
+        }
         self.sync_rail_to_active_file();
         self.ensure_active_file_cached();
 
@@ -7313,11 +7106,11 @@ impl App {
         }
 
         if harvested > 0 {
-            self.status_message = Some(format!(
+            self.show_status(format!(
                 "Reloaded diffs & harvested {harvested} fallback reply(ies)."
             ));
         } else if harvest_replies {
-            self.status_message = Some("Reloaded diffs and review state.".into());
+            self.show_status("Reloaded diffs and review state.".into());
         }
     }
 }
@@ -7771,11 +7564,12 @@ fn find_containing_symbol(file: &FileDiff, line: u32) -> Option<&SymbolNode> {
 
 const INSTANT_EXPLAIN_PROMPT: &str = "Explain this code concisely without editing files.";
 
-fn push_symbol_thread_rows(rows: &mut Vec<SymbolTreeRow>, sym_idx: usize, thread: &ReviewThread) {
+fn push_symbol_thread_rows(inline: &inline_threads::InlineThreads, rows: &mut Vec<SymbolTreeRow>, sym_idx: usize, thread: &ReviewThread) {
     rows.push(SymbolTreeRow::ThreadHeader {
         sym_idx,
         thread_id: thread.id.as_str().to_string(),
     });
+    if inline.folded(thread) { return; }
     let is_instant_explain =
         thread.intent == ThreadIntent::Explain && thread.body.trim() == INSTANT_EXPLAIN_PROMPT;
     if is_instant_explain && thread.replies.is_empty() {
@@ -7820,10 +7614,11 @@ fn push_symbol_thread_rows(rows: &mut Vec<SymbolTreeRow>, sym_idx: usize, thread
     }
 }
 
-fn push_thread_rows(rows: &mut Vec<DiffRow>, thread: &ReviewThread) {
+fn push_thread_rows(inline: &inline_threads::InlineThreads, rows: &mut Vec<DiffRow>, thread: &ReviewThread) {
     rows.push(DiffRow::ThreadHeader {
         thread_id: thread.id.as_str().to_string(),
     });
+    if inline.folded(thread) { return; }
     let is_instant_explain =
         thread.intent == ThreadIntent::Explain && thread.body.trim() == INSTANT_EXPLAIN_PROMPT;
     if is_instant_explain && thread.replies.is_empty() {
@@ -8132,7 +7927,7 @@ fn run_editor_request(
     match req.launch_mode {
         LaunchMode::DetachedGui => {
             let outcome = editor::execute_editor_launch(&req);
-            app.status_message = Some(editor::format_outcome_status(&req, &outcome));
+            app.show_status(editor::format_outcome_status(&req, &outcome));
         }
         LaunchMode::BlockingTerminal => {
             let outcome = {
@@ -8149,7 +7944,7 @@ fn run_editor_request(
                 while rx.try_recv().is_ok() {}
             }
             app.reload_all(false);
-            app.status_message = Some(editor::format_outcome_status(&req, &outcome));
+            app.show_status(editor::format_outcome_status(&req, &outcome));
         }
     }
 }
@@ -8168,6 +7963,9 @@ fn prepare_app(
         state_dirty = true;
     }
     if let Some(agent_block) = launch.agent_block.clone() {
+        anyhow::ensure!(state.rex.agent_block_id.as_ref() == Some(&agent_block)
+            || !state.threads.iter().any(|t| t.status == ThreadStatus::Queued),
+            "Queued feedback belongs to another agent. Reopen without --agent-block.");
         state.rex.agent_block_id = Some(agent_block);
         state_dirty = true;
     }
@@ -8208,7 +8006,7 @@ fn prepare_app(
     let (init_cols, _) = crossterm::terminal::size().unwrap_or((100, 30));
     let mut app = App::from_view(repo, store, state, diffs, rex, init_cols, &launch);
     if let Some(msg) = fallback_notice {
-        app.status_message = Some(msg);
+        app.show_status(msg);
     }
 
     Ok(app)
@@ -8240,6 +8038,13 @@ pub fn run_tui(
         .context("failed to enter alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).context("failed to initialize ratatui terminal")?;
+
+    #[cfg(unix)]
+    let actions = actions::Listener::start();
+    #[cfg(not(unix))]
+    let listening = false;
+    #[cfg(unix)]
+    let listening = actions.is_some();
 
     let mut last_osc7501 = String::new();
     let mut composer_cursor = false;
@@ -8337,10 +8142,24 @@ pub fn run_tui(
                 if app.poll_repo_search() || app.poll_pr() {
                     break;
                 }
-                if (watcher_rx.is_some() || app.repo_search_running() || app.pr.loading()
-                    || app.rounds.as_ref().is_some_and(rounds::Panel::loading))
-                    && !event::poll(Duration::from_millis(120))?
-                {
+                #[cfg(unix)]
+                if actions.as_ref().is_some_and(|listener| listener.poll(&mut app)) {
+                    break;
+                }
+                let now = Instant::now();
+                if app.expire_status(now) {
+                    break;
+                }
+                let polling = listening || watcher_rx.is_some() || app.repo_search_running()
+                    || app.pr.loading() || app.rounds.as_ref().is_some_and(rounds::Panel::loading);
+                let timeout = app.status_deadline.map(|deadline| deadline.saturating_duration_since(now));
+                let wait = if polling {
+                    let interval = Duration::from_millis(120);
+                    Some(timeout.map_or(interval, |t| t.min(interval)))
+                } else {
+                    timeout
+                };
+                if let Some(wait) = wait && !event::poll(wait)? {
                     continue;
                 }
                 match event::read()? {
@@ -8365,7 +8184,7 @@ pub fn run_tui(
                         last_viewer_file = None;
                         last_resume_file = None;
                     }
-                    Err(err) => app.status_message = Some(format!("Cannot switch checkout: {err}")),
+                    Err(err) => app.show_status(format!("Cannot switch checkout: {err}")),
                 }
                 continue;
             }

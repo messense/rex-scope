@@ -34,6 +34,13 @@ struct Cli {
 enum Commands {
     /// Launch the interactive Ratatui review TUI (default when no subcommand is given)
     View(ViewArgs),
+    /// Run a local Rex action in the specified live Scope block
+    Action {
+        #[arg(long)]
+        block: String,
+        #[arg(value_enum)]
+        action: tui::actions::Action,
+    },
     /// Create, inspect and manage saved reviews
     Review {
         #[command(subcommand)]
@@ -440,7 +447,11 @@ fn build_pick_items(diffs: &[FileDiff], repo_files: &[String]) -> Vec<PickItem> 
             file: file.path.clone(),
             symbol: None,
             title: file.path.clone(),
-            subtitle: format!("{} · {} changed symbols", file.status.code(), file.changed_symbol_count()),
+            subtitle: format!(
+                "{} · {} changed symbols",
+                file.status.code(),
+                file.changed_symbol_count()
+            ),
             added: file.added,
             deleted: file.deleted,
             detail: format!("+{} -{}", file.added, file.deleted),
@@ -967,7 +978,10 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
             submit,
         } => {
             let (_repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
-            let has_queued = state.threads.iter().any(|t| t.status == ThreadStatus::Queued);
+            let has_queued = state
+                .threads
+                .iter()
+                .any(|t| t.status == ThreadStatus::Queued);
             if !has_queued {
                 return Ok(());
             }
@@ -1092,8 +1106,8 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
 
             let captured = rex_client.capture_block(&block_id, 250)?;
             let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
-            let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)
-                .unwrap_or_default();
+            let diffs =
+                vcs::load_diffs(&repo, state.scope, state.active_ref(), snap).unwrap_or_default();
 
             let applied = store.mutate(state.id.as_str(), |st| {
                 let count = tui::apply_harvested_replies(st, &diffs, &captured);
@@ -1108,7 +1122,9 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
             let rex_client = rex::detect();
             let linked_id = state.rex.agent_block_id.as_deref();
             let linked_activity = match (&rex_client, linked_id) {
-                (Some(client), Some(id)) => client.agent_status(id).unwrap_or(AgentActivity::Unknown),
+                (Some(client), Some(id)) => {
+                    client.agent_status(id).unwrap_or(AgentActivity::Unknown)
+                }
                 _ => AgentActivity::Unknown,
             };
             let detected_panes = rex_client
@@ -1203,10 +1219,14 @@ fn cmd_brief(args: BriefArgs) -> Result<()> {
     }
     let steps = if let Some(path) = args.walkthrough {
         let input = fs::read(&path).with_context(|| format!("Cannot read {}", path.display()))?;
-        let steps: Vec<BriefStep> = serde_json::from_slice(&input).context("Invalid walkthrough JSON")?;
+        let steps: Vec<BriefStep> =
+            serde_json::from_slice(&input).context("Invalid walkthrough JSON")?;
         for step in &steps {
-            if step.file.trim().is_empty() || step.note.trim().is_empty()
-                || !Path::new(&step.file).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+            if step.file.trim().is_empty()
+                || step.note.trim().is_empty()
+                || !Path::new(&step.file)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
             {
                 bail!("Walkthrough steps require a repository-relative file and a note");
             }
@@ -1357,6 +1377,10 @@ fn main() -> Result<()> {
     match cli.command {
         None => cmd_view(ViewArgs::default()),
         Some(Commands::View(args)) => cmd_view(args),
+        Some(Commands::Action { block, action }) => {
+            println!("{}", tui::actions::request(&block, action)?);
+            Ok(())
+        }
         Some(Commands::Review { command }) => cmd_review(command),
         Some(Commands::Pick(args)) => cmd_pick(args),
         Some(Commands::Repos(args)) => cmd_repos(args),
@@ -1436,8 +1460,16 @@ mod tests {
 
         // Agent must not be able to pass `--status resolved`
         assert!(
-            Cli::try_parse_from(["rex-scope", "reply", "T1", "--status", "resolved", "-m", "nope"])
-                .is_err()
+            Cli::try_parse_from([
+                "rex-scope",
+                "reply",
+                "T1",
+                "--status",
+                "resolved",
+                "-m",
+                "nope"
+            ])
+            .is_err()
         );
 
         let brief = Cli::try_parse_from([

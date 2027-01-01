@@ -1,13 +1,8 @@
 //! Compare a request snapshot to the checkout without changing the open review's scope.
+use super::render::popup::Popup;
 use super::*;
 use crate::model::RoundBaseline;
-use ratatui::{
-    Frame,
-    layout::Margin,
-    style::{Modifier, Style},
-    text::Line,
-    widgets::{Block, Padding, Paragraph},
-};
+use ratatui::{Frame, style::Style, text::Line, widgets::Paragraph};
 
 enum Item {
     Thread(ThreadId),
@@ -164,6 +159,9 @@ impl Report {
                 Item::Symbol { file, name, .. } => (&self.files[*file], Some(name.as_str()), None),
                 Item::File(i) => (&self.files[*i], None, None),
             };
+        if matches!(item, Item::Thread(_)) && width >= 60 {
+            add("", theme.text);
+        }
         let sym = symbol.and_then(|id| file.symbols.iter().find(|s| s.id == id));
         let mut hunks: Vec<_> = file
             .hunks
@@ -256,32 +254,23 @@ impl Panel {
 
     pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App) {
         let theme = &app.theme;
-        let modal = area.inner(Margin::new(1, 1));
-        let mut map = app.hit_map.borrow_mut();
-        map.overlay_modal_area = Some(modal);
-        let hint = if self.detail.is_some() {
-            " j/k scroll  t jump  Esc back "
-        } else if modal.width < 61 {
-            " Enter view  t jump  [ ]  r  Esc "
+        let popup = Popup::new(area, 108);
+        let width = popup.capacity().width as usize;
+        let title = format!("Round {} → checkout", self.number);
+        let hint = if width < 60 {
+            "Enter view  t jump  [ ]  r  Esc"
         } else {
-            " Enter view  t jump  [ ] round  r refresh  Esc close "
+            "Enter view  t jump  [ ] round  r refresh  Esc close"
         };
-        let block = Block::bordered()
-            .title(Line::styled(
-                format!(" Round {} → checkout ", self.number),
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .title_bottom(Line::styled(hint, Style::default().fg(theme.text_dim)))
-            .border_style(Style::default().fg(theme.border_active))
-            .padding(Padding::horizontal(1))
-            .style(render::modal_block_style(theme));
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
-        let width = inner.width as usize;
-        let height = inner.height as usize;
         if let Some((rows, offset)) = &self.detail {
+            let inner = popup.draw(
+                frame,
+                app,
+                &title,
+                "j/k scroll  t jump  Esc back",
+                rows.len(),
+            );
+            let height = inner.height as usize;
             let start = (*offset).min(rows.len().saturating_sub(height));
             frame.render_widget(
                 Paragraph::new(
@@ -297,14 +286,14 @@ impl Panel {
         }
         let report = match &self.state {
             State::Loading(_) => {
+                let inner = popup.draw(frame, app, &title, "Esc close", 1);
                 frame.render_widget(Paragraph::new("Comparing changes…"), inner);
                 return;
             }
             State::Failed(error) => {
-                frame.render_widget(
-                    Paragraph::new(render::wrap_display_text(error, width, width).join("\n")),
-                    inner,
-                );
+                let lines = render::wrap_display_text(error, width, width);
+                let inner = popup.draw(frame, app, &title, hint, lines.len());
+                frame.render_widget(Paragraph::new(lines.join("\n")), inner);
                 return;
             }
             State::Ready(report) => report,
@@ -338,10 +327,15 @@ impl Panel {
                 Style::default().fg(theme.text_dim),
             ));
         }
+        if popup.capacity().height >= 12 {
+            rows.push(Line::default());
+        }
         if report.items.is_empty() {
             rows.push(Line::raw("No changes since this round."));
         }
-        let visible = height.saturating_sub(rows.len());
+        let inner = popup.draw(frame, app, &title, hint, rows.len() + report.items.len());
+        let mut map = app.hit_map.borrow_mut();
+        let visible = (inner.height as usize).saturating_sub(rows.len());
         let start = render::compute_scroll(self.selected, report.items.len(), visible);
         for (idx, item) in report.items.iter().enumerate().skip(start).take(visible) {
             map.push(
@@ -376,8 +370,7 @@ impl App {
 
     pub(super) fn show_round(&mut self, index: usize) {
         let Some(snap) = self.state.snapshots.get(index).cloned() else {
-            self.status_message =
-                Some("No round snapshot yet. Send a review to capture one.".into());
+            self.show_status("No round snapshot yet. Send a review to capture one.".into());
             return;
         };
         let ids = match &snap.baseline {
@@ -390,7 +383,7 @@ impl App {
                 .map(|t| t.id.clone())
                 .collect(),
         };
-        self.status_message = None;
+        self.clear_status();
         let (tx, rx) = mpsc::channel();
         self.rounds = Some(Panel {
             index,
@@ -407,7 +400,7 @@ impl App {
             })
         {
             self.rounds = None;
-            self.status_message = Some(format!("Cannot start comparison: {e}"));
+            self.show_status(format!("Cannot start comparison: {e}"));
         }
     }
 
@@ -419,7 +412,8 @@ impl App {
         let Some(item) = report.items.get(panel.selected) else {
             return;
         };
-        let lines = report.detail(item, self, usize::from(width.saturating_sub(6)));
+        let inner_width = Popup::new(Rect::new(0, 0, width, 0), 108).capacity().width;
+        let lines = report.detail(item, self, usize::from(inner_width));
         let offset = panel.detail.as_ref().map_or(0, |(_, s)| *s);
         self.rounds.as_mut().unwrap().detail = Some((lines, offset));
     }
@@ -428,11 +422,7 @@ impl App {
         let Some(panel) = &mut self.rounds else {
             return;
         };
-        let page = self
-            .hit_map
-            .borrow()
-            .overlay_modal_area
-            .map_or(10, |r| r.height.saturating_sub(2) as usize);
+        let page = self.hit_map.borrow().popup_height.max(1);
         match key {
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('q') => {
                 if panel.detail.take().is_none() {

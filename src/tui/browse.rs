@@ -121,7 +121,7 @@ impl App {
                     .rebuild(&files, reveal);
                 self.repo_files_cache = Some(files);
             }
-            Err(e) => self.status_message = Some(format!("Cannot list worktree files: {e}")),
+            Err(e) => self.show_status(format!("Cannot list worktree files: {e}")),
         }
     }
 
@@ -189,7 +189,7 @@ impl App {
                 }
             }
             KeyCode::Char(' ') | KeyCode::Char('V') => {
-                self.status_message = Some("Press 4 to mark files reviewed in Changes.".into());
+                self.show_status("Press 4 to mark files reviewed in Changes.".into());
             }
             KeyCode::Esc => self.focus = Focus::Main,
             _ => return false,

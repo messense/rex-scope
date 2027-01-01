@@ -1,5 +1,11 @@
+mod batch;
+use super::status::{StatusSeverity, classify_status_severity};
 mod notes;
+mod threads;
+pub(super) mod popup;
+use popup::Popup;
 mod composer;
+mod footer;
 
 use super::display::{CodeRow, split_gutter, unified_gutter, wrap_spans};
 use crate::highlight::{self, StyledSpan, TokenKind};
@@ -109,33 +115,23 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         return;
     }
 
-    let status_visible = app.composer.is_none() && app.status_message.is_some();
-    let separate_status = status_visible && area.height >= 20;
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(if area.height >= 28 { 2 } else { 1 }),
+            Constraint::Length(if area.height >= 24 { 2 } else { 1 }),
             Constraint::Min(3),
-            Constraint::Length(u16::from(separate_status)),
             Constraint::Length(1),
         ])
         .split(area);
 
     draw_header(frame, root[0], app);
-    draw_body(frame, root[1], app, area.width);
+    let mut body = root[1];
+    if area.height >= 32 {
+        body.height -= 1;
+    }
+    draw_body(frame, body, app, area.width);
     app.highlight_drag(frame);
-    if let Some(message) = &app.status_message && status_visible {
-        draw_status(
-            frame,
-            if separate_status { root[2] } else { root[3] },
-            app,
-            message,
-            !separate_status,
-        );
-    }
-    if !status_visible || separate_status {
-        draw_footer(frame, root[3], app);
-    }
+    footer::draw(frame, root[2], app);
 
     if let Some(picker) = &app.checkout {
         picker.draw(frame, area, app);
@@ -155,9 +151,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
 
     match &app.overlay {
         Overlay::None => {}
-        Overlay::Preview { scroll, edit } => draw_preview(frame, area, app, *scroll, edit.as_deref()),
+        Overlay::Preview { scroll, edit } => batch::draw(frame, area, app, *scroll, edit.as_deref()),
         Overlay::PullRequest => super::pr::draw(frame, area, app),
-        Overlay::Threads { selected } => draw_threads_overlay(frame, area, app, *selected),
+        Overlay::Threads { selected, scroll } => threads::draw(frame, area, app, *selected, *scroll),
         Overlay::Help { scroll } => draw_help_overlay(frame, area, app, *scroll),
         Overlay::ScopeMenu { selected, commits } => {
             draw_scope_menu_overlay(frame, area, app, *selected, commits);
@@ -177,8 +173,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         Overlay::AgentPicker { selected, panes } => {
             draw_agent_picker_overlay(frame, area, app, *selected, panes);
         }
-        Overlay::LspHover { info, selected_ref } => {
-            draw_lsp_hover_overlay(frame, area, app, info, *selected_ref);
+        Overlay::LspHover { info, selected_ref, scroll } => {
+            draw_lsp_hover_overlay(frame, area, app, info, *selected_ref, *scroll);
         }
         Overlay::LspDefinitions {
             server_name,
@@ -324,18 +320,20 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             app,
             None,
         );
-        if app.store.is_some() && pending_drafts > 0 {
+        let remaining = usize::from(area.right().saturating_sub(x));
+        let draft_label = format!("[{pending_drafts} drafts · Preview]");
+        if app.store.is_some() && pending_drafts > 0 && remaining > draft_label.width() {
             push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
             push_header_span(
                 &mut spans,
                 &mut x,
                 area,
-                format!("[{pending_drafts} drafts · Send All]"),
+                draft_label,
                 chip_thread_style(t),
                 app,
                 Some(ClickTarget::SendAllPending),
             );
-        } else if app.pending_paste_submit.is_some() {
+        } else if pending_drafts == 0 && app.pending_paste_submit.is_some() && remaining > "[Submit pasted (S)]".len() {
             push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
             push_header_span(
                 &mut spans,
@@ -361,6 +359,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
+    let gap = if area.width >= 120 { "  " } else { " " };
     if area.width >= NARROW_WIDTH_THRESHOLD {
         let tabs = [ViewMode::SymbolTree, ViewMode::SymbolDiff, ViewMode::FullFileDiff];
         for (i, mode) in tabs.into_iter().enumerate() {
@@ -401,7 +400,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
     }
 
-    push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+    push_header_span(&mut spans, &mut x, area, gap.into(), bar_style, app, None);
 
     let (context_label, context_target) = match app.view_mode {
         ViewMode::SymbolTree => (
@@ -444,7 +443,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
 
     if app.has_focus_items() || app.focus_only {
-        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+        push_header_span(&mut spans, &mut x, area, gap.into(), bar_style, app, None);
         let pill_start = x;
         let all_st = if !app.focus_only {
             bar_style.fg(t.text).add_modifier(Modifier::BOLD)
@@ -469,7 +468,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     if app.history.has_back() {
-        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+        push_header_span(&mut spans, &mut x, area, gap.into(), bar_style, app, None);
         push_header_span(
             &mut spans,
             &mut x,
@@ -481,7 +480,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
     }
 
-    push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+    push_header_span(&mut spans, &mut x, area, gap.into(), bar_style, app, None);
 
     let focus_label = match app.focus {
         Focus::FileRail => "● Files",
@@ -523,9 +522,9 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if app.store.is_some() && pending_drafts > 0 {
         push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
         let label = if pending_drafts == 1 {
-            "[1 draft · Send All]".to_string()
+            "[1 draft · Preview]".to_string()
         } else {
-            format!("[{pending_drafts} drafts · Send All]")
+            format!("[{pending_drafts} drafts · Preview]")
         };
         push_header_span(
             &mut spans,
@@ -643,7 +642,7 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(t.text_dim)
         })
         .borders(Borders::RIGHT)
-        .padding(Padding::left(1))
+        .padding(Padding::new(1, 0, u16::from(area.height >= 22), 0))
         .border_style(border_style)
         .style(Style::default().fg(t.text).bg(t.canvas_bg));
 
@@ -652,7 +651,7 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let entries = app.rail_entries();
     if entries.is_empty() {
-        let msg = if app.nav.filtered() {
+        let msg = if app.nav.hide_tests { " gt show tests" } else if app.nav.filtered() {
             " No matches · g/ paths"
         } else if app.focus_only {
             " No Focus files (I: all)"
@@ -743,7 +742,7 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     .saturating_sub(prefix_w + right_len + min_gap + 1)
                     .max(3);
                 let display_label = truncate_ellipsis(label, avail_label);
-                let used = prefix_w + display_label.chars().count() + right_len + 1;
+                let used = prefix_w + display_label.width() + right_len + 1;
                 let pad = total_w.saturating_sub(used).max(min_gap);
 
                 let mut spans = vec![
@@ -809,16 +808,19 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
                 let is_focus = salience == Some(ReviewSalience::Focus);
                 let focus_prefix_w = if is_focus { 2 } else { 0 };
+                let indent_w = indent.width();
+                let prefix_w = 5 + indent_w + focus_prefix_w;
+                // Keep the thread badge and a recognizable filename on narrow rails.
+                if prefix_w + name.width().min(8) + stat_parts_width(&stat_parts) + 2 > total_w {
+                    stat_parts.retain(|(label, _)| label.starts_with('['));
+                }
                 let right_len = stat_parts_width(&stat_parts);
                 let min_gap = usize::from(right_len > 0);
-                // Layout: " {indent}{rev_icon} {status} [★ ]{name}{pad}{stats} "
-                let indent_w = indent.chars().count();
-                let prefix_w = 1 + indent_w + 1 + 1 + 1 + 1 + focus_prefix_w;
                 let avail_name = total_w
                     .saturating_sub(prefix_w + right_len + min_gap + 1)
                     .max(3);
                 let display_name = truncate_ellipsis(name, avail_name);
-                let used = prefix_w + display_name.chars().count() + right_len + 1;
+                let used = prefix_w + display_name.width() + right_len + 1;
                 let pad = total_w.saturating_sub(used).max(min_gap);
 
                 // Register full file row click first, then specific checkmark column on top.
@@ -890,8 +892,18 @@ fn push_stat_spans(spans: &mut Vec<Span<'static>>, parts: Vec<(String, Style)>) 
 }
 
 fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
+    if app.nav.hide_tests && app.active_file().is_none() && !app.diffs.is_empty() {
+        frame.render_widget(Paragraph::new("No visible files · gt show tests").centered()
+            .style(Style::default().fg(app.theme.text_dim)),area);
+        return;
+    }
+    let area = if area.width >= 80 {
+        area.inner(ratatui::layout::Margin::new(1, 0))
+    } else {
+        area
+    };
     let brief_height = app.state.brief.as_ref().map_or(0, |brief| {
-        if app.composer.is_some() && area.height < 12 {
+        if area.height < 12 && (app.composer.is_some() || (app.guidance.visible && !app.brief_expanded)) {
             return 0;
         }
         if app.brief_expanded {
@@ -1309,11 +1321,17 @@ fn build_expanded_brief_lines(
 ) -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
     let mut lines = render_markdown_block(&brief.summary, inner_w, t, Style::default().fg(t.text));
     let mut step_ranges: Vec<(usize, usize, usize)> = Vec::new();
+    let section_gap = |lines: &mut Vec<Line<'static>>| {
+        if inner_w >= 80 && lines.last().is_some_and(|line| line.width() > 0) {
+            lines.push(Line::default());
+        }
+    };
 
     for (i, step) in brief.steps.iter().enumerate() {
         if let Some(group) = &step.group
             && (i == 0 || brief.steps[i - 1].group.as_ref() != Some(group))
         {
+            section_gap(&mut lines);
             lines.push(Line::styled(
                 truncate_ellipsis(group, inner_w),
                 Style::default().fg(t.text).add_modifier(Modifier::BOLD),
@@ -1348,6 +1366,7 @@ fn build_expanded_brief_lines(
     }
 
     if !brief.risks.is_empty() {
+        section_gap(&mut lines);
         lines.push(Line::from(Span::styled(
             " Risks:",
             Style::default()
@@ -1365,6 +1384,7 @@ fn build_expanded_brief_lines(
         }
     }
     if !brief.checks_run.is_empty() {
+        section_gap(&mut lines);
         lines.push(Line::from(Span::styled(
             " Checks:",
             Style::default()
@@ -1664,6 +1684,12 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
         inner
     };
 
+    // Leave a gap after the file heading and any focus banner, never between code rows.
+    let content_area = if content_area.height >= 18 && app.composer.is_none() {
+        Rect::new(content_area.x, content_area.y + 1, content_area.width, content_area.height - 1)
+    } else {
+        content_area
+    };
     match app.view_mode {
         ViewMode::SymbolTree => draw_symbol_tree(frame, content_area, app, focused),
         ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
@@ -1906,18 +1932,15 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     } else {
         visible_height.max(1)
     };
-    let mut row_heights: Vec<usize> = rows
-        .iter()
-        .map(|r| match r {
+    let mut row_heights = viewport_heights(&rows, cursor, visible_height, |r| match r {
             SymbolTreeRow::CodeLine { old_line, new_line, text, .. } => {
                 let gutter = unified_gutter(total_w, *old_line, *new_line) + 2;
-                app.display.height(text, total_w.saturating_sub(gutter), visible_height)
+                app.code_height(text, total_w.saturating_sub(gutter), visible_height)
             }
             _ => symbol_tree_row_visual_height(r, total_w),
-        })
-        .collect();
-    let mut notes = notes::Notes::prepare(app, &rows, 0, Some(cursor), tree_area, &mut row_heights);
-    let scroll = compute_visual_scroll(cursor, &row_heights, scroll_budget);
+        });
+    let mut notes = notes::Notes::prepare(app, &rows, 0, Some(cursor), tree_area);
+    let scroll = notes.scroll(cursor, &mut row_heights, scroll_budget);
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
@@ -2141,7 +2164,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     );
                 }
 
-                let chips = if app.composer.is_none() && !app.display.wrap && selected && focused && range_info.is_none() && total_w >= 82 {
+                let chips = if app.composer.is_none() && !app.wraps_code() && selected && focused && range_info.is_none() && total_w >= 82 {
                     Some((
                         ClickTarget::SymbolCodeLineComment { row_idx },
                         ClickTarget::SymbolCodeLineExplain { row_idx },
@@ -2414,19 +2437,16 @@ fn draw_diff_row_slice(
     } else {
         visible_height.max(1)
     };
-    let mut row_heights: Vec<usize> = rows
-        .iter()
-        .map(|r| match r {
+    let mut row_heights = viewport_heights(rows, cursor.unwrap_or(first) - first, visible_height, |r| match r {
             DiffRow::Line { old_line, new_line, text, .. } => {
                 let gutter = unified_gutter(total_w, *old_line, *new_line);
-                app.display.height(text, total_w.saturating_sub(gutter), visible_height)
+                app.code_height(text, total_w.saturating_sub(gutter), visible_height)
             }
             _ => diff_row_visual_height(r, total_w)
                 + usize::from(space_hunks && matches!(r, DiffRow::HunkHeader { .. })),
-        })
-        .collect();
-    let mut notes = notes::Notes::prepare(app, rows, first, cursor, area, &mut row_heights);
-    let scroll = cursor.map_or(0, |c| compute_visual_scroll(c - first, &row_heights, scroll_budget));
+        });
+    let mut notes = notes::Notes::prepare(app, rows, first, cursor, area);
+    let scroll = cursor.map_or(0, |c| notes.scroll(c - first, &mut row_heights, scroll_budget));
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
     let active_thread_id = cursor.and_then(|c| rows.get(c - first).and_then(|r| r.thread_id()));
 
@@ -2520,7 +2540,7 @@ fn draw_diff_row_slice(
                         },
                     );
                 }
-                let chips = if app.composer.is_none() && !app.display.wrap && record_hits && selected && focused && range_info.is_none() && total_w >= 82 {
+                let chips = if app.composer.is_none() && !app.wraps_code() && record_hits && selected && focused && range_info.is_none() && total_w >= 82 {
                     Some((
                         ClickTarget::DiffLineComment { row_idx },
                         ClickTarget::DiffLineExplain { row_idx },
@@ -2687,9 +2707,7 @@ fn draw_split_diff_rows(
     } else {
         visible_height.max(1)
     };
-    let mut row_heights: Vec<usize> = rows
-        .iter()
-        .map(|r| match r {
+    let mut row_heights = viewport_heights(rows, cursor - first, visible_height, |r| match r {
             SplitRow::Full(inner) => {
                 diff_row_visual_height(inner, total_w)
                     + usize::from(space_hunks && matches!(inner, DiffRow::HunkHeader { .. }))
@@ -2698,15 +2716,14 @@ fn draw_split_diff_rows(
                 let height = |side: &Option<SplitSide>, width: usize| {
                     side.as_ref().map_or(1, |s| {
                         let budget = width.saturating_sub(split_gutter(s.line_no));
-                        app.display.height(&s.text, budget, visible_height)
+                        app.code_height(&s.text, budget, visible_height)
                     })
                 };
                 height(left, left_w).max(height(right, right_w))
             }
-        })
-        .collect();
-    let mut notes = notes::Notes::prepare(app, rows, first, Some(cursor), area, &mut row_heights);
-    let scroll = compute_visual_scroll(cursor - first, &row_heights, scroll_budget);
+        });
+    let mut notes = notes::Notes::prepare(app, rows, first, Some(cursor), area);
+    let scroll = notes.scroll(cursor - first, &mut row_heights, scroll_budget);
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
     let active_thread_id = rows.get(cursor - first).and_then(|r| r.thread_id());
 
@@ -2887,7 +2904,7 @@ fn draw_split_diff_rows(
                     true,
                 );
 
-                let show_chips = app.composer.is_none() && !app.display.wrap && selected && focused && range_info.is_none() && right_w >= 34;
+                let show_chips = app.composer.is_none() && !app.wraps_code() && selected && focused && range_info.is_none() && right_w >= 34;
                 let labels = if right_w >= 48 {
                     INLINE_ACTION_LABELS
                 } else {
@@ -3197,7 +3214,7 @@ fn code_rows(
     let height = area.height as usize;
     let gutter_w = spans.iter().map(Span::width).sum();
     let fill = with_opt_bg(Style::default(), base_bg);
-    if !app.display.wrap || width < 2 {
+    if !app.wraps_code() || width < 2 {
         let (body, content) = code_window(app, code_spans, width, base_bg);
         let text = body[content.clone()].iter().map(|s| s.content.as_ref()).collect();
         let x = area.x + content.start as u16;
@@ -3224,12 +3241,14 @@ fn code_rows(
     for (i, row) in rows.iter_mut().enumerate() {
         let text: String = row.iter().map(|s| s.content.as_ref()).collect();
         let used = text.width();
-        let padding = width.saturating_sub(used);
+        let indent = if skip + i > 0 { super::display::continuation_indent(width) } else { 0 };
+        if indent > 0 {row.insert(0,Span::styled(" ".repeat(indent),fill));}
+        let padding = width.saturating_sub(used+indent);
         if padding > 0 {
             row.push(Span::styled(" ".repeat(padding), fill));
         }
         app.hit_map.borrow_mut().code_rows.push(CodeRow {
-            area: Rect { y: area.y + i as u16, height: 1, ..area },
+            area: Rect::new(area.x + indent as u16, area.y + i as u16, area.width - indent as u16, 1),
             left,
             continuation: i > 0,
             source: source.clone(),
@@ -3262,7 +3281,7 @@ fn highlight_code_line(
     if text.len() > highlight::MAX_HIGHLIGHT_LINE_BYTES {
         // Include one pan step beyond the viewport so the scroll limit can
         // advance without measuring or styling an entire embedded output.
-        let limit = if app.display.wrap {
+        let limit = if app.wraps_code() {
             let viewport = app.hit_map.borrow().main_area.map_or(1, |r| r.height as usize);
             app.last_width as usize * (viewport + app.display.wrap_offset + 8)
         } else {
@@ -3451,7 +3470,9 @@ fn render_thread_header_line(
         spans.push(Span::styled(text, style));
     };
 
-    push(format!("{indent}┌─ "), Style::default().fg(t.thread_fg));
+    let folded = app.inline_threads.folded(tr);
+    let marker = if folded { "▸ " } else if tr.status == ThreadStatus::Resolved { "▾ " } else { "┌─" };
+    push(format!("{indent}{marker} "), Style::default().fg(t.thread_fg));
     push(
         format!("[{}] ", tr.id),
         Style::default()
@@ -3494,6 +3515,9 @@ fn render_thread_header_line(
             );
         }
         spans.push(Span::styled(btn_text.to_string(), chip_accent_style(t)));
+    } else if show_hints && tr.status == ThreadStatus::Resolved {
+        let action = if folded { "expand" } else { "collapse" };
+        push(format!("   Enter:{action}  R:reopen"), Style::default().fg(t.text_muted));
     } else if show_hints {
         push(
             "   a:resolve  R:reopen  A:apply".into(),
@@ -3582,6 +3606,10 @@ pub(crate) fn wrap_display_text(
     out
 }
 
+fn thread_bar(width: usize) -> &'static str {
+    if width >= 64 { "│  " } else { "│ " }
+}
+
 fn render_thread_body_lines(
     t: &Theme,
     text: &str,
@@ -3589,7 +3617,7 @@ fn render_thread_body_lines(
     total_w: usize,
 ) -> Vec<Line<'static>> {
     let is_thinking = text.starts_with("Thinking…");
-    let bar_prefix = format!("{indent}│ ");
+    let bar_prefix = format!("{indent}{}", thread_bar(total_w));
     let bar_w = UnicodeWidthStr::width(bar_prefix.as_str());
     let first_lead = if is_thinking { 2 } else { 0 };
     let first_w = total_w.saturating_sub(bar_w + first_lead + 1).max(12);
@@ -3707,7 +3735,7 @@ fn symbol_tree_row_visual_height(row: &SymbolTreeRow, total_w: usize) -> usize {
     match row {
         SymbolTreeRow::ThreadBody { text, .. } => {
             let is_thinking = text.starts_with("Thinking…");
-            let bar_w = UnicodeWidthStr::width("    │ ");
+            let bar_w = 4 + thread_bar(total_w).width();
             let first_w = total_w
                 .saturating_sub(bar_w + if is_thinking { 2 } else { 0 } + 1)
                 .max(12);
@@ -3748,7 +3776,7 @@ fn diff_row_visual_height(row: &DiffRow, total_w: usize) -> usize {
     match row {
         DiffRow::ThreadBody { text, .. } => {
             let is_thinking = text.starts_with("Thinking…");
-            let bar_w = UnicodeWidthStr::width("  │ ");
+            let bar_w = 2 + thread_bar(total_w).width();
             let first_w = total_w
                 .saturating_sub(bar_w + if is_thinking { 2 } else { 0 } + 1)
                 .max(12);
@@ -3787,6 +3815,18 @@ fn diff_row_visual_height(row: &DiffRow, total_w: usize) -> usize {
 
 /// Computes the top row index so that `selected` (with variable-height wrapped rows) stays
 /// fully visible inside `visible_height`.
+// Every logical row occupies at least one line. Only neighbors within one
+// screen of the cursor can affect centering or appear in the viewport.
+fn viewport_heights<T>(rows: &[T], cursor: usize, height: usize, measure: impl Fn(&T) -> usize) -> Vec<usize> {
+    let mut heights = vec![1; rows.len()];
+    let start = cursor.saturating_sub(height).min(rows.len());
+    let end = cursor.saturating_add(height + 1).min(rows.len());
+    for (slot, row) in heights[start..end].iter_mut().zip(&rows[start..end]) {
+        *slot = measure(row);
+    }
+    heights
+}
+
 fn compute_visual_scroll(selected: usize, row_heights: &[usize], visible_height: usize) -> usize {
     if row_heights.is_empty() || visible_height == 0 {
         return 0;
@@ -3831,42 +3871,6 @@ fn thread_row_selection_style(t: &Theme, selected: bool, focused: bool) -> Style
         Style::default().bg(t.selected_unfocused_bg).fg(t.text)
     } else {
         with_opt_bg(Style::default().fg(t.text), opt_bg(t.thread_bg))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StatusSeverity {
-    Info,
-    Warning,
-    Error,
-}
-
-fn classify_status_severity(msg: &str) -> StatusSeverity {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("error")
-        || lower.contains("failed")
-        || lower.contains("cannot ")
-        || lower.contains("no lsp server")
-        || lower.contains("timed out")
-        || lower.contains("not found")
-        || lower.contains("exited unexpectedly")
-        || lower.contains("exited with status")
-        || lower.contains("terminated unexpectedly")
-        || lower.contains("unable to")
-    {
-        StatusSeverity::Error
-    } else if lower.contains("warn")
-        || lower.contains("busy")
-        || lower.contains("queued")
-        || lower.contains("drift")
-        || lower.contains("stale")
-        || lower.contains("fallback")
-        || lower.contains("not opening in $editor")
-        || lower.contains("historical scope")
-    {
-        StatusSeverity::Warning
-    } else {
-        StatusSeverity::Info
     }
 }
 
@@ -3935,128 +3939,16 @@ fn render_symbol_signature_spans(
     out
 }
 
-fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App, message: &str, show_help: bool) {
-    let t = &app.theme;
-    let (marker, color) = match classify_status_severity(message) {
-        StatusSeverity::Error => (" ✕ ", t.deleted_fg),
-        StatusSeverity::Warning => (" ! ", t.changed_fg),
-        StatusSeverity::Info => (" ", t.text_dim),
-    };
-    let hint = if !show_help {
-        ""
-    } else if app.code_offset > 0 || app.hit_map.borrow().max_code_offset > 0 {
-        "  H/L pan  ? help"
-    } else {
-        "   ? help"
-    };
-    let budget = usize::from(area.width).saturating_sub(marker.width() + hint.width());
-    let line = Line::from(vec![
-        Span::styled(marker, Style::default().fg(color)),
-        Span::styled(truncate_ellipsis(message, budget), Style::default().fg(color)),
-        Span::styled(hint, Style::default().fg(t.text_dim)),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
-}
-
 fn filter_label(app: &App) -> String {
     let paths = app.nav.query();
-    match (app.nav.hide_reviewed, paths.is_empty()) {
+    let filter = match (app.nav.hide_reviewed, paths.is_empty()) {
         (true, true) => "Unreviewed".into(),
         (true, false) => format!("Unreviewed · {paths}"),
         (false, _) => paths.to_owned(),
-    }
-}
-
-fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let t = &app.theme;
-    if let Some(input) = &app.nav.draft {
-        let count = app.diffs.iter().filter(|f| app.passes_filters(f)).count();
-        let prefix = format!(" Paths {count}  ");
-        let hint = if area.width >= 62 { "  !exclude  Enter apply  Esc cancel" } else { "  Esc cancel" };
-        let budget = usize::from(area.width).saturating_sub(prefix.width() + hint.width() + 1);
-        let mut tail = input.as_str();
-        let mut width = tail.width();
-        while width > budget && !tail.is_empty() {
-            let ch = tail.chars().next().unwrap();
-            tail = &tail[ch.len_utf8()..];
-            width = width.saturating_sub(ch.width().unwrap_or(0));
-        }
-        frame.set_cursor_position((area.x + (prefix.width() + tail.width()) as u16, area.y));
-        frame.render_widget(Line::from(vec![
-            Span::styled(prefix, Style::default().fg(t.accent)),
-            Span::styled(tail, Style::default().fg(t.text)),
-            Span::styled(hint, Style::default().fg(t.text_dim)),
-        ]), area);
-        return;
-    }
-    if let Some(comp) = &app.composer {
-        let hint = match &comp.mode {
-            ComposerMode::ReopenThread { .. } if area.width < 32 => " Esc cancel",
-            _ if area.width < 44 => " Tab intent  Esc cancel",
-            ComposerMode::ReopenThread { .. } => " Esc cancel  Shift+Enter newline",
-            _ if comp.is_suggestion() => " Tab intent  ↑/↓ field  Esc cancel",
-            _ => " Tab intent  Esc cancel  Shift+Enter newline",
-        };
-        frame.render_widget(Paragraph::new(hint).style(Style::default().fg(t.text_dim)), area);
-        return;
-    }
-    let rail_visible = app.is_rail_visible(area.width);
-    let actions = match (app.focus, app.view_mode, rail_visible) {
-        (Focus::FileRail, _, true) if app.browse.tree.is_some() => [
-            ("Enter", "open"), ("4", "changes"), ("Tab", "code"), ("Ctrl+G", "search"),
-        ],
-        _ if app.preview.is_some() => [
-            ("m", "source"), ("c", "comment"), ("Enter", "link"), ("j/k", "move"),
-        ],
-        (Focus::FileRail, _, true) => [
-            ("Enter", "open"), ("Space", "reviewed"), ("Tab", "code"), ("[ / ]", "file"),
-        ],
-        _ if app.hit_map.borrow().note_outdated => [
-            ("gx", "dismiss"), ("gn", "next note"), ("ga", "hide"), ("gN", "previous"),
-        ],
-        _ if app.hit_map.borrow().active_note.is_some() => [
-            ("gq", "ask"), ("gx", "dismiss"), ("gn", "next note"), ("ga", "hide"),
-        ],
-        (_, ViewMode::SymbolTree, _) => [
-            ("Enter", "expand"), ("Z", "fold file"), ("f", "diff"), ("z", "files"),
-        ],
-        _ if app.hit_map.borrow().regions.iter().any(|(_, target)| {
-            matches!(target, ClickTarget::ToggleHunkFold { row_idx } if *row_idx == app.diff_cursor)
-        }) => [
-            ("c", "comment"), ("Enter", "toggle hunk"), ("Z", "fold file"), ("( / )", "hunk"),
-        ],
-        _ => [
-            ("c", "comment"), ("e", "context"), ("Esc", "symbols"), ("[ / ]", "file"),
-        ],
     };
-    let key_style = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
-    let label_style = Style::default().fg(t.text_dim);
-    let mut remaining = usize::from(area.width).saturating_sub(" ? help".width());
-    let mut spans = vec![Span::raw(" ")];
-    let pan_hint = if app.display.wrap_offset > 0 || app.hit_map.borrow().wrap_extra > 0 {
-        Some(("H/L", "scroll line"))
-    } else if app.display.wrap {
-        Some(("w", "unwrap"))
-    } else if app.code_offset > 0 {
-        Some(("H/L", "pan (0 reset)"))
-    } else if app.hit_map.borrow().max_code_offset > 0 {
-        Some(("H/L", "pan"))
-    } else {
-        None
-    };
-    let preview = (app.pending_send_count() > 0).then_some(("p", "preview"));
-    for (key, label) in pan_hint.into_iter().chain(preview).chain(actions) {
-        let width = key.width() + 1 + label.width() + "  ".width();
-        if width > remaining {
-            break;
-        }
-        remaining -= width;
-        spans.push(Span::styled(key, key_style));
-        spans.push(Span::styled(format!(" {label}  "), label_style));
-    }
-    spans.push(Span::styled("?", key_style));
-    spans.push(Span::styled(" help", label_style));
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    if app.nav.hide_tests {
+        if filter.is_empty() { "Tests hidden".into() } else { format!("Tests hidden · {filter}") }
+    } else { filter }
 }
 
 /// Keep the draft out of logical row indices so selecting and saving still use source rows.
@@ -4114,18 +4006,11 @@ fn draw_scope_menu_overlay(
 ) {
     let t = &app.theme;
     let items_data = app.scope_menu_items(commits);
-    let desired_h = (items_data.len() as u16 + 4).clamp(10, 22);
-    let modal = centered_rect(area, 82, area.height.saturating_sub(2).min(desired_h));
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
-    let block = Block::default()
-        .title(" Diff Scope [Enter/click: select  B: branches  C: commits  Esc: close] ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.changed_fg))
-        .style(modal_block_style(t));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
+    let popup = Popup::new(area, 84);
+    let hint = if popup.capacity().width >= 52 {
+        "Enter select   B branches   C commits   Esc close"
+    } else { "Enter select  B/C pick  Esc close" };
+    let inner = popup.draw(frame, app, "Diff Scope", hint, items_data.len());
 
     let visible_height = inner.height as usize;
     let clamped = selected.min(items_data.len().saturating_sub(1));
@@ -4146,72 +4031,29 @@ fn draw_scope_menu_overlay(
             ClickTarget::OverlayItem(idx),
         );
 
-        let line = match item {
-            ScopeMenuItem::Branch { base_label } => Line::from(vec![
-                Span::styled("  All Changes ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    format!("(Branch vs {base_label})"),
-                    Style::default().fg(t.accent),
-                ),
-            ]),
-            ScopeMenuItem::Uncommitted => Line::from(vec![
-                Span::styled(
-                    "  Uncommitted changes ",
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("(working tree vs HEAD)", Style::default().fg(t.text_muted)),
-            ]),
-            ScopeMenuItem::LastCommit => Line::from(vec![
-                Span::styled("  Last Commit ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled("(HEAD)", Style::default().fg(t.text_muted)),
-            ]),
-            ScopeMenuItem::LastTurn => Line::from(vec![
-                Span::styled("  Last Turn ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    "(since previous snapshot)",
-                    Style::default().fg(t.text_muted),
-                ),
-            ]),
-            ScopeMenuItem::Interdiff => Line::from(vec![
-                Span::styled(
-                    "  Round Interdiff ",
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "(changes since last dispatch)",
-                    Style::default().fg(t.focus_fg),
-                ),
-            ]),
-            ScopeMenuItem::PickBranch => Line::from(vec![
-                Span::styled("  Compare with Branch... ", Style::default().fg(t.changed_fg)),
-                Span::styled("[B]", Style::default().fg(t.text_muted)),
-            ]),
-            ScopeMenuItem::PickCommit => Line::from(vec![
-                Span::styled("  Pick Commit... ", Style::default().fg(t.changed_fg)),
-                Span::styled("[C]", Style::default().fg(t.text_muted)),
-            ]),
+        let (name, detail) = match item {
+            ScopeMenuItem::Branch { base_label } => ("All Changes", format!("Branch vs {base_label}")),
+            ScopeMenuItem::Uncommitted => ("Uncommitted changes", "Working tree vs HEAD".into()),
+            ScopeMenuItem::LastCommit => ("Last Commit", "HEAD".into()),
+            ScopeMenuItem::LastTurn => ("Last Turn", "Since previous snapshot".into()),
+            ScopeMenuItem::Interdiff => ("Round Interdiff", "Since last dispatch".into()),
+            ScopeMenuItem::PickBranch => ("Compare with Branch...", "B".into()),
+            ScopeMenuItem::PickCommit => ("Pick Commit...", "C".into()),
             ScopeMenuItem::RecentCommit(c) => {
-                let subj_max = max_w.saturating_sub(24).max(12);
-                Line::from(vec![
-                    Span::styled("  commit ", Style::default().fg(t.text_muted)),
-                    Span::styled(
-                        format!("{} ", c.short_sha),
-                        Style::default().fg(t.changed_fg),
-                    ),
-                    Span::raw(truncate_ellipsis(&c.subject, subj_max)),
-                    Span::styled(
-                        if c.relative_time.is_empty() {
-                            String::new()
-                        } else {
-                            format!("  ({})", c.relative_time)
-                        },
-                        Style::default().fg(t.text_muted),
-                    ),
-                ])
+                let detail = if max_w >= 56 && !c.relative_time.is_empty() {
+                    let subject = truncate_ellipsis(&c.subject, max_w.saturating_sub(c.short_sha.width() + c.relative_time.width() + 5));
+                    format!("{subject} · {}", c.relative_time)
+                } else { c.subject.clone() };
+                (c.short_sha.as_str(), detail)
             }
         };
-
-        list_items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+        let recent = matches!(item, ScopeMenuItem::RecentCommit(_));
+        let column = if max_w >= 50 && !recent { 25 } else { name.width() + 2 };
+        let line = Line::from(vec![
+            Span::styled(format!("{name:<column$}"), Style::default().fg(if recent { t.accent } else { t.text })),
+            Span::styled(truncate_ellipsis(&detail, max_w.saturating_sub(column)), Style::default().fg(t.text_dim)),
+        ]);
+        list_items.push(popup::item(line, t, idx == clamped));
     }
 
     frame.render_widget(List::new(list_items), inner);
@@ -4226,37 +4068,14 @@ fn draw_branch_picker_overlay(
     branches: &[BranchInfo],
 ) {
     let t = &app.theme;
-    let modal = centered_rect(area, 82, area.height.saturating_sub(4).min(20));
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
-    let block = Block::default()
-        .title(" Compare with Branch [type: filter  Enter/click: select  Esc: close] ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.border_active))
-        .style(modal_block_style(t));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
-
-    let filter_line = Line::from(vec![
-        Span::styled(" Filter > ", Style::default().fg(t.accent)),
-        Span::styled(
-            if filter.is_empty() {
-                "(type branch name)"
-            } else {
-                filter
-            },
-            Style::default().fg(if filter.is_empty() { t.text_muted } else { t.text }),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(filter_line), chunks[0]);
-
     let filtered = App::filtered_branches(branches, filter);
+    let title = "Compare with Branch";
+    let hint = "↑↓ select   Enter use   Esc close";
+    let gap = u16::from(area.height >= 16);
+    let inner = Popup::picker(area, 84).draw(frame, app, title, hint,
+        filtered.len().max(1) + 1 + gap as usize);
+    let chunks = Layout::vertical([Constraint::Length(1 + gap), Constraint::Min(1)]).split(inner);
+    frame.render_widget(popup::query(t, filter, "Filter by branch name", inner.width), chunks[0]);
     if filtered.is_empty() {
         frame.render_widget(
             Paragraph::new(" No matching branches.").style(Style::default().fg(t.text_muted)),
@@ -4291,17 +4110,18 @@ fn draw_branch_picker_overlay(
         } else {
             "  "
         };
-        let subj_max = max_w.saturating_sub(b.name.chars().count() + 8).max(8);
+        let name = truncate_ellipsis(&b.name, max_w.saturating_sub(3));
+        let subj_max = max_w.saturating_sub(name.width() + 5);
         let line = Line::from(vec![
             Span::styled(format!(" {tag}"), Style::default().fg(t.added_fg)),
-            Span::styled(b.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(name, Style::default().add_modifier(Modifier::BOLD)),
             Span::raw("  "),
             Span::styled(
                 truncate_ellipsis(&b.subject, subj_max),
                 Style::default().fg(t.text_muted),
             ),
         ]);
-        items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+        items.push(popup::item(line, t, idx == clamped));
     }
 
     frame.render_widget(List::new(items), chunks[1]);
@@ -4317,46 +4137,23 @@ fn draw_commit_picker_overlay(
     endpoint: Option<usize>,
 ) {
     let t = &app.theme;
-    let modal = centered_rect(area, 86, area.height.saturating_sub(4).min(22));
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
-    let pinned = endpoint.and_then(|i| commits.get(i));
-    let title = if let Some(c) = pinned {
-        format!(" Range {} · Enter/click: compare · Esc: cancel ", c.short_sha)
-    } else if app.repo.vcs == crate::model::VcsKind::Git {
-        let key = if filter.is_empty() { "Space" } else { "Ctrl+Space" };
-        format!(" Pick Commit · {key}: range · Enter/click: inspect · Esc: close ")
-    } else {
-        " Pick Commit · Enter/click: inspect · Esc: close ".to_string()
-    };
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.changed_fg))
-        .style(modal_block_style(t));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
-
-    let filter_line = Line::from(vec![
-        Span::styled(" Filter > ", Style::default().fg(t.changed_fg)),
-        Span::styled(
-            if filter.is_empty() {
-                "(type sha, message, or author)"
-            } else {
-                filter
-            },
-            Style::default().fg(if filter.is_empty() { t.text_muted } else { t.text }),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(filter_line), chunks[0]);
-
     let filtered = App::filtered_commits(commits, filter);
+    let pinned = endpoint.and_then(|i| commits.get(i));
+    let title = pinned.map_or_else(|| "Pick Commit".into(), |c| format!("Range {} → …", c.short_sha));
+    let hint = if pinned.is_some() {
+        "Enter compare   Esc cancel"
+    } else if app.repo.vcs != crate::model::VcsKind::Git {
+        "Enter inspect   Esc close"
+    } else if filter.is_empty() {
+        "Space range  Enter inspect  Esc"
+    } else {
+        "Ctrl+Space range  Enter open  Esc"
+    };
+    let gap = u16::from(area.height >= 16);
+    let inner = Popup::picker(area, 98).draw(frame, app, &title, hint,
+        filtered.len().max(1) + 1 + gap as usize);
+    let chunks = Layout::vertical([Constraint::Length(1 + gap), Constraint::Min(1)]).split(inner);
+    frame.render_widget(popup::query(t, filter, "Filter by SHA, message or author", inner.width), chunks[0]);
     if filtered.is_empty() {
         frame.render_widget(
             Paragraph::new(" No matching commits.").style(Style::default().fg(t.text_muted)),
@@ -4384,12 +4181,13 @@ fn draw_commit_picker_overlay(
             ClickTarget::OverlayItem(idx),
         );
 
-        let subj_max = max_w.saturating_sub(28).max(10);
         let meta = if c.relative_time.is_empty() {
             c.author.clone()
         } else {
             format!("{} · {}", c.author, c.relative_time)
         };
+        let meta = truncate_ellipsis(&meta, if max_w >= 55 { max_w / 3 } else { 0 });
+        let subj_max = max_w.saturating_sub(c.short_sha.width() + meta.width() + 4);
         let line = Line::from(vec![
             Span::raw(if endpoint == Some(original) { "◆" } else { " " }),
             Span::styled(
@@ -4402,270 +4200,10 @@ fn draw_commit_picker_overlay(
             Span::raw("  "),
             Span::styled(meta, Style::default().fg(t.text_muted)),
         ]);
-        items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+        items.push(popup::item(line, t, idx == clamped));
     }
 
     frame.render_widget(List::new(items), chunks[1]);
-}
-
-fn draw_preview(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize, edit: Option<&str>) {
-    let t = &app.theme;
-    use crossterm::event::KeyCode;
-    let height = area.height.saturating_sub(3).min(32);
-    let mut modal = centered_rect(area, 94, height);
-    if modal.width > 100 {
-        modal.x += (modal.width - 100) / 2;
-        modal.width = 100;
-    }
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-    let drafts: Vec<_> = app.state.threads.iter().filter(|tr| tr.status.is_pending_send()).collect();
-    let block = Block::bordered()
-        .title(format!(" Review preview · {} pending ", drafts.len()))
-        .border_style(Style::default().fg(t.border_active))
-        .padding(Padding::horizontal(1))
-        .style(modal_block_style(t));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-    let footer_height = if inner.width < 36 && app.preview_agent().is_some() && edit.is_none() { 2 } else { 1 };
-    let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)]).areas(inner);
-    let width = body.width as usize;
-    let mut lines = Vec::new();
-    let mut append = |text: &str, style| {
-        for row in wrap_display_text(text, width, width) {
-            lines.push(Line::styled(row, style));
-        }
-    };
-    let muted = Style::default().fg(t.text_muted);
-    let text = Style::default().fg(t.text);
-    let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
-    if let Some(input) = edit {
-        append("Overall note", accent);
-        append(&format!("{input}▏"), text);
-    } else {
-        if let Some(recipient) = app.preview_agent() {
-            append(&format!("To  {recipient}"), muted);
-        } else if app.rex.is_some() {
-            append("No linked agent · @ to choose one", muted);
-        }
-        let note = app.state.pending_note();
-        if let Some(note) = note {
-            append("Overall note", accent);
-            append(&note, text);
-        }
-        for tr in drafts {
-            append(" ", muted);
-            append(&format!("{}  {}  ·  {}", tr.id, tr.intent.label(), tr.anchor.location()), accent);
-            append(&tr.body, text);
-            if let Some(change) = &tr.suggestion {
-                append(change, Style::default().fg(t.added_fg));
-            }
-            if tr.status == ThreadStatus::Reopened && let Some(reply) = tr.replies.last() {
-                append(&reply.body, text);
-            }
-            if !tr.anchor.snippet.is_empty() {
-                append(&tr.anchor.snippet, muted);
-            }
-        }
-    }
-    let max = lines.len().saturating_sub(body.height as usize);
-    app.hit_map.borrow_mut().preview_max_scroll = max;
-    let start = if edit.is_some() { max } else { scroll.min(max) };
-    frame.render_widget(Paragraph::new(Text::from(lines.into_iter().skip(start).collect::<Vec<_>>())), body);
-    let mut spans = Vec::new();
-    let mut row = Rect::new(footer.x, footer.y, footer.width, 1);
-    let mut x = row.x;
-    let mut button = |code, label: &str, style| {
-        if x + label.width() as u16 > footer.right() {
-            if row.bottom() == footer.bottom() {
-                return;
-            }
-            frame.render_widget(Paragraph::new(Line::from(std::mem::take(&mut spans))), row);
-            row.y += 1;
-            x = row.x;
-        }
-        push_header_span(&mut spans, &mut x, row, label.to_owned(), style, app,
-            Some(ClickTarget::PreviewAction(code)));
-        push_header_span(&mut spans, &mut x, row, " ".into(), muted, app, None);
-    };
-    if edit.is_some() {
-        button(KeyCode::Enter, " Enter Save ", chip_primary_style(t));
-        button(KeyCode::Esc, " Esc Cancel ", chip_accent_style(t));
-    } else {
-        let action = chip_accent_style(t);
-        button(KeyCode::Char('e'), " e Note ", action);
-        button(KeyCode::Char('y'), " y Copy ", action);
-        if app.preview_agent().is_some() {
-            button(KeyCode::Char('s'), " s Paste ", action);
-            button(KeyCode::Char('S'), " S Send ", chip_primary_style(t));
-        }
-        if app.rex.is_some() {
-            button(KeyCode::Char('@'), " @ Agent ", action);
-        }
-        button(KeyCode::Esc, " Esc Close ", muted);
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), row);
-}
-
-fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: usize) {
-    let t = &app.theme;
-    let modal = centered_rect(area, 88, area.height.saturating_sub(4).min(22));
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
-    let block = Block::default()
-        .title(format!(
-            " Threads ({}) [e: edit  D: delete  Enter: jump  a: resolve  R: reopen  Esc: close] ",
-            app.state.threads.len()
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.thread_fg))
-        .style(modal_block_style(t));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-
-    if app.state.threads.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No threads yet. Press `c`, `x`, or `Q` on any symbol or diff line.")
-                .style(Style::default().fg(t.text_muted)),
-            inner,
-        );
-        return;
-    }
-
-    let pending = app.pending_send_count();
-    let list_area = if pending > 0 && inner.height >= 3 {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .split(inner);
-        let banner_text = if pending == 1 {
-            " [Send All 1 Comment Now (S)] ".to_string()
-        } else {
-            format!(" [Send All {pending} Comments Now (S)] ")
-        };
-        app.hit_map
-            .borrow_mut()
-            .push(chunks[0], ClickTarget::SendAllPending);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(banner_text, chip_thread_style(t)))),
-            chunks[0],
-        );
-        chunks[1]
-    } else if let Some(ref pasted) = app.pending_paste_submit
-        && inner.height >= 3
-    {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .split(inner);
-        let n = pasted.thread_ids.len();
-        let banner_text = if n == 1 {
-            " [Submit 1 Pasted Comment Now (S)] ".to_string()
-        } else {
-            format!(" [Submit {n} Pasted Comments Now (S)] ")
-        };
-        app.hit_map
-            .borrow_mut()
-            .push(chunks[0], ClickTarget::SendAllPending);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(banner_text, chip_thread_style(t)))),
-            chunks[0],
-        );
-        chunks[1]
-    } else {
-        inner
-    };
-
-    let clamped = selected.min(app.state.threads.len().saturating_sub(1));
-    let (rows_area, detail_area) = if list_area.height >= 9 {
-        let detail_h = (list_area.height / 2).clamp(4, 8);
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(3), Constraint::Length(detail_h)])
-            .split(list_area);
-        (chunks[0], Some(chunks[1]))
-    } else {
-        (list_area, None)
-    };
-
-    let visible_height = rows_area.height as usize;
-    let scroll = compute_scroll(clamped, app.state.threads.len(), visible_height);
-
-    let mut items = Vec::new();
-    for (vis_idx, (idx, tr)) in app
-        .state
-        .threads
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(visible_height)
-        .enumerate()
-    {
-        let row_y = rows_area.y.saturating_add(vis_idx as u16);
-        app.hit_map.borrow_mut().push(
-            Rect::new(rows_area.x, row_y, rows_area.width, 1),
-            ClickTarget::OverlayItem(idx),
-        );
-
-        let loc = format!("{} ", tr.anchor.location());
-
-        let mut spans = vec![
-            Span::styled(
-                format!("{} ", tr.id),
-                Style::default()
-                    .fg(t.thread_fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("[{}] ", tr.intent.label()),
-                intent_style(t, tr.intent),
-            ),
-            Span::styled(
-                format!("({}) ", tr.status.label()),
-                thread_status_style(t, tr.status),
-            ),
-        ];
-        if let Some(drift) = tr.drift {
-            spans.push(Span::styled(
-                format!("<{}> ", drift.label()),
-                Style::default().fg(t.changed_fg),
-            ));
-        }
-        spans.push(Span::styled(loc, Style::default().fg(t.accent)));
-        spans.push(Span::raw(truncate_str(&tr.body, 40)));
-
-        items.push(ListItem::new(Line::from(spans)).style(list_selection_style(t, idx == clamped, true)));
-    }
-
-    frame.render_widget(List::new(items), rows_area);
-
-    if let (Some(d_area), Some(sel_thread)) = (detail_area, app.state.threads.get(clamped)) {
-        let mut detail_lines: Vec<Line<'static>> = Vec::new();
-        let detail_w = d_area.width.saturating_sub(2) as usize;
-        detail_lines.extend(render_thread_body_lines(t, &sel_thread.body, "", detail_w));
-        if let Some(last_reply) = sel_thread.replies.last() {
-            detail_lines.extend(render_thread_reply_lines(
-                t,
-                last_reply.author,
-                last_reply.round,
-                &last_reply.body,
-                "",
-                detail_w,
-            ));
-        }
-        let detail_block = Block::default()
-            .title(format!(" {} Details ", sel_thread.id))
-            .borders(Borders::TOP)
-            .border_style(Style::default().fg(t.border_inactive))
-            .style(modal_block_style(t));
-        frame.render_widget(
-            Paragraph::new(detail_lines)
-                .block(detail_block)
-                .wrap(Wrap { trim: false }),
-            d_area,
-        );
-    }
 }
 
 enum ContentDisplayRow<'a> {
@@ -4680,36 +4218,6 @@ fn draw_quick_search_overlay(
     qs: &QuickSearchState,
 ) {
     let t = &app.theme;
-    let modal = centered_rect(area, 88, area.height.saturating_sub(3).min(24));
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
-    let title = match qs.mode {
-        SearchMode::Files => {
-            " Quick Open [Tab: Content  Enter/click: open  Esc: close] "
-        }
-        SearchMode::Find => " Find in File [Enter: jump  Esc: close] ",
-        SearchMode::Content => {
-            " Search Changed Files [Tab: Files  Alt+C: Aa  Alt+D: Changed only  Enter/click: jump  Esc: close] "
-        }
-    };
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.border_active))
-        .style(modal_block_style(t));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .split(inner);
-
     // Precompute results so we can display counts in the tab header.
     let file_hits = if qs.mode == SearchMode::Files {
         app.quick_file_hits(&qs.query)
@@ -4722,7 +4230,26 @@ fn draw_quick_search_overlay(
         Vec::new()
     };
 
-    // Row 0: Tabs [Files | Content (Tab)] + Content toggles [Aa] [Changed only] + counts.
+    let popup = Popup::picker(area, 104);
+    let width = popup.capacity().width;
+    let narrow = width < 52;
+    let title = match qs.mode {
+        SearchMode::Files => "Quick Open",
+        SearchMode::Find => "Find in File",
+        SearchMode::Content => "Search Changed Files",
+    };
+    let hint = match qs.mode {
+        SearchMode::Files => "Tab content   Enter open   Esc",
+        _ if width >= 59 => "Tab files   Alt+C case   Alt+D changed   Enter jump   Esc",
+        _ => "Tab files   Enter jump   Esc",
+    };
+    let distinct_files = content_matches.iter().enumerate()
+        .filter(|(i, m)| *i == 0 || content_matches[*i - 1].file != m.file).count();
+    let results = file_hits.len() + content_matches.len() + distinct_files;
+    let gap = u16::from(area.height >= 16);
+    let inner = popup.draw(frame, app, title, hint, results.max(1) + 2 + gap as usize);
+    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Length(1 + gap), Constraint::Min(1)]).split(inner);
+
     let mut tab_spans: Vec<Span<'static>> = Vec::new();
     let mut tx = chunks[0].x;
     let ty = chunks[0].y;
@@ -4762,7 +4289,7 @@ fn draw_quick_search_overlay(
         content_style,
         Some(ClickTarget::QuickSearchSetMode(SearchMode::Content)),
     );
-    push_tab(" (Tab)".into(), Style::default().fg(t.text_muted), None);
+
 
     if qs.mode != SearchMode::Files {
         push_tab("  ".into(), Style::default(), None);
@@ -4783,52 +4310,44 @@ fn draw_quick_search_overlay(
         );
         push_tab(" ".into(), Style::default(), None);
         push_tab(
-            "[Changed only]".into(),
+            if narrow { "[Δ]" } else { "[Changed only]" }.into(),
             chg_style,
             Some(ClickTarget::QuickSearchToggleChangedOnly),
         );
 
-        if !qs.query.trim().is_empty() {
-            let mut distinct_files = 0usize;
-            let mut last_file: Option<&str> = None;
-            for m in &content_matches {
-                if last_file != Some(m.file.as_str()) {
-                    distinct_files += 1;
-                    last_file = Some(m.file.as_str());
-                }
-            }
-            push_tab(
-                format!("  {} matches in {} file(s)", content_matches.len(), distinct_files),
-                Style::default().fg(t.text_dim),
-                None,
-            );
-        }
+    }
+
+    let available = usize::from(chunks[0].right().saturating_sub(tx));
+    let count = if qs.mode == SearchMode::Files { file_hits.len() } else { content_matches.len() };
+    let noun = match (qs.mode, count) {
+        (SearchMode::Files, 1) => "hit",
+        (SearchMode::Files, _) => "hits",
+        (_, 1) => "match",
+        _ => "matches",
+    };
+    let short = format!("{count} {noun}");
+    let files = if distinct_files == 1 { "file" } else { "files" };
+    let full = format!("{short} in {distinct_files} {files}");
+    let label = if qs.mode == SearchMode::Content && full.width() + 2 <= available {
+        full
+    } else if short.width() + 2 <= available {
+        short
     } else {
-        push_tab(
-            format!("  {} hit(s)", file_hits.len()),
-            Style::default().fg(t.text_dim),
-            None,
-        );
+        count.to_string()
+    };
+    if label.width() + 1 < available && (qs.mode == SearchMode::Files || !qs.query.trim().is_empty()) {
+        tab_spans.push(Span::styled(format!("{label:>available$}"), Style::default().fg(t.text_dim)));
     }
 
     frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
 
     // Row 1: Query input.
     let placeholder = match qs.mode {
-        SearchMode::Files => "(type file path or symbol name)",
-        SearchMode::Find => "(type text to find in this file)",
-        SearchMode::Content => "(type text to search in changed files)",
+        SearchMode::Files => "File path or symbol",
+        SearchMode::Find => "Find in this file",
+        SearchMode::Content => "Search changed files",
     };
-    let input_line = Line::from(vec![
-        Span::styled(" > ", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-        if qs.query.is_empty() {
-            Span::styled(placeholder, Style::default().fg(t.text_muted))
-        } else {
-            Span::styled(qs.query.as_str(), Style::default().fg(t.text))
-        },
-        Span::styled("▏", Style::default().fg(t.changed_fg)),
-    ]);
-    frame.render_widget(Paragraph::new(input_line), chunks[1]);
+    frame.render_widget(popup::query(t, &qs.query, placeholder, inner.width), chunks[1]);
 
     // Row 2+: Results list.
     let list_area = chunks[2];
@@ -4888,14 +4407,14 @@ fn draw_quick_search_overlay(
                         Span::raw(truncate_ellipsis(path, max_w.saturating_sub(10).max(12))),
                     ]),
                 };
-                items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+                items.push(popup::item(line, t, idx == clamped));
             }
             frame.render_widget(List::new(items), list_area);
         }
         SearchMode::Content | SearchMode::Find => {
             if qs.query.trim().is_empty() {
                 frame.render_widget(
-                    Paragraph::new(" Type a query to search across changed files.")
+                    Paragraph::new(if qs.mode == SearchMode::Find { "Type to find matches in this file." } else { "Type to search changed files." })
                         .style(Style::default().fg(t.text_muted)),
                     list_area,
                 );
@@ -4981,19 +4500,28 @@ fn draw_quick_search_overlay(
                         } else {
                             Style::default().fg(t.text_muted)
                         };
-                        let snippet_max = max_w.saturating_sub(14).max(12);
-                        let line = Line::from(vec![
+                        let prefix = format!("L{:>4}: ", item.line);
+                        let mut spans = vec![
                             Span::raw("   "),
                             Span::styled(tag, tag_style),
-                            Span::styled(
-                                format!("L{:>4}: ", item.line),
-                                Style::default().fg(t.text_muted),
-                            ),
-                            Span::raw(truncate_ellipsis(item.text.trim(), snippet_max)),
-                        ]);
-                        items.push(
-                            ListItem::new(line).style(list_selection_style(t, is_sel, true)),
-                        );
+                            Span::styled(prefix.clone(), Style::default().fg(t.text_muted)),
+                        ];
+                        let text = item.text.trim();
+                        let needle = qs.query.trim();
+                        let at = if qs.case_sensitive {
+                            text.find(needle)
+                        } else {
+                            text.to_ascii_lowercase().find(&needle.to_ascii_lowercase())
+                        };
+                        let budget = max_w.saturating_sub(4 + prefix.width());
+                        if let Some(i) = at {
+                            let end = i + needle.len();
+                            let highlight = Style::default().fg(t.accent).add_modifier(Modifier::UNDERLINED);
+                            spans.extend(popup::snippet(&text[..i], &text[i..end], &text[end..], budget, highlight));
+                        } else {
+                            spans.push(Span::raw(truncate_ellipsis(text, budget)));
+                        }
+                        items.push(popup::item(Line::from(spans), t, is_sel));
                     }
                 }
             }
@@ -5011,18 +4539,8 @@ fn draw_agent_picker_overlay(
 ) {
     let t = &app.theme;
     let queued = app.queued_thread_count();
-    let desired_h = (panes.len() as u16 + 5 + u16::from(queued > 0)).clamp(8, 20);
-    let modal = centered_rect(area, 84, area.height.saturating_sub(4).min(desired_h));
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
-    let block = Block::default()
-        .title(" Link Agent Pane [@ · Enter/click: link · f: flush queued · Esc: close] ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.added_fg))
-        .style(modal_block_style(t));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
+    let inner = Popup::new(area, 94).draw(frame, app, "Link Agent Pane",
+        "↑↓ select   Enter link   Esc close", panes.len().max(1) + usize::from(queued > 0));
 
     let list_area = if queued > 0 && inner.height >= 3 {
         let chunks = Layout::default()
@@ -5046,7 +4564,7 @@ fn draw_agent_picker_overlay(
 
     if panes.is_empty() {
         frame.render_widget(
-            Paragraph::new(" No Rex agent panes detected. Launch rex-scope inside Rex alongside an agent pane.")
+            Paragraph::new("No Rex agent panes detected.")
                 .style(Style::default().fg(t.text_muted))
                 .wrap(Wrap { trim: false }),
             list_area,
@@ -5082,7 +4600,7 @@ fn draw_agent_picker_overlay(
             AgentActivity::Unknown => Style::default().fg(t.text_muted),
         };
         let display = pane.display_name();
-        let cwd_extra = if pane.title.is_some() {
+        let cwd_extra = if max_w >= 64 && pane.title.is_some() {
             pane.cwd
                 .as_deref()
                 .and_then(|c| Path::new(c).file_name())
@@ -5095,8 +4613,9 @@ fn draw_agent_picker_overlay(
         };
         let short_tag = format!(" #{}", pane.short_id());
         let status_tag = format!(" [{}]", pane.status.label());
-        let reserved = 3 + cwd_extra.chars().count() + status_tag.chars().count() + short_tag.chars().count();
-        let name_budget = max_w.saturating_sub(reserved).max(12);
+        let cwd_extra = truncate_ellipsis(&cwd_extra, max_w / 4);
+        let reserved = 3 + cwd_extra.width() + status_tag.width() + short_tag.width();
+        let name_budget = max_w.saturating_sub(reserved);
 
         let line = Line::from(vec![
             Span::styled(
@@ -5112,10 +4631,23 @@ fn draw_agent_picker_overlay(
             Span::styled(short_tag, Style::default().fg(t.text_muted)),
         ]);
 
-        items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+        items.push(popup::item(line, t, idx == clamped));
     }
 
     frame.render_widget(List::new(items), list_area);
+}
+
+fn location_line(t: &Theme, loc: &LspLocation, width: u16) -> Line<'static> {
+    let suffix = format!(":{}:{}", loc.line, loc.col);
+    let budget = (width as usize).saturating_sub(suffix.width() + 2);
+    let path = if loc.file.width() > budget {
+        format!("…{}", popup::tail(&loc.file, budget.saturating_sub(1)))
+    } else { loc.file.clone() };
+    Line::from(vec![
+        Span::styled("→ ", Style::default().fg(t.accent)),
+        Span::raw(path),
+        Span::styled(suffix, Style::default().fg(t.text_dim)),
+    ])
 }
 
 fn draw_lsp_hover_overlay(
@@ -5124,70 +4656,48 @@ fn draw_lsp_hover_overlay(
     app: &App,
     info: &HoverInfo,
     selected_ref: usize,
+    scroll: usize,
 ) {
     let t = &app.theme;
-    let modal = centered_rect(area, 86, area.height.saturating_sub(3).min(24));
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
-    let title = if info.references.is_empty() {
-        format!(" LSP Hover · {} [d: def · Esc/K: close] ", info.server_name)
-    } else {
-        format!(
-            " LSP Hover · {} [Enter/click ref: jump · d: def · j/k · Esc/K: close] ",
-            info.server_name
-        )
-    };
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.border_active))
-        .style(modal_block_style(t));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-
+    let popup = Popup::new(area, 96);
+    let capacity = popup.capacity();
     let docs_text = if info.signature_and_docs.trim().is_empty() {
         "(No hover documentation returned.)".to_string()
     } else {
         info.signature_and_docs.clone()
     };
 
-    if info.references.is_empty() {
-        frame.render_widget(
-            Paragraph::new(docs_text)
-                .style(Style::default().fg(t.text))
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
-        return;
+    let width = capacity.width as usize;
+    let docs = wrap_display_text(&docs_text, width, width);
+    let refs = info.references.len();
+    let available = capacity.height as usize;
+    let docs_h = if refs == 0 { available } else { available - 1 - refs.min(available / 2) }.min(docs.len());
+    let max = docs.len().saturating_sub(docs_h);
+    let offset = scroll.min(max);
+    let mut title = format!("LSP Hover · {}", info.server_name);
+    if max > 0 {
+        title = format!("LSP Hover · {}/{}", offset + 1, max + 1);
     }
-
-    let docs_lines = docs_text.lines().count().clamp(2, 10) as u16;
-    let max_docs_h = (inner.height / 2).max(3);
-    let docs_h = docs_lines.min(max_docs_h);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(docs_h),
-            Constraint::Length(1),
-            Constraint::Min(2),
-        ])
-        .split(inner);
-
-    frame.render_widget(
-        Paragraph::new(docs_text)
-            .style(Style::default().fg(t.text))
-            .wrap(Wrap { trim: false }),
-        chunks[0],
-    );
-
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!(" ── References ({}) ──", info.references.len()),
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        ))),
-        chunks[1],
-    );
+    let hint = match (max > 0, refs > 0) {
+        (true, true) => "PgUp/Dn docs  Enter ref  d def Esc",
+        (true, false) => "PgUp/Dn docs   d definition   Esc",
+        (false, true) => "j/k refs  Enter jump  d def  Esc",
+        _ => "d definition   Esc close",
+    };
+    let inner = popup.draw(frame, app, &title, hint, docs_h + usize::from(refs > 0) + refs);
+    let mut map = app.hit_map.borrow_mut();
+    map.hover_page = docs_h;
+    map.hover_max_scroll = max;
+    drop(map);
+    let chunks = Layout::vertical([
+        Constraint::Length(docs_h as u16), Constraint::Length(u16::from(refs > 0)), Constraint::Min(0)
+    ]).split(inner);
+    let text = docs.into_iter().skip(offset).take(docs_h).map(Line::raw).collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(text), chunks[0]);
+    if refs == 0 { return; }
+    frame.render_widget(Block::default().borders(Borders::TOP)
+        .border_style(Style::default().fg(t.border_inactive))
+        .title(Line::styled(format!(" References ({refs}) "), Style::default().fg(t.accent))), chunks[1]);
 
     let ref_area = chunks[2];
     let visible_height = ref_area.height as usize;
@@ -5207,15 +4717,8 @@ fn draw_lsp_hover_overlay(
             Rect::new(ref_area.x, row_y, ref_area.width, 1),
             ClickTarget::OverlayItem(idx),
         );
-        let line = Line::from(vec![
-            Span::styled("  → ", Style::default().fg(t.accent)),
-            Span::styled(loc.file.clone(), Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(
-                format!(":{}:{}", loc.line, loc.col),
-                Style::default().fg(t.text_muted),
-            ),
-        ]);
-        items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+        let line = location_line(t, loc, ref_area.width);
+        items.push(popup::item(line, t, idx == clamped));
     }
     frame.render_widget(List::new(items), ref_area);
 }
@@ -5230,27 +4733,17 @@ fn draw_lsp_definitions_overlay(
     selected: usize,
 ) {
     let t = &app.theme;
-    let modal_h = (locations.len() as u16 + 4)
-        .clamp(6, area.height.saturating_sub(3).min(20));
-    let modal = centered_rect(area, 82, modal_h);
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
     let sym_part = if symbol_hint.is_empty() {
         String::new()
     } else {
         format!(" `{symbol_hint}`")
     };
-    let title = format!(
-        " Go to Definition{sym_part} · {server_name} [Enter/click: jump · j/k · Esc: close] "
-    );
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.border_active))
-        .style(modal_block_style(t));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
+    let title = format!("Go to Definition{sym_part} · {server_name}");
+    let inner = Popup::new(area, 92).draw(frame, app, &title, "j/k select   Enter jump   Esc", locations.len());
+    if locations.is_empty() {
+        frame.render_widget("No definitions found.", inner);
+        return;
+    }
 
     let visible_height = inner.height as usize;
     let clamped = selected.min(locations.len().saturating_sub(1));
@@ -5268,30 +4761,15 @@ fn draw_lsp_definitions_overlay(
             Rect::new(inner.x, row_y, inner.width, 1),
             ClickTarget::OverlayItem(idx),
         );
-        let line = Line::from(vec![
-            Span::styled("  → ", Style::default().fg(t.accent)),
-            Span::styled(loc.file.clone(), Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(
-                format!(":{}:{}", loc.line, loc.col),
-                Style::default().fg(t.text_muted),
-            ),
-        ]);
-        items.push(ListItem::new(line).style(list_selection_style(t, idx == clamped, true)));
+        let line = location_line(t, loc, inner.width);
+        items.push(popup::item(line, t, idx == clamped));
     }
     frame.render_widget(List::new(items), inner);
 }
 
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize) {
     let t = &app.theme;
-    let pct_w = if area.width < NARROW_WIDTH_THRESHOLD {
-        96
-    } else {
-        86
-    };
-    let modal = centered_rect(area, pct_w, area.height.saturating_sub(2).min(28));
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
+    let popup = Popup::new(area, 110);
     let rex_toggle = if cfg!(target_os = "macos") {
         "Shift+Cmd+R"
     } else {
@@ -5303,8 +4781,9 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
         "Ctrl+Enter"
     };
 
-    let inner_w = modal.width.saturating_sub(2) as usize;
-    let inner_h = modal.height.saturating_sub(2) as usize;
+    let inner = popup.capacity();
+    let inner_w = inner.width as usize;
+    let inner_h = inner.height as usize;
     let compact = inner_w < 78;
 
     let heading = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
@@ -5335,7 +4814,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from(format!(" c Q x        Comment ({send_now_key}=send) / Q / Explain")),
             Line::from(" n N d @      Next-Prev thread / Drawer / Agent"),
             Line::from(" a A R        Resolve / Apply / Reopen thread"),
-            Line::from(" S / s / r    Send & submit / Paste drafts / Reload"),
+            Line::from(" p s S / r    Review batch / Reload"),
             Line::from(" o / O / q    Rex viewer (ro) / Open $EDITOR / Quit"),
             Line::raw(""),
         ]
@@ -5365,27 +4844,34 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             )),
             Line::from("  n / N / d / @   Next-Prev thread / Threads drawer / Link Agent Picker"),
             Line::from("  a / A / R       Resolve or dismiss / Apply suggestion / Reopen thread"),
-            Line::from("  S / s / r       Send & submit / Paste drafts / Reload"),
+            Line::from("  S / s / r       Review batch / Reload"),
             Line::from("  o / O / q       Rex viewer (read-only) / Open in $EDITOR / Quit"),
             Line::from("  Shift or Option with drag selects native terminal text"),
         ]
     };
 
+    lines.push(Line::default());
     lines.push(Line::styled("Files & review", heading));
     for (keys, label) in [
-        ("w  < >", "Wrap code · resize file rail"),
+        ("w  g~", "Toggle wrap · reset automatic wrap"),
+        ("< >", "Resize file rail"),
         ("( )  :", "Previous / next hunk · go to line"),
         ("Ctrl+F", "Find in file"),
+        ("K PgUp/Dn", "Page through hover documentation"),
         ("Ctrl+G", "Search worktree"),
         ("4  m", "All Files · Markdown preview"),
         ("W  D", "Switch checkout · external diff"),
         ("C Space", "Pin range start · Enter to compare"),
         ("P", "Pull request · n/N comments · o browser"),
+        ("t", "Toggle inline threads"),
+        ("PgUp/PgDn", "Scroll details in Threads"),
+        ("Enter", "Expand / collapse resolved thread"),
         ("ga  gn gN", "Agent notes · next / previous"),
         ("gq gx", "Ask / dismiss note · PgUp/PgDn scroll"),
         ("gw gW", "Next / previous Brief step"),
         ("e Enter", "Reveal 10 lines / whole context gap"),
         ("g] g[", "Next / previous unreviewed"),
+        ("gt", "Show/hide tests · saved per repo"),
         ("gU gA", "Hide reviewed / auto-advance"),
         ("g/", "Filter paths · !exclude · Ctrl+U clear"),
         ("gR", "Review changes since a request"),
@@ -5394,7 +4880,11 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
         ("gf", "Comment on file · c on a hunk header"),
         ("d e / d D", "Edit / delete selected draft"),
         ("U", "Recover deleted or cancelled draft"),
-        ("p  y", "Preview and add note · copy review"),
+        ("p  y", "Preview batch · copy selected"),
+        ("Space A", "Preview: include/exclude · select all"),
+        ("Enter D", "Preview: details · delete draft"),
+        ("e @", "Preview: overall note · choose agent"),
+        ("s S Q", "Preview: paste · submit · queue if busy"),
         ("Drag", "Copy code · resize rail at divider"),
         ("Ctrl+click", "Open web link in code"),
     ] {
@@ -5409,44 +4899,22 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
     lines.push(Line::from(" Click or drag gutter to comment · right-click to explain"));
     lines.push(Line::from(" Click file names, Brief steps and thread actions"));
 
-    // Compute wrapped visual line count so scroll clamps cleanly without blank overshoot.
-    let wrapped_rows: usize = lines
-        .iter()
-        .map(|line| {
-            let w: usize = line.width();
-            if inner_w == 0 || w == 0 {
-                1
-            } else {
-                w.div_ceil(inner_w)
-            }
-        })
-        .sum();
+    // Count the same word-wrapped rows we render, especially on narrow terminals.
+    let lines = lines.into_iter().flat_map(|line| {
+        let style = line.style;
+        wrap_styled_spans(line.spans, Vec::new(), vec![Span::raw("  ")], inner_w)
+            .into_iter().map(move |row| row.style(style))
+    }).collect::<Vec<_>>();
+    let wrapped_rows = lines.len();
     let max_scroll = wrapped_rows.saturating_sub(inner_h);
     app.hit_map.borrow_mut().help_max_scroll = max_scroll;
     let clamped_scroll = scroll.min(max_scroll);
 
-    let title = if max_scroll > 0 {
-        format!(
-            " Keybindings & Mouse [j/k: scroll {}/{} · Esc/?: close] ",
-            clamped_scroll + 1,
-            max_scroll + 1
-        )
-    } else {
-        " Keybindings & Mouse [Esc or ? to close] ".to_string()
-    };
-
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.border_active))
-        .style(modal_block_style(t));
-
+    let hint = format!("j/k: scroll {}/{}   Esc close", clamped_scroll + 1, max_scroll + 1);
+    let inner = popup.draw(frame, app, "Keybindings & Mouse", &hint, wrapped_rows);
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false })
-            .scroll((clamped_scroll as u16, 0)),
-        modal,
+        Paragraph::new(lines).scroll((clamped_scroll as u16, 0)),
+        inner,
     );
 }
 
@@ -5505,19 +4973,6 @@ fn thread_status_style(t: &Theme, status: ThreadStatus) -> Style {
             .fg(t.deleted_fg)
             .add_modifier(Modifier::BOLD),
         ThreadStatus::Resolved => Style::default().fg(t.text_muted),
-    }
-}
-
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let first_line = s.lines().next().unwrap_or("");
-    if first_line.chars().count() <= max_chars {
-        first_line.to_string()
-    } else {
-        let head: String = first_line
-            .chars()
-            .take(max_chars.saturating_sub(1))
-            .collect();
-        format!("{head}…")
     }
 }
 
@@ -5912,6 +5367,147 @@ mod tests {
     }
 
     #[test]
+    fn batch_selection_is_stable_and_limits_copy_note_and_pointer() {
+        let (_tmp, mut app) = sample_app(80);
+        app.store = None;
+        let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        app.state.threads[0].status = ThreadStatus::Draft;
+        let mut second = app.state.threads[0].clone();
+        second.id = ThreadId::from_index(2);
+        second.body = "Excluded follow-up".into();
+        second.status = ThreadStatus::Reopened;
+        app.state.threads.push(second.clone());
+        app.handle_key(key('p'));
+        let screen = render_to_string(&app, 80, 24);
+        assert!(screen.contains("2/2 selected") && screen.contains("Local drafts"));
+        let second_row = find_hit_rect(&app, |target| matches!(target,
+            ClickTarget::PreviewItem(id) if id == &second.id));
+        app.handle_mouse(click_left(second_row.x + 2, second_row.y));
+        assert!(render_to_string(&app, 40, 10).contains("1/2 selected"));
+        app.handle_key(key('D'));
+        assert_eq!(app.state.threads[1], second);
+        app.handle_key(key('k'));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(render_to_string(&app, 80, 24).contains("verify_token"));
+        app.handle_key(key('e'));
+        app.handle_paste("For selected only".into());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let mut third = second.clone();
+        third.id = ThreadId::from_index(3);
+        app.state.threads.insert(0, third);
+        app.handle_key(key('p'));
+        assert!(render_to_string(&app, 80, 24).contains("1/3 selected"));
+        app.handle_key(key('y'));
+        let copy = crate::rex::TEST_CLIPBOARD.take();
+        assert!(copy.contains("For selected only") && copy.contains("verify_token"));
+        assert!(!copy.contains("Excluded follow-up"));
+        let pointer = crate::agent::build_dispatch_prompt(&app.state,
+            &app.selected_drafts().collect::<Vec<_>>(),crate::agent::DispatchMode::Pointer);
+        assert!(pointer.contains("--threads T1`") && !pointer.contains("T2"));
+        assert_eq!(app.state.threads[2], second);
+        app.handle_key(key(' '));
+        for ch in ['y','s','S','Q'] { app.handle_key(key(ch)); }
+        assert!(crate::rex::TEST_CLIPBOARD.take().is_empty());
+        assert_eq!(app.pending_send_count(), 3);
+        app.handle_key(key('A'));
+        assert_eq!(app.selected_drafts().count(), 3);
+        app.handle_key(key('D'));
+        assert_eq!(app.pending_send_count(), 2);
+        assert!(app.recoverable.is_some());
+    }
+
+    #[test]
+    fn stale_batch_edits_cannot_overwrite_other_reviews() {
+        let (_tmp, mut app) = sample_app(80);
+        app.state.threads[0].status = ThreadStatus::Draft;
+        let store = app.store.clone().unwrap();
+        store.save(&app.state).unwrap();
+        app.open_preview();
+        let mut disk = app.state.clone();
+        disk.threads[0].body = "updated in another pane".into();
+        store.save(&disk).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE));
+        assert!(app.recoverable.is_none());
+        assert_eq!(store.load_by_id(disk.id.as_str()).unwrap().threads,disk.threads);
+        app.reconcile_batch(&disk);
+        assert_eq!(app.overlay,Overlay::None);
+        assert_eq!(app.selected_drafts().count(),0);
+    }
+
+    #[test]
+    fn test_visibility_is_repo_local_and_preserves_progress_and_direct_jumps() {
+        let (_tmp, mut app) = sample_app(120);
+        let mut test = app.diffs[0].clone();
+        test.path = "tests/test_auth.py".into();
+        test.importance = FileImportance::Tests;
+        app.diffs.push(test);
+        let idx = app.diffs.len()-1;
+        let store = app.store.clone().unwrap();
+        let original = store.load_by_id(app.state.id.as_str()).unwrap();
+        let progress = app.review_progress();
+        for ch in ['g','t'] { app.handle_key(KeyEvent::new(KeyCode::Char(ch),KeyModifiers::NONE)); }
+        assert!(app.nav.hide_tests && !app.passes_filters(&app.diffs[idx]));
+        assert_eq!(app.review_progress(),progress);
+        assert!(store.tests_hidden(&app.state.repo_root));
+        assert!(!store.tests_hidden("another-checkout"));
+        assert_eq!(store.load_by_id(app.state.id.as_str()).unwrap(),original);
+        let mut next = App::new(app.repo.clone(),store.clone(),app.state.clone(),app.diffs.clone(),None,120,&LaunchOptions::default());
+        assert!(next.nav.hide_tests);
+        let mut thread = app.state.threads[0].clone();
+        thread.anchor.file = next.diffs[idx].path.clone();
+        next.jump_to_thread(&thread);
+        assert_eq!(next.active_file().unwrap().path,thread.anchor.file);
+        next.select_file_by_idx(0);
+        assert!(!next.passes_filters(&next.diffs[idx]));
+        next.store = None;
+        next.review_nav_key(KeyCode::Char('t'));
+        assert!(store.tests_hidden(&next.state.repo_root));
+        app.review_nav_key(KeyCode::Char('t'));
+        assert!(!store.tests_hidden(&app.state.repo_root));
+        app.diffs = vec![app.diffs[idx].clone()];
+        app.review_nav_key(KeyCode::Char('t'));
+        assert!(render_to_string(&app,60,14).contains("gt show tests"));
+        app.review_nav_key(KeyCode::Char('t'));
+        assert!(app.active_file().is_some());
+    }
+
+    #[test]
+    fn adaptive_wrap_respects_manual_mode_and_bounds_measurement() {
+        let (_tmp, mut app) = sample_app(150);
+        app.view_mode = ViewMode::FullFileDiff;
+        app.state.brief = None;
+        app.state.threads.clear();
+        app.diffs[0].hunks[0].lines[2].text = format!("{}END", "界".repeat(52));
+        assert!(!app.wraps_code());
+        app.on_resize(60);
+        assert!(app.wraps_code());
+        assert!(render_to_string(&app,60,24).contains("END"));
+        let press = |ch| KeyEvent::new(KeyCode::Char(ch),KeyModifiers::NONE);
+        app.handle_key(press('w'));
+        app.on_resize(150);
+        app.on_resize(60);
+        assert!(!app.wraps_code());
+        app.handle_key(press('g'));
+        app.handle_key(press('~'));
+        assert!(app.wraps_code());
+        app.on_resize(140);
+        app.diff_layout = DiffLayout::Split;
+        assert_eq!(app.effective_diff_layout(140),DiffLayout::Split);
+        app.resize_rail(60);
+        assert_eq!(app.effective_diff_layout(140),DiffLayout::Unified);
+        app.toggle_rail();
+        assert_eq!(app.effective_diff_layout(140),DiffLayout::Split);
+        let calls = std::cell::Cell::new(0);
+        let heights = viewport_heights(&[(); 100_000],50_000,24,|_| {
+            calls.set(calls.get()+1);
+            2
+        });
+        assert_eq!(calls.get(),49);
+        assert_eq!(heights[50_000],2);
+    }
+
+    #[test]
     fn preview_note_survives_queue_and_copy() {
         let (_tmp, mut app) = sample_app(130);
         app.store = None;
@@ -5982,6 +5578,7 @@ mod tests {
     fn compact_preview_buttons_edit_and_save_without_dispatch() {
         let (_tmp, mut app) = sample_app(40);
         app.state.threads[0].status = ThreadStatus::Draft;
+        app.store.as_ref().unwrap().save(&app.state).unwrap();
         app.open_preview();
         render_to_string(&app, 40, 10);
         let edit = find_hit_rect(&app, |t| matches!(t, ClickTarget::PreviewAction(KeyCode::Char('e'))));
@@ -6074,13 +5671,14 @@ mod tests {
             let rows: Vec<_> = screen.lines().collect();
             let i = rows.iter().position(|row| row.contains("fix · L12")).unwrap_or_else(|| panic!("{screen}"));
             assert!(rows[i - 1].contains('}'), "{screen}");
-            assert!(rows[i + 1].contains("│ a") && rows[i + 2].contains("│ b"), "{screen}");
+            let bar = if width == 120 { "│  " } else { "│ " };
+            assert!(rows[i + 1].contains(&format!("{bar}a")) && rows[i + 2].contains(&format!("{bar}b")), "{screen}");
         }
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.position_diff_cursor_at_line(10);
         app.handle_key(press('U'));
         assert_eq!(app.current_diff_cursor_line(), Some(12));
-        assert!(render_to_string(&app, 120, 14).contains("│ b"));
+        assert!(render_to_string(&app, 120, 14).contains("│  b"));
         let save = find_hit_rect(&app, |t| matches!(t, ClickTarget::ComposerAddDraft));
         app.handle_mouse(click_left(save.x + 1, save.y));
         assert!(app.composer.is_none());
@@ -6099,13 +5697,13 @@ mod tests {
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let area = app.hit_map.borrow().overlay_modal_area.unwrap();
         assert_eq!(area.height, 6);
-        let x = area.x + 2;
+        let x = area.x + 3;
         let y = area.y + 1;
         terminal.backend_mut().assert_cursor_position((x, y));
         for (text, col, row) in [
             ("界 ".to_owned(), 3, 0),
             ("first\n界".to_owned(), 2, 1),
-            ("x".repeat(usize::from(area.width - 3)), 0, 1),
+            ("x".repeat(usize::from(area.width - 5)), 0, 1),
         ] {
             app.composer.as_mut().unwrap().body = text;
             terminal.draw(|frame| draw(frame, &app)).unwrap();
@@ -6244,8 +5842,21 @@ mod tests {
             let screen = render_to_string(&app, width, 24);
             let lines: Vec<_> = screen.lines().collect();
             let idx = lines.iter().position(|line|line.contains("Agent · Risk")).unwrap_or_else(||panic!("{screen}"));
-            assert!(lines[idx-1].contains("constant_time_eq"), "{screen}");
-            assert!(lines[idx+1].contains("Check the boundary"));
+            assert!(lines[..idx-1].iter().rev().take(2).any(|l| l.contains("constant_time_eq")), "{screen}");
+            let inset = lines[idx].find("  │  Agent · Risk").expect("padded note title");
+            assert!(lines[idx-1][inset..].trim().is_empty(), "{screen}");
+            assert!(lines[idx+1][inset..].starts_with("  │  Check the boundary"), "{screen}");
+            assert!(lines[idx+2][inset..].trim().is_empty(), "{screen}");
+            let note = find_hit_rect(&app, |t| matches!(t, ClickTarget::AgentNote(_)));
+            assert_eq!(usize::from(note.y), idx - 1);
+            assert_eq!(note.height, 4);
+            if width == 60 {
+                app.on_resize(40);
+                let compact = render_to_string(&app, 40, 10);
+                assert!(compact.contains("Check the boundary"), "{compact}");
+                app.on_resize(width);
+                render_to_string(&app, width, 24);
+            }
             assert!(app.state.threads.is_empty() && app.state.reviewed_hashes.is_empty());
             app.handle_key(press('g'));
             app.handle_key(press('q'));
@@ -6426,7 +6037,7 @@ mod tests {
         fs::write(tmp.path().join(".gitignore"), "ignored.txt").unwrap();
         fs::write(tmp.path().join("ignored.txt"), "needle").unwrap();
         fs::write(tmp.path().join("binary"), "needle\0").unwrap();
-        fs::write(tmp.path().join("example.txt"), "header\nNEEDLE here").unwrap();
+        fs::write(tmp.path().join("example.txt"), "header\nlong_leading_text_before_the_NEEDLE here").unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
         for c in "needle".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -6438,7 +6049,11 @@ mod tests {
         }
         let screen = render_to_string(&app, 72, 20);
         assert!(screen.contains("example.txt:2") && !screen.contains("ignored.txt") && !screen.contains("binary"), "{screen}");
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.on_resize(40);
+        let compact = render_to_string(&app, 40, 10);
+        let hit = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(0)));
+        assert!(compact.lines().nth(hit.y as usize).unwrap().contains("NEEDLE"), "{compact}");
+        app.handle_mouse(click_left(hit.x, hit.y));
         let file = app.active_file().unwrap();
         assert_eq!(file.path, "example.txt");
         assert_eq!(app.current_cursor_line_and_text(file).unwrap().0, 2);
@@ -6467,6 +6082,178 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.handle_key(press('m'));
         assert_eq!(app.current_diff_cursor_line(), Some(2));
+    }
+
+    #[test]
+    fn picker_sizes_follow_results_and_keep_filter_and_click_targets_stable() {
+        for (w, h) in [(40, 10), (80, 24), (160, 48)] {
+            let (_tmp, mut app) = sample_app(w);
+            let branches = (0..40).map(|i| BranchInfo {
+                name: format!("release-{i:02}"),
+                subject: "current work".into(),
+                is_remote: false,
+                is_current: i == 0,
+            }).collect();
+            app.overlay = Overlay::BranchPicker { selected: 39, filter: String::new(), branches };
+            let screen = render_to_string(&app, w, h);
+            let full = app.hit_map.borrow().overlay_modal_area.unwrap();
+            let hit = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(39)));
+            assert!(screen.lines().nth(hit.y as usize).unwrap().contains("release-39"));
+            for ch in "39".chars() {
+                app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            }
+            let screen = render_to_string(&app, w, h);
+            let one = app.hit_map.borrow().overlay_modal_area.unwrap();
+            assert_eq!(one.y, full.y);
+            assert!(one.height < full.height && one.height <= 7 && one.width <= 84);
+            let first = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(0)));
+            assert!(screen.lines().nth(first.y as usize).unwrap().contains("release-39"));
+            app.handle_mouse(click_left(0, 0));
+            assert_eq!(app.overlay, Overlay::None);
+
+            app.overlay = Overlay::CommitPicker {
+                selected: 0, endpoint: None, filter: "界".repeat(120) + "tail", commits: Vec::new()
+            };
+            let screen = render_to_string(&app, w, h);
+            assert!(screen.contains("tail▏") && screen.contains("No matching commits."), "{screen}");
+        }
+    }
+
+    #[test]
+    fn hover_docs_page_without_moving_references_and_keep_location_suffixes() {
+        let (_tmp, mut app) = sample_app(40);
+        let location = LspLocation { file: "very/long/path/".repeat(6) + "lib.rs", line: 192, col: 7 };
+        app.overlay = Overlay::LspHover {
+            info: HoverInfo {
+                server_name: "local".into(),
+                signature_and_docs: "first line\n".repeat(8) + "last line",
+                references: vec![location.clone()],
+            },
+            selected_ref: 0, scroll: 0,
+        };
+        let first = render_to_string(&app, 40, 10);
+        assert!(first.contains("first line") && first.contains("lib.rs:192:7"), "{first}");
+        let hit = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(0)));
+        for _ in 0..3 {
+            app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        let end = render_to_string(&app, 40, 10);
+        assert!(end.contains("last line") && !first.contains("last line"), "{end}");
+        assert_eq!(hit, find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(0))));
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(!render_to_string(&app, 40, 10).contains("last line"));
+
+        app.overlay = Overlay::LspDefinitions {
+            server_name: "local".into(), symbol_hint: "verify".into(), locations: vec![location], selected: 0,
+        };
+        assert!(render_to_string(&app, 40, 10).contains("lib.rs:192:7"));
+        assert!(app.hit_map.borrow().overlay_modal_area.unwrap().height <= 5);
+    }
+
+    #[test]
+    fn compact_popups_keep_controls_and_content_reachable() {
+        let (_tmp, mut app) = sample_app(40);
+        app.overlay = Overlay::AgentPicker { selected: 0, panes: vec![] };
+        let empty = render_to_string(&app, 40, 10);
+        assert!(empty.contains("No Rex agent panes detected.") && empty.contains("Esc close"), "{empty}");
+        app.overlay = Overlay::Help { scroll: usize::MAX };
+        let help = render_to_string(&app, 40, 10);
+        assert!(help.contains("thread actions"), "{help}");
+        app.overlay = Overlay::QuickSearch(QuickSearchState {
+            query: "secret".into(), selected: 0, mode: SearchMode::Content,
+            changed_only: false, case_sensitive: false,
+        });
+        let screen = render_to_string(&app, 40, 10);
+        let changed = find_hit_rect(&app, |t| matches!(t, ClickTarget::QuickSearchToggleChangedOnly));
+        let result = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(0)));
+        assert!(screen.lines().nth(result.y as usize).unwrap().contains("secret"), "{screen}");
+        app.handle_mouse(click_left(changed.x, changed.y));
+        assert!(matches!(app.overlay, Overlay::QuickSearch(QuickSearchState {changed_only: true, ..})));
+    }
+
+    #[test]
+    fn threads_drawer_fits_short_lists_and_keeps_mouse_targets_on_rows() {
+        let (_tmp, mut app) = sample_app(150);
+        let mut second = app.state.threads[0].clone();
+        second.id = ThreadId::from_index(2);
+        second.body = "Why skip whitespace?".into();
+        second.intent = ThreadIntent::Question;
+        second.status = ThreadStatus::Resolved;
+        app.state.threads.push(second);
+        app.overlay = Overlay::Threads { selected: 0, scroll: 0 };
+        let screen = render_to_string(&app, 150, 45);
+        let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        assert!(modal.height <= 13 && modal.width <= 96, "{screen}");
+        assert!(screen.contains("T1 Details") && screen.contains("a resolve"));
+        let row = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(1)));
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, ..click_left(row.x, row.y) });
+        let next = render_to_string(&app, 150, 45);
+        assert!(next.contains("T2 Details") && next.contains("R reopen"), "{next}");
+        assert!(!next.contains("a resolve"));
+        app.handle_mouse(click_left(row.x, row.y));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.diff_rows()[app.diff_cursor].thread_id(), Some("T2"));
+
+        app.state.threads.clear();
+        app.overlay = Overlay::Threads { selected: 0, scroll: 0 };
+        assert!(render_to_string(&app, 40, 10).contains("No threads yet"));
+        assert!(app.hit_map.borrow().overlay_modal_area.unwrap().height <= 5);
+    }
+
+    #[test]
+    fn threads_drawer_pages_full_conversations_independently_of_selection() {
+        for (width, height) in [(40, 10), (80, 24), (144, 42)] {
+            let (_tmp, mut app) = sample_app(width);
+            let mut thread = app.state.threads[0].clone();
+            thread.body = "First message".into();
+            thread.suggestion = Some("new_value()".into());
+            thread.replies[0].body = "長い返信と確認事項\n".repeat(60) + "last-marker";
+            app.state.threads = (1..=25).map(|i| {
+                let mut item = thread.clone();
+                item.id = ThreadId::from_index(i);
+                item
+            }).collect();
+            app.overlay = Overlay::Threads { selected: 0, scroll: 0 };
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            let first = render_to_string(&app, width, height);
+            assert!(first.contains("First message") && first.contains("PgUp/Dn"), "{first}");
+            assert!(!first.contains("last-marker"));
+            app.handle_key(key(KeyCode::PageDown));
+            let middle = render_to_string(&app, width, height);
+            assert!(middle.replace(' ', "").contains("長い返信"), "{middle}");
+            app.handle_key(key(KeyCode::End));
+            assert!(render_to_string(&app, width, height).contains("last-marker"));
+            app.handle_key(key(KeyCode::PageUp));
+            assert!(!render_to_string(&app, width, height).contains("last-marker"));
+            for _ in 0..24 {
+                app.handle_key(key(KeyCode::Char('j')));
+            }
+            let last = render_to_string(&app, width, height);
+            assert!(last.contains("First message") && last.contains("25 of 25"), "{last}");
+            let row = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(24)));
+            assert!(last.lines().nth(row.y as usize).unwrap().contains("T25"));
+            app.handle_mouse(click_left(0, 0));
+            assert_eq!(app.overlay, Overlay::None);
+        }
+    }
+
+    #[test]
+    fn review_spacing_preserves_compact_rows_and_drawer_targets() {
+        let (_tmp, mut app) = sample_app(128);
+        let wide = render_to_string(&app, 128, 36);
+        let rows: Vec<_> = wide.lines().collect();
+        assert!(rows[1].trim().is_empty());
+        assert!(rows[3].split('│').next().unwrap().trim().is_empty());
+        assert!(rows[4].contains("src/"), "{wide}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        for (width, height) in [(128, 36), (80, 24), (40, 10)] {
+            app.on_resize(width);
+            let screen = render_to_string(&app, width, height);
+            let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+            let first = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(0)));
+            assert_eq!(first.y - modal.y, if height == 10 { 1 } else { 2 });
+            assert!(screen.lines().nth(first.y as usize).unwrap().contains("T1"), "{screen}");
+        }
     }
 
     #[test]
@@ -6534,6 +6321,104 @@ mod tests {
     }
 
     #[test]
+    fn inline_thread_toggle_preserves_notes_selection_and_drawer_access() {
+        for layout in [DiffLayout::Unified, DiffLayout::Split] {
+            let (_tmp, mut app) = sample_app(130);
+            app.focus = Focus::Main;
+            app.view_mode = ViewMode::FullFileDiff;
+            app.diff_layout = layout;
+            app.state.agent_notes.push(crate::model::AgentNote {
+                id: "N1".into(),
+                anchor: app.state.threads[0].anchor.clone(),
+                kind: crate::model::NoteKind::Risk,
+                body: "Independent guidance".into(),
+                dismissed: false,
+            });
+            let state = app.state.clone();
+            let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            app.handle_key(key('g'));
+            app.handle_key(key('a'));
+            app.position_diff_cursor_at_line(12);
+            let original = app.diff_cursor;
+            app.selection_anchor = Some(original);
+            app.handle_key(key('t'));
+            assert_eq!(app.current_diff_cursor_line(), Some(12));
+            assert_eq!(app.selection_anchor, Some(app.diff_cursor));
+            app.clear_selection();
+            let hidden = render_to_string(&app, 130, 35);
+            assert!(hidden.contains("Independent guidance"), "{hidden}");
+            assert!(!hidden.contains("[T1]") && !hidden.contains("Reject empty"));
+            assert!(app.diff_rows().iter().all(|r| r.thread_id().is_none()));
+            app.handle_key(key('d'));
+            assert!(render_to_string(&app, 130, 35).contains("Reject empty"));
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            app.handle_key(key('g'));
+            app.handle_key(key('a'));
+            app.handle_key(key('t'));
+            let restored = render_to_string(&app, 130, 35);
+            assert!(restored.contains("Reject empty") && !restored.contains("Independent guidance"));
+            assert_eq!(app.diff_cursor, original);
+            assert_eq!(app.state, state);
+        }
+    }
+
+    #[test]
+    fn resolve_folds_to_header_and_enter_only_changes_visibility() {
+        for (view, layout) in [
+            (ViewMode::SymbolTree, DiffLayout::Unified),
+            (ViewMode::SymbolDiff, DiffLayout::Unified),
+            (ViewMode::FullFileDiff, DiffLayout::Split),
+        ] {
+            let (_tmp, mut app) = sample_app(130);
+            app.store = None;
+            app.focus = Focus::Main;
+            app.view_mode = view;
+            app.diff_layout = layout;
+            if view == ViewMode::SymbolTree {
+                app.toggle_symbol_expanded(0);
+            }
+            let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            app.handle_key(key('n'));
+            app.handle_key(key('j'));
+            app.handle_key(key('a'));
+            let resolved = app.state.clone();
+            assert_eq!(resolved.threads[0].status, ThreadStatus::Resolved);
+            let folded = render_to_string(&app, 130, 35);
+            assert!(folded.contains("▸  [T1]") && !folded.contains("Reject empty"), "{folded}");
+            app.handle_key(enter);
+            assert!(render_to_string(&app, 130, 35).contains("Added empty check"));
+            app.handle_key(enter);
+            app.handle_key(key('t'));
+            assert!(!render_to_string(&app, 130, 35).contains("(resolved)"));
+            app.handle_key(key('t'));
+            let restored = render_to_string(&app, 130, 35);
+            assert!(restored.contains("(resolved)") && !restored.contains("Added empty check"));
+            assert_eq!(app.state, resolved);
+        }
+    }
+
+    #[test]
+    fn resolving_in_drawer_while_hidden_restores_only_the_header() {
+        let (_tmp, mut app) = sample_app(80);
+        app.store = None;
+        app.view_mode = ViewMode::FullFileDiff;
+        let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        for ch in ['t', 'd', 'a'] {
+            app.handle_key(key(ch));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.current_diff_cursor_line(), Some(11));
+        assert!(!render_to_string(&app, 80, 24).contains("[T1]"));
+        app.handle_key(key('t'));
+        let restored = render_to_string(&app, 80, 24);
+        assert!(restored.contains("(resolved)") && !restored.contains("Reject empty"));
+        app.handle_key(key('n'));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(render_to_string(&app, 80, 24).contains("Reject empty"));
+    }
+
+    #[test]
     fn symbol_drilldown_renders_focused_diff_inline_threads_and_composer() {
         let (_tmp, mut app) = sample_app(120);
 
@@ -6574,7 +6459,7 @@ mod tests {
         assert_eq!(composer_screen.matches("constant_time_eq").count(), 1);
         assert!(rows[code + 1].contains("question · L11"), "{composer_screen}");
         assert!(rows[code + 2].contains("Why this secret?"));
-        assert!(rows[code + 6].contains("Enter Save") && rows[code + 6].contains("Enter Send"));
+        assert!(rows[code + 6].contains("Enter Save") && rows[code + 6].contains("Review"));
         assert!(rows[code + 7].contains("[T1]"));
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -6585,10 +6470,10 @@ mod tests {
         assert_eq!(app.state.threads[1].body, "Why this secret?");
         assert_eq!(app.state.threads[1].anchor.start_line, 11);
 
-        // Header should now show clickable [1 draft · Send All] pill.
+        // Header should now show clickable [1 draft · Preview] pill.
         let after_draft = render_to_string(&app, 120, 35);
         assert!(
-            after_draft.contains("[1 draft · Send All]"),
+            after_draft.contains("[1 draft · Preview]"),
             "expected pending drafts pill in header:\n{after_draft}"
         );
     }
@@ -6655,7 +6540,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         let drawer_pending = render_to_string(&app, 120, 35);
         assert!(
-            drawer_pending.contains("[Send All 1 Comment Now (S)]"),
+            drawer_pending.contains("[Preview 1 draft (p)]"),
             "expected batch Send All banner in threads drawer:\n{drawer_pending}"
         );
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -6692,6 +6577,7 @@ mod tests {
     #[test]
     fn notebook_viewport_preserves_global_rows_selection_and_pan() {
         let (_tmp, mut app) = sample_app(140);
+        app.display.wrap_override = Some(false);
         app.state.threads.clear();
         app.state.brief = None;
         app.view_mode = ViewMode::FullFileDiff;
@@ -6755,7 +6641,7 @@ mod tests {
         let url = "https://example.org/path/to/a/long/document?query=123";
         app.diffs[0].hunks[0].lines[2].text = format!("界\tlet u = \"{url}\";");
         for wrap in [false, true] {
-            app.display.wrap = wrap;
+            app.display.wrap_override = Some(wrap);
             app.code_offset = if wrap { 0 } else { 23 };
             render_to_string(&app, 60, 32);
             let map = app.hit_map.borrow();
@@ -6769,6 +6655,7 @@ mod tests {
     fn drag_copies_visible_code_without_chrome_or_wrap_breaks() {
         use crate::tui::display::select;
         let (_tmp, mut app) = sample_app(120);
+        app.display.wrap_override = Some(false);
         app.view_mode = ViewMode::FullFileDiff;
         app.diff_layout = DiffLayout::Split;
         app.state.brief = None;
@@ -6808,6 +6695,7 @@ mod tests {
     fn wrapped_rows_taller_than_the_screen_scroll_in_place() {
         for (width, layout) in [(60, DiffLayout::Unified), (120, DiffLayout::Split)] {
             let (_tmp, mut app) = sample_app(width);
+            app.display.wrap_override = Some(false);
             app.view_mode = ViewMode::FullFileDiff;
             app.diff_layout = layout;
             app.focus = Focus::Main;
@@ -6845,6 +6733,7 @@ mod tests {
             (120, ViewMode::FullFileDiff, DiffLayout::Split),
         ] {
             let (_tmp, mut app) = sample_app(width);
+            app.display.wrap_override = Some(false);
             app.view_mode = mode;
             app.diff_layout = layout;
             app.focus = Focus::Main;
@@ -6878,6 +6767,7 @@ mod tests {
             (120, ViewMode::FullFileDiff, DiffLayout::Split),
         ] {
             let (_tmp, mut app) = sample_app(width);
+            app.display.wrap_override = Some(false);
             app.view_mode = mode;
             app.diff_layout = layout;
             app.focus = Focus::Main;
@@ -7003,7 +6893,7 @@ mod tests {
         ));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
-        // Pressing `x` creates and dispatches an instant Explain thread with `Thinking…` card!
+        // Without a live destination Explain remains a draft.
         let before_threads = app.state.threads.len();
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         assert!(app.composer.is_none());
@@ -7011,11 +6901,9 @@ mod tests {
         let explain_thread = app.state.threads.last().unwrap();
         assert_eq!(explain_thread.intent, ThreadIntent::Explain);
         assert_eq!(explain_thread.anchor.start_line, 11);
-        let thinking_screen = render_to_string(&app, 130, 36);
-        assert!(
-            thinking_screen.contains("Thinking…"),
-            "expected Thinking… card for instant Explain:\n{thinking_screen}"
-        );
+        assert_eq!(explain_thread.status, ThreadStatus::Draft);
+        assert!(matches!(app.overlay, Overlay::Preview { .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // Press `h` on CodeLine to collapse symbol and jump back to SymbolHeader.
         app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
@@ -7422,6 +7310,8 @@ mod tests {
         assert_eq!(app.state.threads.len(), before_explain + 1);
         assert_eq!(app.state.threads.last().unwrap().intent, ThreadIntent::Explain);
 
+        assert!(matches!(app.overlay, Overlay::Preview { .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         // 5. Click scope pill in header -> opens ScopeMenu -> click outside dismisses it.
         let _ = render_to_string(&app, 130, 36);
         let scope_pill = find_hit_rect(&app, |t| matches!(t, ClickTarget::OpenScopeMenu));
@@ -7638,17 +7528,21 @@ mod tests {
         assert!(app.composer.is_none(), "drag should keep selection open instead of opening composer on mouseup");
         assert_eq!(app.selected_line_span(), Some((20, 22)));
 
-        // Press `c`, type comment, press Ctrl+Enter -> Send Now (status becomes Sent)!
+        // Ctrl+Enter without a linked agent must not silently copy or mark sent.
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
         for ch in "Inline helper cleanup.".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
         let sent_thread = app.state.threads.last().unwrap();
-        assert_eq!(sent_thread.status, ThreadStatus::Sent);
-        assert!(crate::rex::TEST_CLIPBOARD.take().contains("Inline helper cleanup."));
+        assert_eq!(sent_thread.status, ThreadStatus::Draft);
+        assert!(crate::rex::TEST_CLIPBOARD.take().is_empty());
         assert_eq!(sent_thread.anchor.start_line, 20);
         assert_eq!(sent_thread.anchor.end_line, 22);
+        assert!(matches!(app.overlay, Overlay::Preview { .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(crate::rex::TEST_CLIPBOARD.take().contains("Inline helper cleanup."));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // 3. Explained instant Explain thread shows reply + clickable `[✕ Dismiss (a)]`.
         app.state.threads.push(ReviewThread {
@@ -7825,7 +7719,7 @@ mod tests {
         }
         let content_ci = render_to_string(&app, 130, 36);
         assert!(
-            content_ci.contains("1 matches in 1 file(s)"),
+            content_ci.contains("1 match in 1 file"),
             "expected case-insensitive content match count:\n{content_ci}"
         );
         assert!(content_ci.contains("src/auth.rs (1)"), "\n{content_ci}");
@@ -7846,7 +7740,7 @@ mod tests {
         let chg_rect = find_hit_rect(&app, |t| matches!(t, ClickTarget::QuickSearchToggleChangedOnly));
         app.handle_mouse(click_left(chg_rect.x + 1, chg_rect.y));
         let content_chg = render_to_string(&app, 130, 36);
-        assert!(content_chg.contains("1 matches in 1 file(s)"), "\n{content_chg}");
+        assert!(content_chg.contains("1 match in 1 file"), "\n{content_chg}");
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.overlay, Overlay::None);
@@ -7932,6 +7826,7 @@ mod tests {
                 }],
             },
             selected_ref: 0,
+            scroll: 0,
         };
         let hover_screen = render_to_string(&app, 130, 36);
         assert!(hover_screen.contains("LSP Hover · rust-analyzer"), "\n{hover_screen}");
@@ -8525,21 +8420,21 @@ while True:
         };
 
         // Routine status text uses the secondary foreground without a severity marker.
-        app.status_message = Some("No agent brief attached yet.".into());
+        app.show_status("No agent brief attached yet.".into());
         let buf_info = render_footer_buf(&app);
-        let footer_y = 22u16;
+        let footer_y = 23u16;
         assert_eq!(buf_info[(1, footer_y)].symbol(), "N");
         assert_eq!(buf_info[(1, footer_y)].fg, app.theme.text_dim);
 
         // Warning message uses changed_fg.
-        app.status_message = Some("Agent busy; queued thread.".into());
+        app.show_status("Agent busy; queued thread.".into());
         let buf_warn = render_footer_buf(&app);
         assert_eq!(buf_warn[(1, footer_y)].symbol(), "!");
         assert_eq!(buf_warn[(1, footer_y)].fg, app.theme.changed_fg);
         assert_eq!(buf_warn[(3, footer_y)].fg, app.theme.changed_fg);
 
         // Error message uses deleted_fg.
-        app.status_message = Some("Diff reload error: failed".into());
+        app.show_status("Diff reload error: failed".into());
         let buf_err = render_footer_buf(&app);
         assert_eq!(buf_err[(1, footer_y)].symbol(), "✕");
         assert_eq!(buf_err[(1, footer_y)].fg, app.theme.deleted_fg);
@@ -8547,14 +8442,186 @@ while True:
     }
 
     #[test]
+    fn live_actions_respect_review_modes_and_share_keyboard_state() {
+        use crate::tui::actions::Action;
+        let (_tmp, mut app) = sample_app(88);
+        app.focus = Focus::Main;
+        app.view_mode = ViewMode::FullFileDiff;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let press = |ch| key(KeyCode::Char(ch));
+        let blocked = |app: &mut App| {
+            for action in [Action::Threads, Action::ToggleThreads, Action::ToggleNotes] {
+                assert!(app.apply_action(action).is_err());
+            }
+            assert!(!app.inline_threads.hidden && !app.guidance.visible);
+        };
+        assert!(app.apply_action(Action::ToggleNotes).is_err());
+        app.state.agent_notes.push(crate::model::AgentNote {
+            id: "N1".into(),
+            anchor: app.state.threads[0].anchor.clone(),
+            kind: crate::model::NoteKind::Risk,
+            body: "Check boundary".into(),
+            dismissed: false,
+        });
+        app.apply_action(Action::ToggleNotes).unwrap();
+        app.apply_action(Action::ToggleThreads).unwrap();
+        assert!(app.inline_threads.hidden && app.guidance.visible);
+        for ch in ['t', 'g', 'a'] {
+            app.handle_key(press(ch));
+        }
+        assert!(!app.inline_threads.hidden && !app.guidance.visible);
+        app.apply_action(Action::Threads).unwrap();
+        blocked(&mut app);
+        assert!(matches!(app.overlay, Overlay::Threads { .. }));
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(press('g'));
+        blocked(&mut app);
+        app.handle_key(press('/'));
+        app.handle_paste("src".into());
+        blocked(&mut app);
+        assert_eq!(app.nav.draft.as_deref(), Some("src"));
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(press(':'));
+        app.handle_key(press('2'));
+        blocked(&mut app);
+        assert_eq!(app.goto_line.as_deref(), Some("2"));
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(press('c'));
+        app.handle_paste("Keep my draft".into());
+        let before = render_to_string(&app, 88, 24);
+        assert!(before.contains("Keep my draft"));
+        blocked(&mut app);
+        assert_eq!(render_to_string(&app, 88, 24), before);
+    }
+
+    #[test]
+    fn footer_expiry_restores_file_without_changing_toggles_or_viewport() {
+        use std::time::{Duration, Instant};
+        let (_tmp, mut app) = sample_app(80);
+        app.state.brief = None;
+        app.focus = Focus::Main;
+        app.view_mode = ViewMode::FullFileDiff;
+        app.guidance.visible = true;
+        app.inline_threads.hidden = true;
+        let start = Instant::now();
+        app.show_status_at("Agent notes visible".into(), start);
+        assert!(!app.expire_status(start + Duration::from_millis(4999)));
+        let before = render_to_string(&app, 80, 24);
+        assert!(before.lines().last().unwrap().contains("Agent notes visible"));
+        let viewport = app.hit_map.borrow().main_area;
+        assert!(app.expire_status(start + Duration::from_secs(5)));
+        assert!(!app.expire_status(start + Duration::from_secs(6)));
+        let after = render_to_string(&app, 80, 24);
+        let footer = after.lines().last().unwrap();
+        assert!(footer.contains(&app.active_file().unwrap().path), "{footer}");
+        assert!(!footer.contains("Agent notes visible") && !footer.contains("Inline threads hidden"));
+        assert!(footer.contains("gn next") && footer.contains("t show") && footer.contains("? help"));
+        assert!(app.guidance.visible && app.inline_threads.hidden);
+        assert_eq!(app.hit_map.borrow().main_area, viewport);
+        assert!(before.lines().take(23).eq(after.lines().take(23)));
+    }
+
+    #[test]
+    fn newer_feedback_restarts_the_timeout_even_for_identical_text() {
+        use std::time::{Duration, Instant};
+        let (_tmp, mut app) = sample_app(80);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        app.show_status_at("First".into(), start);
+        app.show_status_at("Second".into(), at(4));
+        assert!(!app.expire_status(at(5)));
+        assert_eq!(app.status_message.as_deref(), Some("Second"));
+        app.show_status_at("Second".into(), at(8));
+        assert!(!app.expire_status(at(9)));
+        assert!(app.expire_status(at(13)));
+        app.show_status_at("Agent busy".into(), at(14));
+        assert!(app.expire_status(at(19)));
+        app.show_status_at("Cleared early".into(), at(20));
+        app.clear_status();
+        assert!(!app.expire_status(at(25)));
+    }
+
+    #[test]
+    fn footer_error_cancels_expiry_until_replaced() {
+        use std::time::{Duration, Instant};
+        let (_tmp, mut app) = sample_app(80);
+        let start = Instant::now();
+        app.show_status_at("First".into(), start);
+        app.show_status_at("Could not save note".into(), start + Duration::from_secs(4));
+        assert!(!app.expire_status(start + Duration::from_secs(60)));
+        let screen = render_to_string(&app, 80, 24);
+        assert!(screen.lines().last().unwrap().contains("✕ Could not save note"));
+        app.show_status_at("Saved".into(), start + Duration::from_secs(61));
+        assert!(app.expire_status(start + Duration::from_secs(66)));
+        assert!(app.status_message.is_none());
+    }
+
+    #[test]
+    fn footer_keeps_note_status_and_actions_on_one_row_without_resizing_code() {
+        for (width, height) in [(40, 10), (80, 24), (130, 36)] {
+            let (_tmp, mut app) = sample_app(width);
+            app.focus = Focus::Main;
+            app.view_mode = ViewMode::FullFileDiff;
+            app.state.agent_notes.push(crate::model::AgentNote {
+                id: "N1".into(),
+                anchor: app.state.threads[0].anchor.clone(),
+                kind: crate::model::NoteKind::Risk,
+                body: "Check the boundary".into(),
+                dismissed: false,
+            });
+            app.state.brief = None;
+            app.clear_status();
+            render_to_string(&app, width, height);
+            let viewport = app.hit_map.borrow().main_area.unwrap();
+            for visible in [true, false] {
+                for ch in ['g', 'a'] {
+                    app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+                }
+                let screen = render_to_string(&app, width, height);
+                let footer = screen.lines().last().unwrap();
+                assert_eq!(app.hit_map.borrow().main_area, Some(viewport));
+                assert_eq!(footer.starts_with(" Agent notes visible"), visible, "{screen}");
+                assert!(footer.ends_with("? help "), "{screen}");
+                if visible {
+                    assert!(footer.contains("   gn next"), "{screen}");
+                    if width >= 80 {
+                        assert!(footer.contains("gn next note") && footer.contains("c comment"), "{screen}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minimum_footer_preserves_help_and_reserves_space_for_the_filter_cursor() {
+        let (_tmp, mut app) = sample_app(40);
+        app.show_status(format!("Cannot load {}", "路径".repeat(30)));
+        let screen = render_to_string(&app, 40, 10);
+        let footer = screen.lines().last().unwrap();
+        assert!(footer.contains("Cannot load") && footer.contains('…'), "{screen}");
+        assert!(footer.ends_with("? help "), "{screen}");
+
+        for ch in ['g', '/'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_paste(format!("{}end", "界".repeat(30)));
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(26, 9)].symbol(), "d");
+        assert_eq!(buf[(29, 9)].symbol(), "E");
+        terminal.backend_mut().assert_cursor_position((27, 9));
+    }
+
+    #[test]
     fn keeps_keyboard_hints_visible_with_feedback_and_at_the_minimum() {
         let (_tmp, mut app) = sample_app(60);
         app.focus = Focus::Main;
         app.view_mode = ViewMode::FullFileDiff;
-        app.status_message = Some("Opened 文件.rs in Full Diff.".into());
+        app.show_status("Opened 文件.rs in Full Diff.".into());
         let standard = render_to_string(&app, 60, 24);
         let rows: Vec<_> = standard.lines().collect();
-        assert!(rows[22].contains("Opened") && rows[22].contains(".rs in Full Diff."));
+        assert!(rows[23].contains("Opened") && rows[23].contains(".rs in Full Diff."));
         assert_eq!(truncate_ellipsis("文件.rs", 5), "文件…");
         assert!(rows[23].contains("c comment") && rows[23].contains("? help"));
 
@@ -8845,7 +8912,7 @@ while True:
         );
 
         // Threads drawer (`d`) shows full reply in detail preview!
-        app.overlay = Overlay::Threads { selected: 0 };
+        app.overlay = Overlay::Threads { selected: 0, scroll: 0 };
         let drawer = render_to_string(&app, 110, 26);
         assert!(drawer.contains("T1 Details"), "\n{drawer}");
         assert!(drawer.contains("tail_sentinel_ok"), "\n{drawer}");
@@ -8946,29 +9013,30 @@ while True:
         assert_eq!(app.state.threads.len(), 1);
         assert_eq!(app.state.threads[0].status, ThreadStatus::Draft);
 
-        // Wide (130 cols) & narrow (78 cols) inline display both show full draft through `END`!
-        let wide = render_to_string(&app, 130, 34);
-        assert!(wide.contains("Section-01"), "\n{wide}");
-        assert!(
-            wide.contains("final check END"),
-            "260-char draft must not be clipped on wide pane:\n{wide}"
-        );
-
-        app.on_resize(78);
-        let narrow = render_to_string(&app, 78, 34);
-        assert!(narrow.contains("Section-01"), "\n{narrow}");
-        assert!(
-            narrow.contains("final check END"),
-            "260-char draft must not be clipped on 78-col narrow pane:\n{narrow}"
-        );
+        // A line break can land inside the final phrase. Check every wrapped word.
+        for width in [130, 78] {
+            app.on_resize(width);
+            let screen = render_to_string(&app, width, 34);
+            let body = screen.lines()
+                .filter_map(|line| line.rsplit_once('│').map(|(_, text)| text.trim()))
+                .skip_while(|text| !text.starts_with("Section-01"))
+                .take_while(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(body.starts_with(draft_260), "{screen}");
+        }
 
         // Threads drawer (`d`) shows full draft in detail pane, and Enter jumps back with `END` visible!
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         let drawer = render_to_string(&app, 90, 26);
-        assert!(
-            drawer.contains("final check END"),
-            "Threads drawer detail pane must show full 260-char draft:\n{drawer}"
-        );
+        let detail = drawer.lines()
+            .skip_while(|line| !line.contains("T1 Details"))
+            .skip(1)
+            .filter_map(|line| line.split('│').nth(1))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(detail.contains(draft_260), "{drawer}");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let after_jump = render_to_string(&app, 78, 34);
         assert!(after_jump.contains("final check END"), "\n{after_jump}");
@@ -9034,6 +9102,63 @@ while True:
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.composer.is_none());
         assert_eq!(app.state.threads.len(), threads_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curated_delivery_limits_round_and_paste_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, mut app) = sample_app(100);
+        let root = tmp.path().join("work");
+        fs::create_dir(&root).unwrap();
+        assert!(Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+        app.repo.root = root;
+        let mock = tmp.path().join("local-mock");
+        let log = tmp.path().join("delivery");
+        let mode = tmp.path().join("mode");
+        fs::write(&mock, format!(r#"#!/bin/sh
+case "$1" in
+  block) printf '{{"records":[{{"state":"%s","app":"agy"}}]}}' "$(cat '{}')" ;;
+  capture) exit 0 ;;
+  send) cat > '{}'; exit 1 ;;
+esac
+"#,mode.display(),log.display())).unwrap();
+        fs::set_permissions(&mock,fs::Permissions::from_mode(0o700)).unwrap();
+        app.rex = Some(crate::rex::RexClient { rex_bin:mock, current_block:None });
+        app.state.rex.agent_block_id = Some("block:local-12345678".into());
+        app.state.threads[0].status = ThreadStatus::Draft;
+        app.state.threads[0].intent = ThreadIntent::Explain;
+        let mut excluded = app.state.threads[0].clone();
+        excluded.id = ThreadId::from_index(2);
+        excluded.status = ThreadStatus::Reopened;
+        excluded.body = "not selected".into();
+        app.state.threads.push(excluded.clone());
+        let store = app.store.clone().unwrap();
+        store.save(&app.state).unwrap();
+        let before = app.state.clone();
+        let key = |ch| KeyEvent::new(KeyCode::Char(ch),KeyModifiers::NONE);
+        fs::write(&mode,"idle").unwrap();
+        for ch in ['s','j',' '] { app.handle_key(key(ch)); }
+        let screen = render_to_string(&app,100,24);
+        assert!(screen.contains("#12345678") && screen.contains("1/2 selected"),"{screen}");
+        assert!(!log.exists());
+        app.handle_key(key('s'));
+        let sent = fs::read_to_string(&log).unwrap();
+        assert!(sent.contains("T1") && !sent.contains("not selected"));
+        let disk = store.load_by_id(before.id.as_str()).unwrap();
+        assert_eq!(disk.threads,before.threads);
+        assert_eq!(disk.snapshots,before.snapshots);
+        assert_eq!(app.state.round,before.round);
+        fs::write(&mode,"working").unwrap();
+        app.handle_key(key('s'));
+        assert!(app.batch.offer.is_some());
+        assert_eq!(app.state.round,before.round);
+        app.handle_key(key('Q'));
+        let disk = store.load_by_id(before.id.as_str()).unwrap();
+        assert_eq!(disk.threads[0].status,ThreadStatus::Queued);
+        assert!(!disk.threads[0].wants_auto_submit());
+        assert_eq!(disk.threads[1],excluded);
+        assert_eq!(disk.latest_snapshot().unwrap().baseline.as_ref().unwrap().thread_ids,vec![ThreadId::from_index(1)]);
     }
 
     #[cfg(unix)]
@@ -9122,6 +9247,7 @@ while True:
         // 1. Two drafts -> press `s` pastes WITHOUT --submit, shows actionable hint & header pill.
         add_draft(&mut app, 9, "Why 12 chars minimum?");
         add_draft(&mut app, 11, "Should cost == 0 return true?");
+        app.open_preview();
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
 
         assert!(app.pending_paste_submit.is_some());
@@ -9195,6 +9321,7 @@ while True:
 
         // 2. Draft guard: user replaces pasted prompt with unrelated draft -> Shift+S refuses Enter.
         add_draft(&mut app, 12, "Check timeout constant");
+        app.open_preview();
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
         assert!(app.pending_paste_submit.is_some());
         fs::write(
@@ -9233,6 +9360,7 @@ while True:
         )
         .unwrap();
         add_draft(&mut app, 13, "Check logging level");
+        app.open_preview();
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
         assert!(app.pending_paste_submit.is_some());
         // Simulate manual Enter clearing the agent composer back to idle placeholder.
@@ -9265,10 +9393,15 @@ while True:
 
         // 4. Adding a new draft while a pasted prompt sits unsubmitted in composer -> queued safely!
         add_draft(&mut app, 14, "First pasted draft");
+        app.open_preview();
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
         assert!(app.pending_paste_submit.is_some());
         add_draft(&mut app, 15, "New draft while pasted prompt is still in composer");
+        app.open_preview();
         app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        assert_eq!(app.state.threads.last().unwrap().status, ThreadStatus::Draft);
+        assert!(app.batch.offer.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT));
         let last_thread = app.state.threads.last().unwrap();
         assert_eq!(
             last_thread.status,
@@ -9279,7 +9412,7 @@ while True:
             app.status_message
                 .as_deref()
                 .unwrap_or_default()
-                .contains("still has pasted prompt"),
+                .contains("Queued 1"),
             "unexpected status when queueing behind pasted prompt: {:?}",
             app.status_message
         );

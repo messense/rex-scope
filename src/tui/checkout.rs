@@ -1,9 +1,11 @@
+use super::render::popup::{self, Popup};
 use super::*;
 use ratatui::Frame;
 use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use std::path::PathBuf;
+use unicode_width::UnicodeWidthStr;
 
 struct Destination {
     root: PathBuf,
@@ -108,46 +110,56 @@ impl Picker {
             .collect()
     }
 
-    fn start(&self, modal: Rect) -> usize {
-        render::compute_scroll(
-            self.selected,
-            self.matches().len(),
-            modal.height.saturating_sub(4) as usize,
-        )
-    }
-
     pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App) {
         let t = &app.theme;
-        let modal = render::centered_rect(area, 88, area.height.saturating_sub(3).min(19));
-        frame.render_widget(Clear, modal);
-        app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" Worktrees & submodules ")
-            .title_bottom(" ↑↓ select · Enter open · Esc close ")
-            .border_style(Style::default().fg(t.border_active))
-            .style(render::modal_block_style(t));
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
+        let choices = self.matches();
+        let inner = Popup::picker(area, 96).draw(
+            frame,
+            app,
+            "Worktrees & submodules",
+            "↑↓ select   Enter open   Esc close",
+            2 + choices.len().max(1),
+        );
+        let current = app.repo.root.to_string_lossy();
         let mut lines = vec![
-            Line::styled(format!(" › {}▏", self.query), Style::default().fg(t.accent)),
+            popup::query(
+                t,
+                &self.query,
+                "Filter worktrees and submodules",
+                inner.width,
+            ),
             Line::styled(
-                format!(" Current · {}", app.repo.root.display()),
+                format!(
+                    "Current · {}",
+                    popup::tail(&current, inner.width.saturating_sub(10) as usize)
+                ),
                 Style::default().fg(t.text_dim),
             ),
         ];
-        let choices = self.matches();
         if choices.is_empty() {
             lines.push(Line::raw(" No matches"));
         }
         for (i, d) in choices
             .iter()
             .enumerate()
-            .skip(self.start(modal))
+            .skip(render::compute_scroll(
+                self.selected,
+                choices.len(),
+                inner.height.saturating_sub(2) as usize,
+            ))
             .take(inner.height.saturating_sub(2) as usize)
         {
+            app.hit_map.borrow_mut().push(
+                Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+                ClickTarget::OverlayItem(i),
+            );
             let path = d.root.to_string_lossy();
-            let label = format!(" {}  {}", d.label, path);
+            let width = inner.width as usize;
+            let name = render::truncate_ellipsis(&d.label, width / 2);
+            let label = format!(
+                "{name}  {}",
+                popup::tail(&path, width.saturating_sub(name.width() + 2))
+            );
             lines.push(Line::styled(
                 label,
                 render::list_selection_style(t, i == self.selected, true),
@@ -160,13 +172,13 @@ impl Picker {
 impl App {
     pub(super) fn show_checkouts(&mut self) {
         if self.repo.vcs != crate::model::VcsKind::Git {
-            self.status_message = Some("Worktrees and submodules require Git.".into());
+            self.show_status("Worktrees and submodules require Git.".into());
             return;
         }
         match destinations(&self.repo) {
-            Err(e) => self.status_message = Some(format!("Cannot list checkouts: {e}")),
+            Err(e) => self.show_status(format!("Cannot list checkouts: {e}")),
             Ok(choices) if choices.is_empty() => {
-                self.status_message = Some("No other worktrees or initialized submodules.".into())
+                self.show_status("No other worktrees or initialized submodules.".into())
             }
             Ok(choices) => {
                 self.checkout = Some(Picker {
@@ -207,7 +219,12 @@ impl App {
         }
     }
 
-    pub(super) fn checkout_mouse(&mut self, mouse: MouseEvent, modal: Option<Rect>) {
+    pub(super) fn checkout_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        modal: Option<Rect>,
+        hit: Option<ClickTarget>,
+    ) {
         let Some(modal) = modal else { return };
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -219,15 +236,12 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if !rect_contains(modal, mouse.column, mouse.row) {
                     self.checkout = None;
-                } else if mouse.row >= modal.y + 3
-                    && mouse.row < modal.bottom() - 1
+                } else if let Some(ClickTarget::OverlayItem(i)) = hit
                     && let Some(picker) = &mut self.checkout
+                    && i < picker.matches().len()
                 {
-                    let i = picker.start(modal) + (mouse.row - modal.y - 3) as usize;
-                    if i < picker.matches().len() {
-                        picker.selected = i;
-                        self.checkout_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-                    }
+                    picker.selected = i;
+                    self.checkout_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                 }
             }
             _ => {}
@@ -327,7 +341,23 @@ mod tests {
         assert_eq!(app.state.threads.len(), 1);
         app.handle_key(key(KeyCode::Char('W')));
         app.handle_key(key(KeyCode::Char('f')));
-        app.handle_key(key(KeyCode::Enter));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render::draw(frame, &app)).unwrap();
+        let row = app
+            .hit_map
+            .borrow()
+            .regions
+            .iter()
+            .find_map(|(rect, target)| {
+                matches!(target, ClickTarget::OverlayItem(0)).then_some(*rect)
+            })
+            .unwrap();
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        });
         let target = app.pending_checkout.take().unwrap();
         app.switch_checkout(&target, &mut memory).unwrap();
         assert_eq!(app.repo.root.file_name().unwrap(), "other checkout");

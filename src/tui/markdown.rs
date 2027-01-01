@@ -188,15 +188,15 @@ impl App {
             return;
         };
         if detect_lang(&file.path) != Some(LangKind::Markdown) {
-            self.status_message = Some("Preview is available for .md and .markdown files.".into());
+            self.show_status("Preview is available for .md and .markdown files.".into());
             return;
         }
         let Some(source) = self.file_lines_cache.get(&file.path) else {
-            self.status_message = Some("No working file to preview.".into());
+            self.show_status("No working file to preview.".into());
             return;
         };
         if source.iter().map(|s| s.len() + 1).sum::<usize>() > 512 * 1024 {
-            self.status_message = Some("Markdown preview is limited to 512 KiB.".into());
+            self.show_status("Markdown preview is limited to 512 KiB.".into());
             return;
         }
         self.preview = Some(Preview {
@@ -206,12 +206,12 @@ impl App {
         });
         self.focus = Focus::Main;
         self.clear_selection();
-        self.status_message = Some("Markdown · m source · c comment · click link to open".into());
+        self.show_status("Markdown · m source · c comment · click link to open".into());
     }
 
     fn visit_url(&mut self, url: &str) {
         if let Err(e) = crate::editor::open_url(url) {
-            self.status_message = Some(format!("Cannot open link: {e}"));
+            self.show_status(format!("Cannot open link: {e}"));
         }
     }
 
@@ -256,8 +256,7 @@ impl App {
                 {
                     return false;
                 }
-                self.status_message =
-                    Some("This worktree line isn't in the selected revision.".into());
+                self.show_status("This worktree line isn't in the selected revision.".into());
             }
             _ => {
                 let line = preview.source();

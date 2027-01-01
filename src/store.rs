@@ -124,6 +124,25 @@ impl Store {
         self.root.join(repo_hash(repo_root))
     }
 
+    // A repository-local UI preference, independent of review JSON and its watcher.
+    pub(crate) fn tests_hidden(&self, root: &str) -> bool {
+        self.repo_dir(root).join(".hide-tests").is_file()
+    }
+
+    pub(crate) fn set_tests_hidden(&self, root: &str, hidden: bool) -> Result<()> {
+        let dir = self.repo_dir(root);
+        let path = dir.join(".hide-tests");
+        if hidden {
+            fs::create_dir_all(&dir)?;
+            OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+        } else if let Err(err) = fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
     fn review_path(&self, repo_root: &str, review_id: &str) -> PathBuf {
         self.repo_dir(repo_root).join(format!("{review_id}.json"))
     }

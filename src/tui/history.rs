@@ -73,7 +73,7 @@ impl App {
             (&mut self.history.back, &mut self.history.forward)
         };
         let Some(dest) = from.pop() else {
-            self.status_message = Some("No more locations.".into());
+            self.show_status("No more locations.".into());
             return;
         };
         if let Some(here) = here {
@@ -121,6 +121,6 @@ impl App {
             self.diff_cursor = dest.row;
             self.clamp_diff_cursor();
         }
-        self.status_message = None;
+        self.clear_status();
     }
 }

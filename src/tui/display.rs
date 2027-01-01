@@ -13,17 +13,15 @@ use super::{
 pub(super) struct DisplayState {
     rail_width: Option<u16>,
     pub(super) drag: Option<Drag>,
-    pub(super) wrap: bool,
+    pub(super) wrap_override: Option<bool>,
     pub(super) wrap_offset: usize,
 }
 
 impl DisplayState {
     pub(super) fn rail_width(&self, width: u16) -> u16 {
         let scaled = |percent| (u32::from(width) * percent / 100u32) as u16;
-        let default = if width >= 120 {
-            scaled(24).clamp(24, 34)
-        } else if width >= NARROW_WIDTH_THRESHOLD {
-            scaled(22).clamp(20, 25)
+        let default = if width >= NARROW_WIDTH_THRESHOLD {
+            scaled(26).clamp(25, 34)
         } else {
             scaled(25).clamp(16, 22)
         };
@@ -38,8 +36,60 @@ fn max_width(width: u16) -> u16 {
 }
 
 impl App {
+    pub(super) fn content_width(&self, width: u16) -> u16 {
+        let main = if self.is_rail_visible(width) {
+            width.saturating_sub(self.display.rail_width(width))
+        } else {
+            width
+        };
+        main.saturating_sub(if main >= 80 { 2 } else { 0 })
+    }
+
+    pub(super) fn wraps_code(&self) -> bool {
+        self.display.wrap_override.unwrap_or_else(|| {
+            let main = self.content_width(self.last_width);
+            let code = if self.view_mode != super::ViewMode::SymbolTree
+                && self.effective_diff_layout(self.last_width) == super::DiffLayout::Split
+            {
+                (main.saturating_sub(1) / 2).saturating_sub(8)
+            } else {
+                main.saturating_sub(if main < 72 { 8 } else { 15 })
+            };
+            code < 76
+        })
+    }
+
+    pub(super) fn change_rail(&mut self, visible: Option<bool>, size: Option<u16>) {
+        let old = self.effective_diff_layout(self.last_width);
+        let previous = (self.rail_override, self.display.rail_width);
+        self.rail_override = visible;
+        self.display.rail_width = size;
+        self.display.wrap_offset = 0;
+        self.code_offset = 0;
+        if self.view_mode != super::ViewMode::SymbolTree
+            && self.effective_diff_layout(self.last_width) != old
+        {
+            (self.rail_override, self.display.rail_width) = previous;
+            let line = self.current_diff_cursor_line();
+            let header = self.header_at_cursor();
+            self.rail_override = visible;
+            self.display.rail_width = size;
+            if let Some(line) = line {
+                self.position_diff_cursor_at_line(line);
+            } else if let Some(idx) = header {
+                self.focus_hunk(idx);
+            } else {
+                self.clamp_diff_cursor();
+            }
+        }
+    }
+
+    pub(super) fn change_rail_visibility(&mut self, visible: bool) {
+        self.change_rail(Some(visible), self.display.rail_width);
+    }
+
     pub(super) fn scroll_wrapped_line(&mut self, delta: isize) -> bool {
-        if !self.display.wrap {
+        if !self.wraps_code() {
             return false;
         }
         let old = self.display.wrap_offset;
@@ -54,7 +104,10 @@ impl App {
             .display
             .rail_width(self.last_width)
             .saturating_add_signed(delta);
-        self.display.rail_width = Some(width.clamp(16, max_width(self.last_width)));
+        self.change_rail(
+            self.rail_override,
+            Some(width.clamp(16, max_width(self.last_width))),
+        );
     }
 
     pub(super) fn handle_display_mouse(&mut self, mouse: MouseEvent, rail: Option<Rect>) -> bool {
@@ -80,7 +133,8 @@ impl App {
                         && let Some(url) = code.url_at(mouse.column)
                     {
                         if let Err(err) = crate::editor::open_url(url) {
-                            self.status_message = Some(format!("Opening link failed: {err}"));
+                            drop(map);
+                            self.show_status(format!("Opening link failed: {err}"));
                         }
                         return true;
                     }
@@ -98,12 +152,11 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) => {
                 match &mut self.display.drag {
                     Some(Drag::Rail) => {
-                        self.display.rail_width = Some(
-                            mouse
-                                .column
-                                .saturating_add(1)
-                                .clamp(16, max_width(self.last_width)),
-                        );
+                        let size = mouse
+                            .column
+                            .saturating_add(1)
+                            .clamp(16, max_width(self.last_width));
+                        self.change_rail(self.rail_override, Some(size));
                     }
                     Some(Drag::Text { end, .. }) => *end = position,
                     None => return false,
@@ -114,7 +167,10 @@ impl App {
                 match self.display.drag.take() {
                     Some(Drag::Rail) => {}
                     Some(Drag::Text {
-                        start, end, left, click,
+                        start,
+                        end,
+                        left,
+                        click,
                     }) => {
                         if start == position || start == end {
                             if let Some(target) = click {
@@ -130,11 +186,10 @@ impl App {
                                 None,
                             );
                             if !text.is_empty() {
-                                self.status_message =
-                                    Some(match RexClient::copy_to_clipboard(&text) {
-                                        Ok(()) => "Copied selected code.".into(),
-                                        Err(err) => format!("Clipboard copy failed: {err}"),
-                                    });
+                                self.show_status(match RexClient::copy_to_clipboard(&text) {
+                                    Ok(()) => "Copied selected code.".into(),
+                                    Err(err) => format!("Clipboard copy failed: {err}"),
+                                });
                             }
                         }
                     }
@@ -271,28 +326,33 @@ pub(super) fn split_gutter(line: Option<u32>) -> usize {
     digits(line) + 4
 }
 
-impl DisplayState {
-    pub(super) fn height(&self, text: &str, width: usize, limit: usize) -> usize {
-        if !self.wrap || width < 2 || (text.len() <= width && !text.contains('\t')) {
+pub(super) fn continuation_indent(width: usize) -> usize {
+    if width >= 24 { 2 } else { 0 }
+}
+
+impl App {
+    pub(super) fn code_height(&self, text: &str, width: usize, limit: usize) -> usize {
+        if !self.wraps_code() || width < 2 || (text.len() <= width && !text.contains('\t')) {
             return 1;
         }
         let mut height = 1;
         let mut col = 0;
+        let indent = continuation_indent(width);
         for g in Span::raw(text).styled_graphemes(Style::default()) {
-            if g.symbol == "\t" {
-                col += 4;
-                height += (col - 1) / width;
-                col = (col - 1) % width + 1;
+            let (repeat, cells) = if g.symbol == "\t" {
+                (4, 1)
             } else {
-                let cells = g.symbol.width();
+                (1, g.symbol.width())
+            };
+            for _ in 0..repeat {
                 if col + cells > width {
                     height += 1;
-                    col = 0;
+                    if height >= limit {
+                        return limit.max(1);
+                    }
+                    col = indent;
                 }
                 col += cells;
-            }
-            if height >= limit {
-                return limit.max(1);
             }
         }
         height
@@ -305,6 +365,7 @@ pub(super) fn wrap_spans(
     limit: usize,
     mut skip: usize,
 ) -> (Vec<Vec<Span<'static>>>, usize) {
+    let mut available = width;
     let mut first_column = 0;
     let mut rows = Vec::new();
     let mut row = Vec::new();
@@ -313,7 +374,8 @@ pub(super) fn wrap_spans(
         let mut fragment = String::new();
         for g in span.styled_graphemes(Style::default()) {
             let cells = g.symbol.width();
-            if col + cells > width {
+            if col + cells > available {
+                available = width - continuation_indent(width);
                 if !fragment.is_empty() {
                     row.push(Span::styled(std::mem::take(&mut fragment), span.style));
                 }

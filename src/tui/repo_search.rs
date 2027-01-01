@@ -1,12 +1,14 @@
+use super::render::popup::{self, Popup};
 use super::*;
 use ratatui::Frame;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use unicode_width::UnicodeWidthStr;
 
 const LIMIT: usize = 500;
 
@@ -130,27 +132,15 @@ impl RepoSearch {
         });
     }
 
-    fn start(&self, modal: Rect) -> usize {
-        render::compute_scroll(
-            self.selected,
-            self.matches.len(),
-            modal.height.saturating_sub(4) as usize,
-        )
-    }
-
     pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App) {
         let t = &app.theme;
-        let modal = render::centered_rect(area, 88, area.height.saturating_sub(3).min(24));
-        app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-        frame.render_widget(Clear, modal);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" Search worktree ")
-            .title_bottom(" ↑↓ select · Enter open · Esc close ")
-            .border_style(Style::default().fg(t.border_active))
-            .style(render::modal_block_style(t));
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
+        let inner = Popup::picker(area, 104).draw(
+            frame,
+            app,
+            "Search worktree",
+            "↑↓ select   Enter open   Esc close",
+            2 + self.matches.len().max(1),
+        );
         let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
         let status = if let Some(e) = &self.error {
             e.clone()
@@ -165,13 +155,9 @@ impl RepoSearch {
         };
         let case = if self.exact_case { "Aa" } else { "aa" };
         let mut lines = vec![
-            Line::from(vec![
-                Span::styled(" › ", accent),
-                Span::raw(self.query.as_str()),
-                Span::styled("▏", accent),
-            ]),
+            popup::query(t, &self.query, "Search the worktree", inner.width),
             Line::styled(
-                format!(" [Alt+C {case}]  {status}"),
+                format!("Alt+C {case}  ·  {status}"),
                 Style::default().fg(t.text_dim),
             ),
         ];
@@ -179,9 +165,17 @@ impl RepoSearch {
             .matches
             .iter()
             .enumerate()
-            .skip(self.start(modal))
+            .skip(render::compute_scroll(
+                self.selected,
+                self.matches.len(),
+                inner.height.saturating_sub(2) as usize,
+            ))
             .take(inner.height.saturating_sub(2) as usize)
         {
+            app.hit_map.borrow_mut().push(
+                Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+                ClickTarget::OverlayItem(i),
+            );
             let selected = i == self.selected;
             let style = render::list_selection_style(t, selected, true);
             let path = render::truncate_ellipsis(&m.path, inner.width as usize / 3);
@@ -190,22 +184,18 @@ impl RepoSearch {
             } else {
                 accent
             };
-            lines.push(
-                Line::from(vec![
-                    Span::styled(
-                        format!(" {path}:{}  ", m.line),
-                        if selected {
-                            style
-                        } else {
-                            Style::default().fg(t.changed_fg)
-                        },
-                    ),
-                    Span::raw(&m.context),
-                    Span::styled(&m.term, term),
-                    Span::raw(&m.tail),
-                ])
-                .style(style),
-            );
+            let location = format!("{path}:{}  ", m.line);
+            let budget = (inner.width as usize).saturating_sub(location.width());
+            let mut spans = vec![Span::styled(
+                location,
+                if selected {
+                    style
+                } else {
+                    Style::default().fg(t.changed_fg)
+                },
+            )];
+            spans.extend(popup::snippet(&m.context, &m.term, &m.tail, budget, term));
+            lines.push(Line::from(spans).style(style));
         }
         frame.render_widget(Paragraph::new(lines), inner);
     }
@@ -276,7 +266,12 @@ impl App {
         }
     }
 
-    pub(super) fn repo_search_mouse(&mut self, mouse: MouseEvent, modal: Option<Rect>) {
+    pub(super) fn repo_search_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        modal: Option<Rect>,
+        hit: Option<ClickTarget>,
+    ) {
         let Some(modal) = modal else { return };
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -288,11 +283,8 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if !rect_contains(modal, mouse.column, mouse.row) {
                     self.repo_search = None;
-                } else if mouse.row >= modal.y + 3
-                    && mouse.row < modal.bottom() - 1
-                    && let Some(s) = &self.repo_search
-                {
-                    self.open_repo_match(s.start(modal) + (mouse.row - modal.y - 3) as usize);
+                } else if let Some(ClickTarget::OverlayItem(i)) = hit {
+                    self.open_repo_match(i);
                 }
             }
             _ => {}

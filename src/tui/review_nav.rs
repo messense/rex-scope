@@ -6,6 +6,8 @@ pub(super) struct ReviewNav {
     pub draft: Option<String>,
     pub hide_reviewed: bool,
     pub advance: bool,
+    pub hide_tests: bool,
+    pub revealed_test: Option<String>,
 }
 
 impl ReviewNav {
@@ -13,7 +15,7 @@ impl ReviewNav {
         self.draft.as_deref().unwrap_or(&self.paths)
     }
     pub fn filtered(&self) -> bool {
-        self.hide_reviewed || !self.query().is_empty()
+        self.hide_tests || self.hide_reviewed || !self.query().is_empty()
     }
     fn matches(&self, path: &str) -> bool {
         let mut includes = false;
@@ -33,8 +35,23 @@ impl ReviewNav {
 }
 
 impl App {
+    pub(super) fn test_hidden(&self, file: &FileDiff) -> bool {
+        self.nav.hide_tests
+            && file.importance == crate::model::FileImportance::Tests
+            && self.nav.revealed_test.as_deref() != Some(file.path.as_str())
+    }
+
+    pub(super) fn reveal_test(&mut self, idx: usize) {
+        self.nav.revealed_test = self
+            .diffs
+            .get(idx)
+            .filter(|f| self.nav.hide_tests && f.importance == crate::model::FileImportance::Tests)
+            .map(|f| f.path.clone());
+    }
+
     pub(super) fn passes_filters(&self, file: &FileDiff) -> bool {
-        self.nav.matches(&file.path)
+        !self.test_hidden(file)
+            && self.nav.matches(&file.path)
             && (!self.nav.hide_reviewed
                 || !self.is_file_reviewed(file)
                 || self
@@ -55,7 +72,7 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.nav.draft = None;
-                self.status_message = None;
+                self.clear_status();
             }
             KeyCode::Enter => {
                 self.nav.paths = input.trim().to_owned();
@@ -95,18 +112,33 @@ impl App {
             self.select_file_by_idx(*first);
         }
         self.sync_rail_to_active_file();
-        self.status_message = if visible.is_empty() {
-            Some("No visible matches · g/ paths · gU reviewed".into())
+        if visible.is_empty() {
+            self.show_status(if self.nav.hide_tests {
+                "No visible files · gt tests · g/ paths".into()
+            } else {
+                "No visible matches · g/ paths · gU reviewed".into()
+            });
         } else {
-            None
-        };
+            self.clear_status();
+        }
     }
 
     pub(super) fn review_nav_key(&mut self, key: KeyCode) -> bool {
         match key {
             KeyCode::Char('/') => {
                 self.nav.draft = Some(self.nav.paths.clone());
-                self.status_message = None;
+                self.clear_status();
+            }
+            KeyCode::Char('t') => {
+                self.nav.hide_tests = !self.nav.hide_tests;
+                self.nav.revealed_test = None;
+                self.apply_filters();
+                if let Some(store) = &self.store
+                    && let Err(err) =
+                        store.set_tests_hidden(&self.state.repo_root, self.nav.hide_tests)
+                {
+                    self.show_status(format!("Could not remember test visibility: {err}"));
+                }
             }
             KeyCode::Char('U') => {
                 self.nav.hide_reviewed = !self.nav.hide_reviewed;
@@ -114,7 +146,7 @@ impl App {
             }
             KeyCode::Char('A') => {
                 self.nav.advance = !self.nav.advance;
-                self.status_message = Some(
+                self.show_status(
                     if self.nav.advance {
                         "Advance after marking reviewed."
                     } else {
@@ -186,7 +218,7 @@ impl App {
             .map(|i| items[i])
             .find(|(_, _, reviewed)| !*reviewed);
         let Some((idx, sym, _)) = target else {
-            self.status_message = Some("No unreviewed items in this selection.".into());
+            self.show_status("No unreviewed items in this selection.".into());
             return;
         };
         self.push_jump_origin();
@@ -203,7 +235,7 @@ impl App {
             self.view_mode = ViewMode::FullFileDiff;
             self.diff_cursor = 0;
         }
-        self.status_message = None;
+        self.clear_status();
     }
 }
 
