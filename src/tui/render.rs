@@ -6050,6 +6050,46 @@ mod tests {
         assert_eq!(app.pending_send_count(), 1);
     }
 
+    #[test]
+    fn pull_request_keeps_selected_comment_across_reflow_and_jumps_to_source() {
+        use crate::forge::{Comment, Location, PullRequest};
+        let (_tmp, mut app) = sample_app(130);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.overlay = Overlay::PullRequest;
+        app.pr = crate::tui::pr::Panel::Loading(rx);
+        tx.send(Ok(PullRequest {
+            number: 12,
+            title: "Verify token".into(),
+            url: "https://git.example.org/org/project/pull/12".into(),
+            author: "dev".into(),
+            state: "OPEN".into(),
+            source: "topic".into(),
+            target: "main".into(),
+            body: "Review this change carefully. ".repeat(16),
+            checks: vec![],
+            discussion: vec![Comment {
+                author: "reviewer".into(),
+                body: "Check this line".into(),
+                review_state: None,
+                location: Some(Location {
+                    path: "src/auth.rs".into(),
+                    line: Some(11),
+                    old_side: false,
+                    outdated: false,
+                }),
+            }],
+            warnings: vec![],
+        })).unwrap();
+        assert!(app.poll_pr());
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        app.on_resize(40);
+        let output = render_to_string(&app, 40, 10);
+        assert!(output.contains("src/auth.rs:11"), "{output}");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.current_diff_cursor_line(), Some(11));
+    }
+
     fn render_to_string(app: &App, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();

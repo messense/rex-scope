@@ -135,7 +135,16 @@ impl Panel {
         if width >= 40
             && let Self::Ready(page) = self
         {
+            let selected = page
+                .links
+                .iter()
+                .position(|(rows, _)| rows.contains(&page.cursor));
             page.layout(width, theme);
+            if let Some(index) = selected
+                && let Some((rows, _)) = page.links.get(index)
+            {
+                page.cursor = rows.start;
+            }
         }
     }
 
