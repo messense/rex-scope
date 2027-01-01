@@ -130,17 +130,22 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
         }
     };
 
+    if raw_symbols.is_empty() {
+        return Vec::new();
+    }
     disambiguate_ids(&mut raw_symbols);
 
     let pure_deletion_diff =
         !hunks.is_empty() && hunks.iter().all(|h| h.new_count == 0 && h.old_count > 0);
+
+    let changes = HunkIndex::new(hunks, pure_deletion_diff);
 
     // Adjacent keys in compact JSON often share a single long line.
     let mut previous_hash: Option<(u32, String)> = None;
     raw_symbols
         .into_iter()
         .map(|sym| {
-            let (added, deleted) = count_hunk_overlap(sym.start_line, sym.end_line, hunks, pure_deletion_diff);
+            let (added, deleted) = changes.overlap(sym.start_line, sym.end_line);
             let span_len = sym.end_line.saturating_sub(sym.start_line) as usize + 1;
             let change = if added == 0 && deleted == 0 {
                 SymbolChange::Unchanged
@@ -204,66 +209,71 @@ fn compute_span_hash(lines: &[&str], start_line: u32, end_line: u32) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn count_hunk_overlap(
-    start_line: u32,
-    end_line: u32,
-    hunks: &[DiffHunk],
-    pure_deletion_diff: bool,
-) -> (usize, usize) {
-    let mut added = 0usize;
-    let mut deleted = 0usize;
+#[derive(Default)]
+struct HunkIndex {
+    pure_deletion: bool,
+    added: Vec<u32>,
+    deleted: Vec<u32>,
+    replacements: Vec<(u32, u32)>,
+}
 
-    for hunk in hunks {
-        if pure_deletion_diff {
+impl HunkIndex {
+    fn new(hunks: &[DiffHunk], pure_deletion: bool) -> Self {
+        let mut index = Self {
+            pure_deletion,
+            ..Self::default()
+        };
+        for hunk in hunks {
+            let mut cursor = hunk.new_start;
+            let mut pending = 0;
             for line in &hunk.lines {
-                if line.kind == DiffLineKind::Delete
-                    && let Some(old_ln) = line.old_line
-                    && old_ln >= start_line
-                    && old_ln <= end_line
-                {
-                    deleted += 1;
-                }
-            }
-            continue;
-        }
-
-        let mut cursor = hunk.new_start;
-        for (idx, line) in hunk.lines.iter().enumerate() {
-            match line.kind {
-                DiffLineKind::Context => {
-                    if let Some(nl) = line.new_line {
-                        cursor = nl + 1;
+                if pure_deletion {
+                    if line.kind == DiffLineKind::Delete {
+                        index.deleted.extend(line.old_line);
                     }
+                    continue;
                 }
-                DiffLineKind::Add => {
-                    if let Some(nl) = line.new_line {
-                        if nl >= start_line && nl <= end_line {
-                            added += 1;
-                        }
-                        cursor = nl + 1;
+                if line.kind == DiffLineKind::Delete {
+                    index.deleted.push(cursor);
+                    pending += 1;
+                    continue;
+                }
+                if let Some(row) = line.new_line {
+                    if line.kind == DiffLineKind::Add {
+                        index.added.push(row);
+                        index
+                            .replacements
+                            .extend(std::iter::repeat_n((cursor, row), pending));
                     }
+                    cursor = row + 1;
                 }
-                DiffLineKind::Delete => {
-                    let strictly_inside = cursor > start_line && cursor <= end_line;
-                    let replaces_start = cursor == start_line
-                        && hunk.lines[idx + 1..]
-                            .iter()
-                            .find(|next| next.kind != DiffLineKind::Delete)
-                            .is_some_and(|next| {
-                                next.kind == DiffLineKind::Add
-                                    && next
-                                        .new_line
-                                        .is_some_and(|nl| nl >= start_line && nl <= end_line)
-                            });
-                    if strictly_inside || replaces_start {
-                        deleted += 1;
-                    }
-                }
+                pending = 0;
             }
         }
+        index.added.sort_unstable();
+        index.deleted.sort_unstable();
+        index.replacements.sort_unstable();
+        index
     }
 
-    (added, deleted)
+    fn overlap(&self, start: u32, end: u32) -> (usize, usize) {
+        let added = self.added.partition_point(|&row| row <= end)
+            - self.added.partition_point(|&row| row < start);
+        let through_end = self.deleted.partition_point(|&row| row <= end);
+        if self.pure_deletion {
+            return (
+                added,
+                through_end - self.deleted.partition_point(|&row| row < start),
+            );
+        }
+
+        // A deletion immediately before a symbol belongs to it only if the
+        // following addition replaces its first line.
+        let inside = through_end - self.deleted.partition_point(|&row| row <= start);
+        let at_start = self.replacements.partition_point(|&r| r <= (start, end))
+            - self.replacements.partition_point(|&r| r < (start, start));
+        (added, inside + at_start)
+    }
 }
 
 fn node_text<'a>(node: Node<'a>, src: &'a [u8]) -> &'a str {
@@ -803,6 +813,30 @@ mod tests {
             hash: "h".into(),
             lines,
         }
+    }
+
+    #[test]
+    fn symbol_overlap_distinguishes_replacements_from_preceding_deletions() {
+        let patch = "diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,6 +1,3 @@
+-fn old() {}
+-fn old2() {}
++fn first() {}
+-fn gone() {}
+ fn second() {}
+-fn gone2() {}
+ fn third() {}
+";
+        let diffs = crate::vcs::parse_unified_diff(patch);
+        let changes = HunkIndex::new(&diffs[0].hunks, false);
+        assert_eq!(changes.overlap(1, 3), (1, 4));
+        assert_eq!(changes.overlap(2, 3), (0, 1));
+        let src = "fn first() {}\nfn second() {}\nfn third() {}\n";
+        let symbols = extract_symbols("a.rs", src, &diffs[0].hunks);
+        let counts: Vec<_> = symbols.iter().map(|s| (s.added, s.deleted)).collect();
+        assert_eq!(counts, [(1, 2), (0, 0), (0, 0)]);
     }
 
     #[test]

@@ -68,6 +68,10 @@ pub(crate) fn detect_lang(path: &str) -> Option<LangKind> {
     })
 }
 
+pub(crate) fn supports_symbols(path: &str) -> bool {
+    detect_lang(path).is_some_and(|kind| kind == LangKind::Markdown || ts_language(kind).is_some())
+}
+
 pub(crate) fn ts_language(kind: LangKind) -> Option<Language> {
     use LangKind::*;
     Some(

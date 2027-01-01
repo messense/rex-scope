@@ -23,6 +23,11 @@ pub struct StyledSpan {
     pub emphasized: bool,
 }
 
+// Above 1 MiB, lex only the visible rows. Treat exceptionally long lines
+// (for example, embedded notebook images) as plain text in every language.
+const MAX_HIGHLIGHT_FILE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_HIGHLIGHT_LINE_BYTES: usize = 16 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct FileHighlights {
     lines: Vec<Vec<(Range<usize>, TokenKind)>>,
@@ -30,36 +35,38 @@ pub struct FileHighlights {
 
 impl FileHighlights {
     pub fn build(path: &str, source: &str) -> Self {
-        let line_count = source.lines().count().max(1);
-        let mut lines = vec![Vec::new(); line_count];
-
-        if let Some(kind) = detect_lang(path)
-            && let Some(lang) = ts_language(kind)
-        {
-            let mut parser = Parser::new();
-            if parser.set_language(&lang).is_ok()
-                && let Some(tree) = parser.parse(source, None)
-            {
-                let mut line_starts = Vec::with_capacity(line_count + 1);
-                line_starts.push(0usize);
-                for (i, b) in source.bytes().enumerate() {
-                    if b == b'\n' {
-                        line_starts.push(i + 1);
-                    }
-                }
-                collect_leaf_tokens(kind, tree.root_node(), source, &line_starts, &mut lines);
-                for row in &mut lines {
-                    row.sort_by_key(|(r, _)| r.start);
-                }
-                return Self { lines };
-            }
+        // Empty caches use per-line highlighting, including Markdown and
+        // recognized languages compiled without a Tree-sitter grammar.
+        let empty = Self { lines: Vec::new() };
+        let Some(kind) = detect_lang(path) else {
+            return empty;
+        };
+        if source.len() > MAX_HIGHLIGHT_FILE_BYTES {
+            return empty;
         }
-
-        // Fast lexical fallback for Markdown and files without a parser.
-        for (idx, line) in source.lines().enumerate() {
-            if idx < lines.len() {
-                lines[idx] = lex_fallback_line(path, line);
+        let Some(lang) = ts_language(kind) else {
+            return empty;
+        };
+        let mut line_starts = Vec::new();
+        let mut offset = 0;
+        for line in source.split_inclusive('\n') {
+            if line.trim_end_matches('\n').len() > MAX_HIGHLIGHT_LINE_BYTES {
+                return empty;
             }
+            line_starts.push(offset);
+            offset += line.len();
+        }
+        let mut parser = Parser::new();
+        if parser.set_language(&lang).is_err() {
+            return empty;
+        }
+        let Some(tree) = parser.parse(source, None) else {
+            return empty;
+        };
+        let mut lines = vec![Vec::new(); line_starts.len()];
+        collect_leaf_tokens(kind, tree.root_node(), source, &line_starts, &mut lines);
+        for row in &mut lines {
+            row.sort_by_key(|(r, _)| r.start);
         }
         Self { lines }
     }
@@ -71,14 +78,14 @@ impl FileHighlights {
         emphasis: Option<Range<usize>>,
         path: &str,
     ) -> Vec<StyledSpan> {
-        let tokens = line_number_1based
+        if let Some(tokens) = line_number_1based
             .and_then(|ln| ln.checked_sub(1))
             .and_then(|idx| self.lines.get(idx as usize))
             .filter(|v| !v.is_empty())
-            .cloned()
-            .unwrap_or_else(|| highlight_single_line_fallback(path, text));
-
-        materialize_spans(text, &tokens, emphasis)
+        {
+            return materialize_spans(text, tokens, emphasis);
+        }
+        highlight_standalone_line(path, text, emphasis)
     }
 }
 
@@ -87,8 +94,15 @@ pub fn highlight_standalone_line(
     text: &str,
     emphasis: Option<Range<usize>>,
 ) -> Vec<StyledSpan> {
-    let tokens = highlight_single_line_fallback(path, text);
-    materialize_spans(text, &tokens, emphasis)
+    if text.len() > MAX_HIGHLIGHT_LINE_BYTES || !is_recognized_code_path(path) {
+        return materialize_spans(text, &[], emphasis);
+    }
+    materialize_spans(text, &lex_fallback_line(path, text), emphasis)
+}
+
+pub(crate) fn highlight_fenced_line(path: &str, text: &str) -> Vec<StyledSpan> {
+    // Even an untagged Markdown fence explicitly denotes code.
+    materialize_spans(text, &lex_fallback_line(path, text), None)
 }
 
 /// Highlights a symbol signature for the Symbols hierarchy list.
@@ -167,59 +181,33 @@ fn is_recognized_code_path(path: &str) -> bool {
 /// Computes changed byte ranges `(old_range, new_range)` between a paired deleted and added line
 /// using UTF-8 character-safe common prefix/suffix trimming.
 pub fn inline_diff_ranges(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
-    if old == new {
+    if old.len().max(new.len()) > MAX_HIGHLIGHT_LINE_BYTES || old == new {
         return (None, None);
     }
-    let old_chars: Vec<(usize, char)> = old.char_indices().collect();
-    let new_chars: Vec<(usize, char)> = new.char_indices().collect();
 
-    let mut prefix = 0usize;
-    while prefix < old_chars.len()
-        && prefix < new_chars.len()
-        && old_chars[prefix].1 == new_chars[prefix].1
-    {
-        prefix += 1;
+    let mut common = 0;
+    let mut start = 0;
+    for (a, b) in old.chars().zip(new.chars()) {
+        if a != b {
+            break;
+        }
+        start += a.len_utf8();
+        common += 1;
     }
-
-    let mut suffix = 0usize;
-    while suffix < (old_chars.len() - prefix)
-        && suffix < (new_chars.len() - prefix)
-        && old_chars[old_chars.len() - 1 - suffix].1 == new_chars[new_chars.len() - 1 - suffix].1
-    {
-        suffix += 1;
+    let mut suffix = 0;
+    for (a, b) in old[start..].chars().rev().zip(new[start..].chars().rev()) {
+        if a != b {
+            break;
+        }
+        suffix += a.len_utf8();
+        common += 1;
     }
-
-    // Avoid highlighting the entire line when almost nothing matches (reduces visual noise).
-    let common = prefix + suffix;
+    // Avoid highlighting the entire line when almost nothing matches.
     if common < 3 {
         return (None, None);
     }
-
-    let old_range = if prefix + suffix < old_chars.len() {
-        let start = old_chars[prefix].0;
-        let end = if suffix == 0 {
-            old.len()
-        } else {
-            old_chars[old_chars.len() - suffix].0
-        };
-        (start < end).then_some(start..end)
-    } else {
-        None
-    };
-
-    let new_range = if prefix + suffix < new_chars.len() {
-        let start = new_chars[prefix].0;
-        let end = if suffix == 0 {
-            new.len()
-        } else {
-            new_chars[new_chars.len() - suffix].0
-        };
-        (start < end).then_some(start..end)
-    } else {
-        None
-    };
-
-    (old_range, new_range)
+    let changed = |end| (start < end).then_some(start..end);
+    (changed(old.len() - suffix), changed(new.len() - suffix))
 }
 
 fn classify_ts_node(lang: LangKind, node: Node<'_>, source: &str) -> TokenKind {
@@ -414,10 +402,6 @@ fn collect_leaf_tokens(
             }
         }
     }
-}
-
-fn highlight_single_line_fallback(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
-    lex_fallback_line(path, line)
 }
 
 fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
@@ -692,6 +676,14 @@ fn materialize_spans(
         return Vec::new();
     }
 
+    if tokens.is_empty() && emphasis.is_none() {
+        return vec![StyledSpan {
+            text: text.to_string(),
+            kind: TokenKind::Plain,
+            emphasized: false,
+        }];
+    }
+
     // Collect sorted valid UTF-8 boundary cut points.
     let mut cuts = vec![0usize, text.len()];
     for (r, _) in tokens {
@@ -752,6 +744,65 @@ fn materialize_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notebook_content_is_plain_but_preserves_inline_edits() {
+        let text = "fn example(123)";
+        let hl = FileHighlights::build("demo.ipynb", text);
+        assert!(hl.lines.is_empty());
+        let spans = hl.highlight_line(Some(1), text, Some(3..10), "demo.ipynb");
+        assert!(spans.iter().all(|span| span.kind == TokenKind::Plain));
+        assert_eq!(spans[1].text, "example");
+        assert!(spans[1].emphasized);
+        let deleted = highlight_standalone_line("demo.ipynb", text, None);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].text, text);
+        assert_eq!(deleted[0].kind, TokenKind::Plain);
+    }
+
+    #[test]
+    fn lexical_fallback_preserves_markdown_shell_and_untagged_fences() {
+        for (path, text, expected) in [
+            ("doc.md", "# Summary", TokenKind::Function),
+            ("run.zsh", "# comment", TokenKind::Comment),
+        ] {
+            let hl = FileHighlights::build(path, text);
+            let spans = hl.highlight_line(Some(1), text, None, path);
+            assert_eq!(spans[0].kind, expected);
+        }
+        let path = crate::languages::fence_path("");
+        let spans = highlight_fenced_line(&path, "fn test() {}");
+        assert_eq!(spans[0].kind, TokenKind::Keyword);
+    }
+
+    #[test]
+    fn large_sources_only_lex_short_visible_lines() {
+        let line = "fn demo() {}";
+        let source = format!("{line}\n{}", "// hi\n".repeat(180_000));
+        let hl = FileHighlights::build("test.rs", &source);
+        assert!(hl.lines.is_empty());
+        let spans = hl.highlight_line(Some(1), line, None, "test.rs");
+        assert_eq!(spans[0].kind, TokenKind::Keyword);
+        let long = "123 ".repeat(5000);
+        let hl = FileHighlights::build("test.rs", &long);
+        assert!(hl.lines.is_empty());
+        let spans = hl.highlight_line(Some(1), &long, None, "test.rs");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].kind, TokenKind::Plain);
+        assert_eq!(spans[0].text, long);
+        assert_eq!(inline_diff_ranges(&long, "123 4"), (None, None));
+    }
+
+    #[test]
+    fn inline_ranges_use_utf8_boundaries_and_non_overlapping_character_counts() {
+        assert_eq!(inline_diff_ranges("甲乙丙", "甲☀乙丙"), (None, Some(3..6)));
+        assert_eq!(inline_diff_ranges("😃ab", "👋ab"), (None, None));
+        assert_eq!(inline_diff_ranges("aaaa", "aaa"), (Some(3..4), None));
+        assert_eq!(
+            inline_diff_ranges("a甲bc", "a😊bc"),
+            (Some(1..4), Some(1..5))
+        );
+    }
 
     #[cfg(feature = "extra-languages")]
     #[test]

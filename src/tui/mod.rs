@@ -1,4 +1,9 @@
 pub mod render;
+mod watch;
+
+#[cfg(test)]
+use watch::should_ignore_watch_path;
+use watch::{WatchKind, start_fs_watcher};
 
 use crate::agent::{self, DispatchMode};
 use crate::editor::{self, EditorLaunchRequest, LaunchMode};
@@ -28,14 +33,11 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use notify::{
-    Config as NotifyConfig, Event as NotifyEvent, RecommendedWatcher, RecursiveMode, Watcher,
-};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
@@ -592,6 +594,8 @@ pub struct App {
     pub store: Store,
     pub state: ReviewState,
     pub diffs: Vec<FileDiff>,
+    pending_hashes: HashSet<String>,
+    progress: OnceCell<(usize, usize, u8)>,
     pub rex: Option<RexClient>,
     pub linked_agent_label: Option<String>,
     pub pending_paste_submit: Option<PendingPasteSubmit>,
@@ -658,12 +662,36 @@ impl App {
     pub fn new(
         repo: RepoContext,
         store: Store,
-        mut state: ReviewState,
+        state: ReviewState,
         diffs: Vec<FileDiff>,
         rex: Option<RexClient>,
         initial_width: u16,
         launch: &LaunchOptions,
     ) -> Self {
+        Self::from_view(
+            repo,
+            store,
+            state,
+            vcs::ViewDiffs {
+                files: diffs,
+                ..Default::default()
+            },
+            rex,
+            initial_width,
+            launch,
+        )
+    }
+
+    fn from_view(
+        repo: RepoContext,
+        store: Store,
+        mut state: ReviewState,
+        view: vcs::ViewDiffs,
+        rex: Option<RexClient>,
+        initial_width: u16,
+        launch: &LaunchOptions,
+    ) -> Self {
+        let vcs::ViewDiffs { files: diffs, pending_hashes } = view;
         let is_narrow = initial_width < NARROW_WIDTH_THRESHOLD;
         store::recompute_drift(&mut state, &diffs);
 
@@ -672,6 +700,8 @@ impl App {
             store,
             state,
             diffs,
+            pending_hashes,
+            progress: OnceCell::new(),
             rex,
             linked_agent_label: None,
             pending_paste_submit: None,
@@ -788,18 +818,39 @@ impl App {
         }
     }
 
+    fn resolve_hash(&mut self, idx: usize) {
+        if let Some(file) = self.diffs.get_mut(idx)
+            && self.pending_hashes.remove(&file.path)
+        {
+            vcs::resolve_working_hash(&self.repo, file);
+        }
+    }
+
     pub fn ensure_active_file_cached(&mut self) {
-        let Some(path) = self.active_file().map(|f| f.path.clone()) else {
+        let Some(file) = self.active_file() else { return };
+        if file.binary || file.status == FileStatus::Deleted {
+            self.resolve_hash(self.active_file_idx);
             return;
-        };
+        }
+        // An untracked plain-text file already has every line in its sole hunk.
+        if file.status == FileStatus::Untracked && !crate::languages::supports_symbols(&file.path) {
+            return;
+        }
+        let path = file.path.clone();
         if self.file_lines_cache.contains_key(&path) {
             return;
         }
         if let Ok(content) = vcs::read_working_file(&self.repo, &path) {
+            if self.pending_hashes.remove(&path) {
+                self.diffs[self.active_file_idx].file_sha =
+                    hex::encode(Sha256::digest(content.as_bytes()));
+            }
             let lines: Vec<String> = content.lines().map(str::to_string).collect();
             let highlights = FileHighlights::build(&path, &content);
             self.file_lines_cache.insert(path.clone(), lines);
             self.file_highlights_cache.insert(path, highlights);
+        } else {
+            self.resolve_hash(self.active_file_idx);
         }
     }
 
@@ -1012,6 +1063,10 @@ impl App {
 
     pub fn selected_line_span(&self) -> Option<(u32, u32)> {
         let (lo, hi) = self.active_selection_range()?;
+        if let Some(hunk) = self.whole_file_hunk() {
+            let end = hi.min(hunk.lines.len());
+            return (lo.max(1) <= end).then_some((lo.max(1) as u32, end as u32));
+        }
         let mut min_ln: Option<u32> = None;
         let mut max_ln: Option<u32> = None;
         let mut push_ln = |ln: u32| {
@@ -1581,53 +1636,50 @@ impl App {
     }
 
     pub fn review_progress(&self) -> (usize, usize, u8) {
-        let mut total = 0usize;
-        let mut reviewed = 0usize;
-        for file in &self.diffs {
-            if file.muted || self.transient_paths.contains(&file.path) {
-                continue;
-            }
-            let changed_syms: Vec<&SymbolNode> = file
-                .symbols
-                .iter()
-                .filter(|s| s.change != SymbolChange::Unchanged)
-                .collect();
-            if !changed_syms.is_empty() {
-                for sym in changed_syms {
-                    total += 1;
-                    let key = review_key(&file.path, Some(&sym.id));
-                    if self.state.is_reviewed(&key, &sym.span_hash) {
-                        reviewed += 1;
+        *self.progress.get_or_init(|| {
+            let mut total = 0usize;
+            let mut reviewed = 0usize;
+            for file in &self.diffs {
+                if file.muted || self.transient_paths.contains(&file.path) {
+                    continue;
+                }
+                let mut changed = false;
+                for sym in &file.symbols {
+                    if sym.change != SymbolChange::Unchanged {
+                        changed = true;
+                        total += 1;
+                        reviewed += usize::from(self.item_reviewed(file, Some(sym)));
                     }
                 }
-            } else {
-                total += 1;
-                let key = review_key(&file.path, None);
-                if self.state.is_reviewed(&key, &file.file_sha) {
-                    reviewed += 1;
+                if !changed {
+                    total += 1;
+                    reviewed += usize::from(self.item_reviewed(file, None));
                 }
             }
+            let pct = (reviewed * 100).checked_div(total).unwrap_or(100) as u8;
+            (reviewed, total, pct)
+        })
+    }
+
+    fn item_reviewed(&self, file: &FileDiff, symbol: Option<&SymbolNode>) -> bool {
+        if self.state.reviewed_hashes.is_empty() {
+            return false;
         }
-        let pct = (reviewed * 100)
-            .checked_div(total)
-            .map_or(100, |v| v.min(100) as u8);
-        (reviewed, total, pct)
+        let key = review_key(&file.path, symbol.map(|s| s.id.as_str()));
+        self.state
+            .is_reviewed(&key, symbol.map_or(&file.file_sha, |s| &s.span_hash))
     }
 
     pub fn is_file_reviewed(&self, file: &FileDiff) -> bool {
-        let changed_syms: Vec<&SymbolNode> = file
+        let mut changed = file
             .symbols
             .iter()
             .filter(|s| s.change != SymbolChange::Unchanged)
-            .collect();
-        if !changed_syms.is_empty() {
-            changed_syms.iter().all(|sym| {
-                let key = review_key(&file.path, Some(&sym.id));
-                self.state.is_reviewed(&key, &sym.span_hash)
-            })
+            .peekable();
+        if changed.peek().is_none() {
+            self.item_reviewed(file, None)
         } else {
-            let key = review_key(&file.path, None);
-            self.state.is_reviewed(&key, &file.file_sha)
+            changed.all(|sym| self.item_reviewed(file, Some(sym)))
         }
     }
 
@@ -1652,7 +1704,38 @@ impl App {
         build_split_rows(&unified)
     }
 
+    // A whole-file addition or deletion has one header followed by one row
+    // per line in either layout. Threads and gaps require the normal layout.
+    fn whole_file_hunk(&self) -> Option<&DiffHunk> {
+        let file = self.active_file()?;
+        if self.view_mode != ViewMode::FullFileDiff
+            || file.binary
+            || self
+                .state
+                .threads
+                .iter()
+                .any(|t| t.anchor.file == file.path)
+        {
+            return None;
+        }
+        let [hunk] = file.hunks.as_slice() else { return None };
+        let added = hunk.old_count == 0 && hunk.new_start == 1
+            && hunk.new_count as usize == hunk.lines.len()
+            && self
+                .file_lines_cache
+                .get(&file.path)
+                .is_none_or(|lines| lines.len() <= hunk.lines.len());
+        let deleted = file.status == FileStatus::Deleted
+            && hunk.new_count == 0
+            && hunk.old_start == 1
+            && hunk.old_count as usize == hunk.lines.len();
+        (added || deleted).then_some(hunk)
+    }
+
     pub fn active_diff_row_count(&self) -> usize {
+        if let Some(hunk) = self.whole_file_hunk() {
+            return hunk.lines.len() + 1;
+        }
         if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
             self.split_diff_rows().len()
         } else {
@@ -1779,8 +1862,11 @@ impl App {
             // Compute intra-line emphasis on hunk lines before filtering / interleaving threads.
             let mut hunk_emphases: Vec<Option<Range<usize>>> = vec![None; hunk.lines.len()];
             compute_emphasis_for_diff_lines(&hunk.lines, &mut hunk_emphases);
-            let hunk_new_lines: BTreeSet<u32> =
-                hunk.lines.iter().filter_map(|l| l.new_line).collect();
+            let hunk_new_lines: BTreeSet<u32> = if matching_threads.is_empty() {
+                BTreeSet::new()
+            } else {
+                hunk.lines.iter().filter_map(|l| l.new_line).collect()
+            };
 
             for (line_idx, line) in hunk.lines.iter().enumerate() {
                 if let Some(sym) = symbol_filter {
@@ -2556,8 +2642,6 @@ impl App {
                         if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
                             if mode == SearchMode::Files {
                                 self.ensure_repo_files_cached();
-                            } else {
-                                self.ensure_all_changed_files_cached();
                             }
                             qs.mode = mode;
                             qs.selected = 0;
@@ -3176,27 +3260,9 @@ impl App {
         }
     }
 
-    fn ensure_all_changed_files_cached(&mut self) {
-        let paths: Vec<String> = self
-            .diffs
-            .iter()
-            .filter(|d| !d.binary && d.status != FileStatus::Deleted)
-            .map(|d| d.path.clone())
-            .collect();
-        for path in paths {
-            if !self.file_lines_cache.contains_key(&path)
-                && let Ok(content) = vcs::read_working_file(&self.repo, &path)
-            {
-                let lines: Vec<String> = content.lines().map(str::to_string).collect();
-                self.file_lines_cache.insert(path, lines);
-            }
-        }
-    }
-
     pub fn open_quick_search(&mut self, mode: SearchMode) {
-        match mode {
-            SearchMode::Files => self.ensure_repo_files_cached(),
-            SearchMode::Content => self.ensure_all_changed_files_cached(),
+        if mode == SearchMode::Files {
+            self.ensure_repo_files_cached();
         }
         self.overlay = Overlay::QuickSearch(QuickSearchState {
             mode,
@@ -3208,8 +3274,33 @@ impl App {
     }
 
     pub fn quick_file_hits(&self, query: &str) -> Vec<FileSearchHit> {
-        let q = query.trim();
-        let mut scored: Vec<(i32, FileSearchHit)> = Vec::new();
+        use std::cmp::Reverse;
+
+        // Stable ties follow traversal order. Only materialize the best hits.
+        const LIMIT: usize = 120;
+        enum Hit<'a> {
+            File(usize),
+            Symbol(usize, usize),
+            Repo(&'a str),
+        }
+        let q = query.trim().to_ascii_lowercase();
+        let mut best = BTreeMap::new();
+        let mut order = 0usize;
+        let mut offer = |score: i32, hit| {
+            order += 1;
+            let key = (Reverse(score), order);
+            if best.len() == LIMIT {
+                if best
+                    .last_key_value()
+                    .is_some_and(|(worst, _)| *worst <= key)
+                {
+                    return;
+                }
+                best.pop_last();
+            }
+            best.insert(key, hit);
+        };
+        let mut hay = String::new();
         let diff_paths: BTreeSet<&str> = self
             .diffs
             .iter()
@@ -3221,51 +3312,62 @@ impl App {
             if self.transient_paths.contains(&diff.path) {
                 continue;
             }
-            if let Some(score) = fuzzy_score(&diff.path, q) {
-                scored.push((
-                    score + 200,
-                    FileSearchHit::ChangedFile {
-                        file_idx,
-                        path: diff.path.clone(),
-                        detail: format!("{} +{} -{}", diff.status.code(), diff.added, diff.deleted),
-                    },
-                ));
+            if let Some(score) = fuzzy_score(&diff.path.to_ascii_lowercase(), &q) {
+                offer(score + 200, Hit::File(file_idx));
+            }
+            if q.is_empty() && diff_paths.len() >= LIMIT {
+                continue;
             }
             for (sym_idx, sym) in diff.symbols.iter().enumerate() {
                 if sym.change == SymbolChange::Unchanged {
                     continue;
                 }
-                let hay = format!("{} {} {}", sym.name, sym.id, diff.path);
-                if let Some(score) = fuzzy_score(&hay, q) {
-                    scored.push((
-                        score + 180,
-                        FileSearchHit::ChangedSymbol {
-                            file_idx,
-                            sym_idx,
-                            file: diff.path.clone(),
-                            symbol: sym.id.clone(),
-                            line: sym.start_line,
-                            detail: format!("{} +{} -{}", sym.kind, sym.added, sym.deleted),
-                        },
-                    ));
+                hay.clear();
+                hay.push_str(&sym.name);
+                hay.push(' ');
+                hay.push_str(&sym.id);
+                hay.push(' ');
+                hay.push_str(&diff.path);
+                hay.make_ascii_lowercase();
+                if let Some(score) = fuzzy_score(&hay, &q) {
+                    offer(score + 180, Hit::Symbol(file_idx, sym_idx));
                 }
             }
         }
 
         if let Some(repo_files) = &self.repo_files_cache {
             for path in repo_files {
-                if diff_paths.contains(path.as_str()) {
-                    continue;
-                }
-                if let Some(score) = fuzzy_score(path, q) {
-                    scored.push((score, FileSearchHit::RepoFile { path: path.clone() }));
+                if !diff_paths.contains(path.as_str())
+                    && let Some(score) = fuzzy_score(&path.to_ascii_lowercase(), &q)
+                {
+                    offer(score, Hit::Repo(path));
                 }
             }
         }
 
-        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-        scored.truncate(120);
-        scored.into_iter().map(|(_, h)| h).collect()
+        best.into_values().map(|hit| match hit {
+            Hit::File(file_idx) => {
+                let diff = &self.diffs[file_idx];
+                FileSearchHit::ChangedFile {
+                    file_idx,
+                    path: diff.path.clone(),
+                    detail: format!("{} +{} -{}", diff.status.code(), diff.added, diff.deleted),
+                }
+            }
+            Hit::Symbol(file_idx, sym_idx) => {
+                let diff = &self.diffs[file_idx];
+                let sym = &diff.symbols[sym_idx];
+                FileSearchHit::ChangedSymbol {
+                    file_idx,
+                    sym_idx,
+                    file: diff.path.clone(),
+                    symbol: sym.id.clone(),
+                    line: sym.start_line,
+                    detail: format!("{} +{} -{}", sym.kind, sym.added, sym.deleted),
+                }
+            }
+            Hit::Repo(path) => FileSearchHit::RepoFile { path: path.to_string() },
+        }).collect()
     }
 
     pub fn content_search_matches(
@@ -3318,27 +3420,37 @@ impl App {
                     }
                 }
             } else {
-                let mut changed_new_lines: BTreeSet<u32> = BTreeSet::new();
-                for hunk in &file.hunks {
-                    for line in &hunk.lines {
-                        if line.kind == DiffLineKind::Add
-                            && let Some(n) = line.new_line
-                        {
-                            changed_new_lines.insert(n);
-                        }
-                    }
-                }
-
-                if let Some(lines) = self.file_lines_cache.get(&file.path) {
-                    for (idx, text) in lines.iter().enumerate() {
+                // Search one file at a time. Opening the overlay or finding the
+                // first 300 matches need not populate every file's line cache.
+                let cached = self.file_lines_cache.get(&file.path);
+                let source = if cached.is_none() && file.status != FileStatus::Deleted {
+                    vcs::read_working_file(&self.repo, &file.path).ok()
+                } else {
+                    None
+                };
+                if cached.is_some() || source.is_some() {
+                    let lines = cached
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .chain(source.iter().flat_map(|s| s.lines()));
+                    let mut changes = file
+                        .hunks
+                        .iter()
+                        .flat_map(|h| &h.lines)
+                        .filter(|l| l.kind == DiffLineKind::Add)
+                        .filter_map(|l| l.new_line)
+                        .peekable();
+                    for (idx, text) in lines.enumerate() {
                         if line_matches(text) {
                             let ln = (idx + 1) as u32;
+                            while changes.next_if(|n| *n < ln).is_some() {}
                             out.push(ContentMatch {
                                 file_idx,
                                 file: file.path.clone(),
                                 line: ln,
-                                text: text.clone(),
-                                is_changed_line: changed_new_lines.contains(&ln),
+                                text: text.to_owned(),
+                                is_changed_line: changes.peek() == Some(&ln),
                             });
                             if out.len() >= 300 {
                                 return out;
@@ -3555,7 +3667,7 @@ impl App {
         if qs.mode == SearchMode::Files {
             self.ensure_repo_files_cached();
         }
-        let result_len = match qs.mode {
+        let result_len = || match qs.mode {
             SearchMode::Files => self.quick_file_hits(&qs.query).len(),
             SearchMode::Content => self
                 .content_search_matches(&qs.query, qs.case_sensitive, qs.changed_only)
@@ -3568,10 +3680,7 @@ impl App {
             }
             KeyCode::Tab => {
                 qs.mode = match qs.mode {
-                    SearchMode::Files => {
-                        self.ensure_all_changed_files_cached();
-                        SearchMode::Content
-                    }
+                    SearchMode::Files => SearchMode::Content,
                     SearchMode::Content => {
                         self.ensure_repo_files_cached();
                         SearchMode::Files
@@ -3581,6 +3690,7 @@ impl App {
                 self.overlay = Overlay::QuickSearch(qs);
             }
             KeyCode::Down => {
+                let result_len = result_len();
                 if result_len > 0 {
                     qs.selected = (qs.selected + 1).min(result_len - 1);
                 }
@@ -3591,6 +3701,7 @@ impl App {
                 self.overlay = Overlay::QuickSearch(qs);
             }
             KeyCode::Char('n') | KeyCode::Char('j') if ctrl => {
+                let result_len = result_len();
                 if result_len > 0 {
                     qs.selected = (qs.selected + 1).min(result_len - 1);
                 }
@@ -3601,7 +3712,7 @@ impl App {
                 self.overlay = Overlay::QuickSearch(qs);
             }
             KeyCode::Enter => {
-                let idx = qs.selected.min(result_len.saturating_sub(1));
+                let idx = qs.selected.min(result_len().saturating_sub(1));
                 self.activate_quick_search_item(&qs, idx);
             }
             KeyCode::Backspace => {
@@ -4414,6 +4525,11 @@ impl App {
     }
 
     fn current_diff_cursor_line(&self) -> Option<u32> {
+        if let Some(hunk) = self.whole_file_hunk() {
+            return (1..=hunk.lines.len())
+                .contains(&self.diff_cursor)
+                .then_some(self.diff_cursor as u32);
+        }
         if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
             let rows = self.split_diff_rows();
             match rows.get(self.diff_cursor)? {
@@ -4435,6 +4551,14 @@ impl App {
     }
 
     fn position_diff_cursor_at_line(&mut self, target_line: u32) {
+        if let Some(hunk) = self.whole_file_hunk() {
+            self.diff_cursor = if target_line as usize <= hunk.lines.len() {
+                target_line as usize
+            } else {
+                0
+            };
+            return;
+        }
         if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
             let rows = self.split_diff_rows();
             if let Some(idx) = rows
@@ -4478,20 +4602,14 @@ impl App {
         self.focus = Focus::Main;
 
         // If the target line lives inside a collapsed context gap, auto-expand that gap.
-        let gap_to_expand = self.diff_rows().into_iter().find_map(|r| match r {
-            DiffRow::ContextGap {
-                gap_id,
-                new_start,
-                line_count,
-                ..
-            } if target_line >= new_start
-                && target_line < new_start.saturating_add(line_count as u32) =>
-            {
-                Some(gap_id)
-            }
-            _ => None,
-        });
-        if let Some(gap_id) = gap_to_expand {
+        if self.whole_file_hunk().is_none()
+            && let Some(gap_id) = self.diff_rows().into_iter().find_map(|r| match r {
+                DiffRow::ContextGap { gap_id, new_start, line_count, .. }
+                    if target_line >= new_start
+                        && target_line < new_start.saturating_add(line_count as u32) => Some(gap_id),
+                _ => None,
+            })
+        {
             self.expanded_gaps.insert(format!("{file_path}::{gap_id}"));
         }
 
@@ -4500,7 +4618,7 @@ impl App {
     }
 
     fn handle_open_in_file(&mut self) {
-        let Some(file) = self.active_file().cloned() else {
+        let Some(file) = self.active_file() else {
             return;
         };
         match self.view_mode {
@@ -5253,7 +5371,10 @@ impl App {
         }
     }
 
-    fn set_file_reviewed_state(&mut self, file: &FileDiff, mark: bool) {
+    fn set_file_reviewed_state(&mut self, file_idx: usize, mark: bool) {
+        self.resolve_hash(file_idx);
+        self.progress.take();
+        let file = &self.diffs[file_idx];
         let file_key = review_key(&file.path, None);
         if mark {
             self.state.mark_reviewed(file_key, file.file_sha.clone());
@@ -5279,11 +5400,12 @@ impl App {
     }
 
     fn toggle_file_reviewed_and_save(&mut self, file_idx: usize) {
-        let Some(file) = self.diffs.get(file_idx).cloned() else {
+        let Some(file) = self.diffs.get(file_idx) else {
             return;
         };
-        let now_reviewed = !self.is_file_reviewed(&file);
-        self.set_file_reviewed_state(&file, now_reviewed);
+        let now_reviewed = !self.is_file_reviewed(file);
+        self.set_file_reviewed_state(file_idx, now_reviewed);
+        let file = &self.diffs[file_idx];
         match self.store.save(&self.state) {
             Ok(()) => {
                 self.status_message = Some(if now_reviewed {
@@ -5300,19 +5422,21 @@ impl App {
 
     fn toggle_folder_reviewed_and_save(&mut self, folder_key: &str) {
         let prefix = format!("{folder_key}/");
-        let files: Vec<FileDiff> = self
+        let files: Vec<usize> = self
             .diffs
             .iter()
-            .filter(|d| !d.muted && d.path.starts_with(&prefix))
-            .cloned()
+            .enumerate()
+            .filter(|(_, d)| !d.muted && d.path.starts_with(&prefix))
+            .map(|(idx, _)| idx)
             .collect();
         if files.is_empty() {
             return;
         }
-        let all_reviewed = files.iter().all(|f| self.is_file_reviewed(f));
-        let mark = !all_reviewed;
-        for f in &files {
-            self.set_file_reviewed_state(f, mark);
+        let mark = !files
+            .iter()
+            .all(|&idx| self.is_file_reviewed(&self.diffs[idx]));
+        for &idx in &files {
+            self.set_file_reviewed_state(idx, mark);
         }
         match self.store.save(&self.state) {
             Ok(()) => {
@@ -5343,7 +5467,7 @@ impl App {
             return;
         }
 
-        let Some(file) = self.active_file().cloned() else {
+        let Some(file) = self.active_file() else {
             return;
         };
 
@@ -5366,6 +5490,7 @@ impl App {
             )
         };
 
+        self.progress.take();
         let now_reviewed = if self.state.is_reviewed(&key, &hash) {
             self.state.unmark_reviewed(&key);
             false
@@ -6230,6 +6355,13 @@ impl App {
         if self.focus == Focus::FileRail {
             return Some(1);
         }
+        if let Some(hunk) = self.whole_file_hunk() {
+            return Some(if hunk.new_count == 0 {
+                1
+            } else {
+                (self.diff_cursor as u32).max(1)
+            });
+        }
         match self.view_mode {
             ViewMode::SymbolTree => {
                 let rows = self.symbol_tree_rows();
@@ -6320,6 +6452,12 @@ impl App {
     }
 
     fn restore_diff_cursor_near_line(&mut self, target_line: u32) {
+        if let Some(hunk) = self.whole_file_hunk()
+            && hunk.new_count > 0
+        {
+            self.diff_cursor = target_line.clamp(1, hunk.new_count) as usize;
+            return;
+        }
         if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
             let rows = self.split_diff_rows();
             let mut best: Option<(u32, usize)> = None;
@@ -6386,6 +6524,7 @@ impl App {
     }
 
     pub fn reload_all(&mut self, harvest_replies: bool) {
+        self.progress.take();
         let prev_path = self.active_file().map(|f| f.path.clone());
         let prev_symbol_id = self.active_symbol().map(|s| s.id.clone());
         let prev_cursor_line = self
@@ -6452,10 +6591,6 @@ impl App {
             self.refresh_linked_agent_label();
         }
 
-        self.file_lines_cache.clear();
-        self.file_highlights_cache.clear();
-        self.transient_paths.clear();
-
         if quick_files_open {
             // Refresh repo file list in place so Quick Open never drops `[repo]` hits mid-search.
             self.repo_files_cache = Some(vcs::list_repo_files(&self.repo).unwrap_or_default());
@@ -6463,21 +6598,20 @@ impl App {
             self.repo_files_cache = None;
         }
 
-        let snapshot_ref = self.state.latest_snapshot().map(|s| s.ref_id.as_str());
-        match vcs::load_diffs(
-            &self.repo,
-            self.state.scope,
-            self.state.active_ref(),
-            snapshot_ref,
-        ) {
-            Ok(diffs) => {
-                self.diffs = diffs;
+        match vcs::load_view_diffs(&self.repo, &self.state, self.state.scope, &mut self.diffs) {
+            Ok(view) => {
+                self.diffs = view.files;
+                self.pending_hashes = view.pending_hashes;
             }
             Err(e) => {
                 self.status_message = Some(format!("Diff reload error: {e}"));
                 return;
             }
         }
+
+        self.file_lines_cache.clear();
+        self.file_highlights_cache.clear();
+        self.transient_paths.clear();
 
         // Preserve any open unchanged repo files across background refreshes.
         for rel_path in prev_transient {
@@ -7181,100 +7315,6 @@ fn apply_delta(current: usize, delta: isize, len: usize) -> usize {
     next.clamp(0, (len - 1) as isize) as usize
 }
 
-pub(crate) fn should_ignore_watch_path(path: &Path) -> bool {
-    for comp in path.components() {
-        let name = comp.as_os_str().to_string_lossy();
-        if matches!(
-            name.as_ref(),
-            ".git" | ".jj" | "target" | "node_modules" | ".DS_Store"
-        ) {
-            return true;
-        }
-    }
-    if let Some(name) = path.file_name().and_then(|n| n.to_str())
-        && (name.ends_with(".lock")
-            || name.starts_with(".tmp-")
-            || name.starts_with(".rex-scope-")
-            || name.ends_with(".swp")
-            || name.ends_with(".swo")
-            || name.ends_with(".swx")
-            || name.ends_with('~')
-            || name.starts_with(".#")
-            || (name.starts_with('#') && name.ends_with('#'))
-            || name == "4913")
-    {
-        return true;
-    }
-    false
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WatchKind {
-    Repo,
-    State,
-}
-
-fn start_fs_watcher(
-    repo_root: &Path,
-    state_dir: Option<&Path>,
-) -> Option<(RecommendedWatcher, mpsc::Receiver<WatchKind>)> {
-    let (raw_tx, raw_rx) = mpsc::channel::<WatchKind>();
-    let (ui_tx, ui_rx) = mpsc::channel::<WatchKind>();
-    let state_dir_owned = state_dir.map(Path::to_path_buf);
-
-    let mut watcher = RecommendedWatcher::new(
-        move |res: notify::Result<NotifyEvent>| {
-            if let Ok(event) = res {
-                let mut saw_repo = false;
-                let mut saw_state = false;
-                for p in &event.paths {
-                    if should_ignore_watch_path(p) {
-                        continue;
-                    }
-                    if state_dir_owned
-                        .as_ref()
-                        .is_some_and(|sd| p.starts_with(sd))
-                    {
-                        saw_state = true;
-                    } else {
-                        saw_repo = true;
-                    }
-                }
-                if saw_repo {
-                    let _ = raw_tx.send(WatchKind::Repo);
-                } else if saw_state {
-                    let _ = raw_tx.send(WatchKind::State);
-                }
-            }
-        },
-        NotifyConfig::default(),
-    )
-    .ok()?;
-
-    let _ = watcher.watch(repo_root, RecursiveMode::Recursive);
-    if let Some(dir) = state_dir
-        && dir.exists()
-    {
-        let _ = watcher.watch(dir, RecursiveMode::Recursive);
-    }
-
-    std::thread::spawn(move || {
-        while let Ok(first) = raw_rx.recv() {
-            let mut kind = first;
-            while let Ok(next) = raw_rx.recv_timeout(Duration::from_millis(250)) {
-                if next == WatchKind::Repo {
-                    kind = WatchKind::Repo;
-                }
-            }
-            if ui_tx.send(kind).is_err() {
-                break;
-            }
-        }
-    });
-
-    Some((watcher, ui_rx))
-}
-
 /// Extracts candidate symbol identifiers and their 0-based UTF-16 column offsets on a code line,
 /// skipping comments, string literals, and common language keywords. Ordered with the highest
 /// likelihood reference target first (calls, path/member targets, PascalCase types).
@@ -7408,19 +7448,17 @@ pub fn extract_line_identifier_candidates(line_text: &str) -> Vec<(String, u32)>
     out
 }
 
-fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
-    if needle.is_empty() {
+fn fuzzy_score(hay: &str, q: &str) -> Option<i32> {
+    if q.is_empty() {
         return Some(0);
     }
-    let hay = haystack.to_ascii_lowercase();
-    let q = needle.to_ascii_lowercase();
     if hay == q {
         return Some(1000);
     }
-    if hay.starts_with(&q) {
+    if hay.starts_with(q) {
         return Some(750 - hay.len() as i32);
     }
-    if let Some(pos) = hay.find(&q) {
+    if let Some(pos) = hay.find(q) {
         let boundary_bonus = if pos == 0
             || matches!(
                 hay.as_bytes()[pos - 1],
@@ -7568,22 +7606,20 @@ pub fn run_tui(
         let _ = store.save(&state);
     }
 
-    let snapshot_ref = state.latest_snapshot().map(|s| s.ref_id.as_str());
-    let mut diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snapshot_ref)?;
+    let mut diffs = vcs::load_view_diffs(&repo, &state, state.scope, &mut [])?;
     let mut fallback_notice: Option<String> = None;
 
-    if launch.scope.is_none() && state.scope == DiffScope::Uncommitted && diffs.is_empty() {
-        let branch_diffs =
-            vcs::load_diffs(&repo, DiffScope::Branch, state.base_ref.as_deref(), None)?;
-        if !branch_diffs.is_empty() {
+    if launch.scope.is_none() && state.scope == DiffScope::Uncommitted && diffs.files.is_empty() {
+        let branch_diffs = vcs::load_view_diffs(&repo, &state, DiffScope::Branch, &mut [])?;
+        if !branch_diffs.files.is_empty() {
             state.scope = DiffScope::Branch;
             diffs = branch_diffs;
             fallback_notice = Some(
                 "Working tree clean — showing branch diff (press v to switch scope)".to_string(),
             );
         } else {
-            let commit_diffs = vcs::load_diffs(&repo, DiffScope::LastCommit, None, None)?;
-            if !commit_diffs.is_empty() {
+            let commit_diffs = vcs::load_view_diffs(&repo, &state, DiffScope::LastCommit, &mut [])?;
+            if !commit_diffs.files.is_empty() {
                 state.scope = DiffScope::LastCommit;
                 diffs = commit_diffs;
                 fallback_notice = Some(
@@ -7594,7 +7630,7 @@ pub fn run_tui(
     }
 
     let (init_cols, _) = crossterm::terminal::size().unwrap_or((100, 30));
-    let mut app = App::new(repo.clone(), store, state, diffs, rex, init_cols, &launch);
+    let mut app = App::from_view(repo.clone(), store, state, diffs, rex, init_cols, &launch);
     if let Some(msg) = fallback_notice {
         app.status_message = Some(msg);
     }
@@ -7604,7 +7640,7 @@ pub fn run_tui(
         .filter(|s| !s.is_empty());
 
     let state_dir = Store::default_dir().ok();
-    let _watcher_guard = start_fs_watcher(&repo.root, state_dir.as_deref());
+    let _watcher_guard = start_fs_watcher(&repo, state_dir.as_deref());
     let watcher_rx = _watcher_guard.as_ref().map(|(_, rx)| rx);
 
     enable_raw_mode().context("failed to enable raw terminal mode")?;
@@ -7694,28 +7730,35 @@ pub fn run_tui(
                 break;
             }
 
-            if let Some(rx) = watcher_rx {
-                let mut saw_repo = false;
-                let mut saw_state = false;
-                while let Ok(kind) = rx.try_recv() {
-                    match kind {
-                        WatchKind::Repo => saw_repo = true,
-                        WatchKind::State => saw_state = true,
+            loop {
+                if let Some(rx) = watcher_rx {
+                    let mut saw_repo = false;
+                    let mut saw_state = false;
+                    while let Ok(kind) = rx.try_recv() {
+                        match kind {
+                            WatchKind::Repo => saw_repo = true,
+                            WatchKind::State => saw_state = true,
+                        }
+                    }
+                    if saw_repo || (saw_state && app.disk_shared_state_differs()) {
+                        app.reload_all(false);
+                        break;
                     }
                 }
-                if saw_repo || (saw_state && app.disk_shared_state_differs()) {
-                    app.reload_all(false);
+
+                // A timeout only wakes us to check the watcher. Keep the last frame.
+                if watcher_rx.is_some() && !event::poll(Duration::from_millis(120))? {
                     continue;
                 }
-            }
-
-            if event::poll(Duration::from_millis(120))? {
                 match event::read()? {
-                    Event::Key(key) => app.handle_key(key),
-                    Event::Mouse(mouse) => app.handle_mouse(mouse),
+                    Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+                    Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
+                        app.handle_mouse(mouse)
+                    }
                     Event::Resize(cols, _rows) => app.on_resize(cols),
-                    _ => {}
+                    _ => continue,
                 }
+                break;
             }
 
             if let Some(req) = app.pending_editor_launch.take() {

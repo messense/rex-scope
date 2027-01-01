@@ -1,11 +1,14 @@
+use crate::languages::supports_symbols;
 use crate::model::{
-    DiffHunk, DiffLine, DiffLineKind, DiffScope, FileDiff, FileImportance, FileStatus, VcsKind,
+    DiffHunk, DiffLine, DiffLineKind, DiffScope, FileDiff, FileImportance, FileStatus, ReviewState,
+    VcsKind, review_key,
 };
 use crate::symbols::{classify_file, extract_symbols};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -418,7 +421,8 @@ fn run_cmd_capture(program: &str, args: &[&str], cwd: &Path, envs: &[(&str, &Pat
             stderr.trim()
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8(output.stdout)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
 }
 
 fn run_cmd_raw(program: &str, args: &[&str], cwd: &Path) -> Result<Vec<u8>> {
@@ -593,35 +597,118 @@ pub fn load_diffs(
     base_ref: Option<&str>,
     snapshot_ref: Option<&str>,
 ) -> Result<Vec<FileDiff>> {
+    reload_diffs(repo, scope, base_ref, snapshot_ref, &mut [])
+}
+
+/// On success, move reusable symbol trees out of the previous review.
+pub(crate) fn reload_diffs(
+    repo: &RepoContext,
+    scope: DiffScope,
+    base_ref: Option<&str>,
+    snapshot_ref: Option<&str>,
+    previous: &mut [FileDiff],
+) -> Result<Vec<FileDiff>> {
+    Ok(load_for_review(repo, scope, base_ref, snapshot_ref, previous, None)?.files)
+}
+
+#[derive(Default)]
+pub(crate) struct ViewDiffs {
+    pub files: Vec<FileDiff>,
+    pub pending_hashes: HashSet<String>,
+}
+
+pub(crate) fn load_view_diffs(
+    repo: &RepoContext,
+    state: &ReviewState,
+    scope: DiffScope,
+    previous: &mut [FileDiff],
+) -> Result<ViewDiffs> {
+    load_for_review(
+        repo,
+        scope,
+        state.active_ref(),
+        state.latest_snapshot().map(|s| s.ref_id.as_str()),
+        previous,
+        Some(state),
+    )
+}
+
+fn load_for_review(
+    repo: &RepoContext,
+    scope: DiffScope,
+    base_ref: Option<&str>,
+    snapshot_ref: Option<&str>,
+    previous: &mut [FileDiff],
+    view: Option<&ReviewState>,
+) -> Result<ViewDiffs> {
     let mut diffs = match repo.vcs {
         VcsKind::Git => load_git_diffs(repo, scope, base_ref, snapshot_ref)?,
         VcsKind::Jj => load_jj_diffs(repo, scope, base_ref, snapshot_ref)?,
     };
 
-    for diff in &mut diffs {
-        let (importance, muted) = classify_file(&diff.path);
-        diff.importance = importance;
-        diff.muted = muted;
-
-        if diff.status == FileStatus::Deleted {
-            if !diff.binary {
-                let old_content = reconstruct_deleted_content(&diff.hunks);
-                diff.file_sha = sha256_bytes(old_content.as_bytes());
-                diff.symbols = extract_symbols(&diff.path, &old_content, &diff.hunks);
-            }
-        } else {
-            let full_path = repo.root.join(&diff.path);
-            if let Ok(bytes) = fs::read(&full_path) {
-                diff.file_sha = sha256_bytes(&bytes);
-                if !diff.binary
-                    && let Ok(text) = String::from_utf8(bytes)
-                {
-                    diff.symbols = extract_symbols(&diff.path, &text, &diff.hunks);
-                }
+    // Unopened files without symbols count as one item. Until a mark or
+    // thread needs the working hash, retain the patch digest as a fallback.
+    let mut pending_hashes = HashSet::new();
+    if let Some(state) = view {
+        let anchored: HashSet<_> = state
+            .threads
+            .iter()
+            .map(|t| t.anchor.file.as_str())
+            .collect();
+        for file in &diffs {
+            if !matches!(file.status, FileStatus::Deleted | FileStatus::Untracked)
+                && (file.binary || !supports_symbols(&file.path))
+                && !anchored.contains(file.path.as_str())
+                && !file
+                    .old_path
+                    .as_deref()
+                    .is_some_and(|p| anchored.contains(p))
+                && (state.reviewed_hashes.is_empty()
+                    || !state
+                        .reviewed_hashes
+                        .contains_key(&review_key(&file.path, None)))
+            {
+                pending_hashes.insert(file.path.clone());
             }
         }
     }
+    let enrich = |file: &mut FileDiff, prior: Option<&mut FileDiff>| {
+        if !pending_hashes.contains(&file.path) {
+            enrich_diff(repo, file, prior);
+        }
+    };
+    let mut by_path: HashMap<_, _> = previous
+        .iter_mut()
+        .map(|file| (file.path.clone(), file))
+        .collect();
+    // Bound simultaneous parse trees and keep small reviews on the caller thread.
+    let workers = (diffs.len() / 4)
+        .min(8)
+        .min(std::thread::available_parallelism().map_or(1, usize::from));
+    if workers <= 1 {
+        for diff in &mut diffs {
+            enrich(diff, by_path.remove(&diff.path));
+        }
+    } else {
+        let chunk_size = diffs.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for chunk in diffs.chunks_mut(chunk_size) {
+                let prior: Vec<_> = chunk.iter().map(|d| by_path.remove(&d.path)).collect();
+                // Recursive syntax walks need the same stack as the main thread on macOS.
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        for (diff, old) in chunk.iter_mut().zip(prior) {
+                            enrich(diff, old);
+                        }
+                    })
+                    .expect("failed to spawn symbol extraction worker");
+            }
+        });
+    }
 
+    // An untracked path can disappear between ls-files and the worker opening it.
+    diffs.retain(|d| d.status != FileStatus::Untracked || !d.file_sha.is_empty());
     diffs.sort_by(|a, b| {
         a.importance
             .cmp(&b.importance)
@@ -629,19 +716,88 @@ pub fn load_diffs(
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    Ok(diffs)
+    Ok(ViewDiffs { files: diffs, pending_hashes })
 }
 
-fn reconstruct_deleted_content(hunks: &[DiffHunk]) -> String {
-    let mut lines = Vec::new();
-    for hunk in hunks {
-        for line in &hunk.lines {
-            if matches!(line.kind, DiffLineKind::Delete | DiffLineKind::Context) {
-                lines.push(line.text.as_str());
+pub(crate) fn resolve_working_hash(repo: &RepoContext, file: &mut FileDiff) {
+    if let Ok(hash) = fs::File::open(repo.root.join(&file.path)).and_then(hash_file) {
+        file.file_sha = hash;
+    }
+}
+
+fn enrich_diff(repo: &RepoContext, diff: &mut FileDiff, previous: Option<&mut FileDiff>) {
+    let parse = !diff.binary && supports_symbols(&diff.path);
+    let path = repo.root.join(&diff.path);
+    let text = if diff.status == FileStatus::Deleted {
+        if diff.binary {
+            return;
+        }
+        let lines = diff
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| matches!(l.kind, DiffLineKind::Delete | DiffLineKind::Context))
+            .map(|l| l.text.as_str());
+        if !parse {
+            let mut hash = Sha256::new();
+            for (i, line) in lines.enumerate() {
+                if i > 0 {
+                    hash.update(b"\n");
+                }
+                hash.update(line);
             }
+            diff.file_sha = hex::encode(hash.finalize());
+            return;
+        }
+        let text = lines.collect::<Vec<_>>().join("\n");
+        diff.file_sha = sha256_bytes(text.as_bytes());
+        text
+    } else if diff.status == FileStatus::Untracked {
+        let Ok(Some(text)) = read_untracked(&path, diff) else {
+            return;
+        };
+        if !parse {
+            return;
+        }
+        text
+    } else if !parse {
+        resolve_working_hash(repo, diff);
+        return;
+    } else {
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        diff.file_sha = sha256_bytes(&bytes);
+        let Ok(text) = String::from_utf8(bytes) else {
+            return;
+        };
+        text
+    };
+    // A new base can change symbol review ranges without changing file contents.
+    if let Some(old) = previous
+        && old.status == diff.status
+        && old.binary == diff.binary
+        && old.file_sha == diff.file_sha
+        && old.hunks == diff.hunks
+    {
+        diff.symbols = std::mem::take(&mut old.symbols);
+    } else {
+        diff.symbols = extract_symbols(&diff.path, &text, &diff.hunks);
+    }
+}
+
+fn hash_file(mut file: impl Read) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buf = [0; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&buf[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
     }
-    lines.join("\n")
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn load_git_diffs(
@@ -782,60 +938,7 @@ fn append_git_untracked(repo: &RepoContext, diffs: &mut Vec<FileDiff>) -> Result
         if existing.contains(&rel) {
             continue;
         }
-        let full = repo.root.join(&rel);
-        let Ok(bytes) = fs::read(&full) else {
-            continue;
-        };
         let (importance, muted) = classify_file(&rel);
-        let file_sha = sha256_bytes(&bytes);
-        let check_len = bytes.len().min(8192);
-        let is_binary = bytes[..check_len].contains(&0) || std::str::from_utf8(&bytes).is_err();
-
-        if is_binary {
-            diffs.push(FileDiff {
-                path: rel,
-                old_path: None,
-                status: FileStatus::Untracked,
-                importance,
-                muted,
-                binary: true,
-                added: 0,
-                deleted: 0,
-                file_sha,
-                hunks: Vec::new(),
-                symbols: Vec::new(),
-            });
-            continue;
-        }
-
-        let text = String::from_utf8(bytes).expect("validated UTF-8");
-        let lines: Vec<DiffLine> = text
-            .lines()
-            .enumerate()
-            .map(|(i, line)| DiffLine {
-                kind: DiffLineKind::Add,
-                old_line: None,
-                new_line: Some(i as u32 + 1),
-                text: line.to_string(),
-            })
-            .collect();
-        let added = lines.len();
-        let hunks = if added > 0 {
-            let header = format!("@@ -0,0 +1,{added} @@");
-            let hash = compute_hunk_hash(&header, &lines);
-            vec![DiffHunk {
-                header,
-                old_start: 0,
-                old_count: 0,
-                new_start: 1,
-                new_count: added as u32,
-                hash,
-                lines,
-            }]
-        } else {
-            Vec::new()
-        };
-
         diffs.push(FileDiff {
             path: rel,
             old_path: None,
@@ -843,15 +946,57 @@ fn append_git_untracked(repo: &RepoContext, diffs: &mut Vec<FileDiff>) -> Result
             importance,
             muted,
             binary: false,
-            added,
+            added: 0,
             deleted: 0,
-            file_sha,
-            hunks,
+            file_sha: String::new(),
+            hunks: Vec::new(),
             symbols: Vec::new(),
         });
     }
 
     Ok(())
+}
+
+fn read_untracked(path: &Path, diff: &mut FileDiff) -> io::Result<Option<String>> {
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(8192).read_to_end(&mut bytes)?;
+    if bytes.contains(&0) {
+        diff.file_sha = hash_file(bytes.as_slice().chain(file))?;
+        diff.binary = true;
+        return Ok(None);
+    }
+    file.read_to_end(&mut bytes)?;
+    diff.file_sha = sha256_bytes(&bytes);
+    let Ok(text) = String::from_utf8(bytes) else {
+        diff.binary = true;
+        return Ok(None);
+    };
+    let lines: Vec<DiffLine> = text
+        .lines()
+        .enumerate()
+        .map(|(i, line)| DiffLine {
+            kind: DiffLineKind::Add,
+            old_line: None,
+            new_line: Some(i as u32 + 1),
+            text: line.to_string(),
+        })
+        .collect();
+    diff.added = lines.len();
+    if !lines.is_empty() {
+        let header = format!("@@ -0,0 +1,{} @@", lines.len());
+        let hash = compute_hunk_hash(&header, &lines);
+        diff.hunks.push(DiffHunk {
+            header,
+            old_start: 0,
+            old_count: 0,
+            new_start: 1,
+            new_count: lines.len() as u32,
+            hash,
+            lines,
+        });
+    }
+    Ok(Some(text))
 }
 
 fn load_jj_diffs(
@@ -1028,7 +1173,8 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
     let mut files: Vec<FileDiff> = Vec::new();
     let mut current: Option<FileDiff> = None;
     let mut current_hunk: Option<PendingHunk> = None;
-    let mut raw_file_buf = String::new();
+    // Keep the normalized patch digest as a fallback for unavailable working files.
+    let mut patch_hash = Sha256::new();
 
     let flush_hunk = |file: &mut Option<FileDiff>, hunk: &mut Option<PendingHunk>| {
         if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
@@ -1039,21 +1185,22 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
     let flush_file = |files: &mut Vec<FileDiff>,
                       file: &mut Option<FileDiff>,
                       hunk: &mut Option<PendingHunk>,
-                      buf: &mut String| {
+                      hash: &mut Sha256| {
         flush_hunk(file, hunk);
         if let Some(mut f) = file.take() {
             let (importance, muted) = classify_file(&f.path);
             f.importance = importance;
             f.muted = muted;
-            f.file_sha = sha256_bytes(buf.as_bytes());
+            f.file_sha = hex::encode(hash.finalize_reset());
             files.push(f);
+        } else {
+            hash.reset();
         }
-        buf.clear();
     };
 
     for line in raw.lines() {
         if line.starts_with("diff --git ") {
-            flush_file(&mut files, &mut current, &mut current_hunk, &mut raw_file_buf);
+            flush_file(&mut files, &mut current, &mut current_hunk, &mut patch_hash);
             if let Some((old_p, new_p)) = parse_diff_git_header(line) {
                 let (importance, muted) = classify_file(&new_p);
                 let old_path = if old_p != new_p { Some(old_p) } else { None };
@@ -1071,8 +1218,8 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
                     symbols: Vec::new(),
                 });
             }
-            raw_file_buf.push_str(line);
-            raw_file_buf.push('\n');
+            patch_hash.update(line);
+            patch_hash.update(b"\n");
             continue;
         }
 
@@ -1097,8 +1244,8 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
                 hunks: Vec::new(),
                 symbols: Vec::new(),
             });
-            raw_file_buf.push_str(line);
-            raw_file_buf.push('\n');
+            patch_hash.update(line);
+            patch_hash.update(b"\n");
             continue;
         }
 
@@ -1106,8 +1253,8 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
             continue;
         };
 
-        raw_file_buf.push_str(line);
-        raw_file_buf.push('\n');
+        patch_hash.update(line);
+        patch_hash.update(b"\n");
 
         if let Some(hunk) = current_hunk.as_mut() {
             if line.starts_with("@@ ") {
@@ -1194,7 +1341,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
         apply_file_header_line(file, line, &mut current_hunk);
     }
 
-    flush_file(&mut files, &mut current, &mut current_hunk, &mut raw_file_buf);
+    flush_file(&mut files, &mut current, &mut current_hunk, &mut patch_hash);
     files
 }
 
@@ -1327,6 +1474,148 @@ deleted file mode 100644
         assert_eq!(files[3].path, "dead.rs");
         assert_eq!(files[3].status, FileStatus::Deleted);
         assert_eq!(files[3].deleted, 2);
+    }
+
+    #[test]
+    fn view_defers_unmarked_notebooks_in_every_scope_and_preserves_hashes() {
+        use crate::model::RoundSnapshot;
+        use crate::store::Store;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        let path = "demo.ipynb";
+        fs::write(root.join(path), "base\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "base"]);
+        let repo = detect_repo(root).unwrap();
+        let snap = capture_snapshot(&repo).unwrap();
+        git(root, &["switch", "-c", "topic"]);
+        fs::write(root.join(path), "committed\n").unwrap();
+        git(root, &["commit", "-am", "notebook"]);
+        fs::write(root.join(path), "working\n").unwrap();
+        let storage = TempDir::new().unwrap();
+        let mut state = Store::with_root(storage.path().into())
+            .load_or_create(&root.to_string_lossy(), VcsKind::Git, DiffScope::Uncommitted)
+            .unwrap();
+        state.snapshots.push(RoundSnapshot { round: 1, ref_id: snap.clone(), created_at: 1 });
+        state.base_ref = Some("main".into());
+        state.commit_ref = Some("HEAD".into());
+        for scope in [
+            DiffScope::Uncommitted,
+            DiffScope::Branch,
+            DiffScope::LastCommit,
+            DiffScope::Commit,
+            DiffScope::LastTurn,
+            DiffScope::Interdiff,
+        ] {
+            state.scope = scope;
+            let expected = load_diffs(&repo, scope, state.active_ref(), Some(&snap)).unwrap();
+            assert_eq!(expected.len(), 1);
+            let mut view = load_view_diffs(&repo, &state, scope, &mut []).unwrap();
+            assert!(view.pending_hashes.contains(path), "{scope:?}");
+            resolve_working_hash(&repo, &mut view.files[0]);
+            assert_eq!(view.files, expected);
+            let key = review_key(path, None);
+            state.mark_reviewed(&key, &expected[0].file_sha);
+            let reviewed = load_view_diffs(&repo, &state, scope, &mut view.files).unwrap();
+            assert!(reviewed.pending_hashes.is_empty());
+            assert_eq!(reviewed.files, expected);
+            state.unmark_reviewed(&key);
+        }
+    }
+
+    #[test]
+    fn opaque_and_untracked_diffs_preserve_review_hashes_and_lines() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        fs::write(root.join("tracked.ipynb"), "old\n").unwrap();
+        fs::write(root.join("gone.txt"), "first\nsecond\n").unwrap();
+        fs::write(root.join("image.rs"), b"\0old").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "initial"]);
+        let repo = detect_repo(root).unwrap();
+        let notebook = format!("{}\r\nend", "λ".repeat(100_000));
+        let binary = vec![0; 200_000];
+        for path in ["tracked.ipynb", "untracked.ipynb"] {
+            fs::write(root.join(path), &notebook).unwrap();
+        }
+        for path in ["image.rs", "new.bin"] {
+            fs::write(root.join(path), &binary).unwrap();
+        }
+        fs::remove_file(root.join("gone.txt")).unwrap();
+        fs::write(root.join("empty.txt"), "").unwrap();
+        fs::write(root.join("bad.txt"), b"invalid \xff").unwrap();
+        let mut previous = load_diffs(&repo, DiffScope::Uncommitted, None, None).unwrap();
+        let current =
+            reload_diffs(&repo, DiffScope::Uncommitted, None, None, &mut previous).unwrap();
+        assert_eq!(current, previous);
+        assert_eq!(current.len(), 7);
+        let find = |path: &str| current.iter().find(|d| d.path == path).unwrap();
+        for path in ["tracked.ipynb", "untracked.ipynb"] {
+            let file = find(path);
+            assert_eq!(file.file_sha, sha256_bytes(notebook.as_bytes()));
+            assert!(!file.binary);
+            assert_eq!(file.added, 2);
+            assert_eq!(file.hunks[0].lines.last().unwrap().text, "end");
+        }
+        for path in ["image.rs", "new.bin"] {
+            let file = find(path);
+            assert_eq!(file.file_sha, sha256_bytes(&binary));
+            assert!(file.binary);
+            assert!(file.hunks.is_empty());
+        }
+        assert!(find("bad.txt").binary);
+        assert_eq!(find("empty.txt").file_sha, sha256_bytes(b""));
+        assert_eq!(find("gone.txt").file_sha, sha256_bytes(b"first\nsecond"));
+        assert!(current.iter().all(|d| d.symbols.is_empty()));
+    }
+
+    #[test]
+    fn fallback_patch_hash_normalizes_line_endings_and_resets_per_file() {
+        let first = "diff --git a/a.bin b/a.bin\nBinary files a/a.bin and b/a.bin differ\n";
+        let next = "diff --git a/b.txt b/b.txt\n@@ -0,0 +1 @@\n+hello\n";
+        let raw = format!("{first}{}", next.trim_end()).replace('\n', "\r\n");
+        let diffs = parse_unified_diff(&raw);
+        assert_eq!(diffs[0].file_sha, sha256_bytes(first.as_bytes()));
+        assert_eq!(diffs[1].file_sha, sha256_bytes(next.as_bytes()));
+    }
+
+    #[test]
+    fn reload_moves_only_symbols_with_matching_content_and_hunks() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        for i in 0..11 {
+            fs::write(root.join(format!("{i}.rs")), format!("fn f{i}() {{}}\n")).unwrap();
+        }
+        fs::write(root.join("0.generated.rs"), "fn generated() {}\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "initial"]);
+        let repo = detect_repo(root).unwrap();
+        let scope = DiffScope::LastCommit;
+        let mut previous = load_diffs(&repo, scope, None, None).unwrap();
+        assert_eq!(previous.len(), 12);
+        assert_eq!(previous[0].path, "0.rs");
+        assert_eq!(previous[11].path, "0.generated.rs");
+        assert_eq!(previous[11].importance, FileImportance::Muted);
+        assert!(previous[11].muted);
+        let expected = previous.clone();
+        let bad_ref = Some("missing-commit");
+        assert!(reload_diffs(&repo, DiffScope::Commit, bad_ref, None, &mut previous).is_err());
+        assert_eq!(previous, expected);
+
+        // LastCommit keeps its hunks even if the working file changes.
+        fs::write(root.join("0.rs"), "fn renamed() {}\n").unwrap();
+        previous[1].hunks.clear();
+        previous[1].symbols[0].change = SymbolChange::Unchanged;
+        previous.reverse();
+        let updated = reload_diffs(&repo, scope, None, None, &mut previous).unwrap();
+        assert_eq!(updated[0].symbols[0].name, "renamed");
+        assert_eq!(updated[1..], expected[1..]);
+        assert!(previous[..10].iter().all(|file| file.symbols.is_empty()));
+        assert!(previous[10..].iter().all(|file| !file.symbols.is_empty()));
     }
 
     #[test]

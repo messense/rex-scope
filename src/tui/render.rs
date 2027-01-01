@@ -1144,7 +1144,7 @@ pub(crate) fn render_markdown_block(
                     "  │ ",
                     with_opt_bg(Style::default().fg(t.text_muted), code_bg),
                 )];
-                let styled = highlight::highlight_standalone_line(&fence_path, &wrapped_code, None);
+                let styled = highlight::highlight_fenced_line(&fence_path, &wrapped_code);
                 spans.extend(styled_spans_to_ratatui(t, &styled, code_bg, None));
                 out.push(Line::from(spans));
             }
@@ -2204,7 +2204,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
             &preview_rows,
             None,
             false,
-            false,
+            0,
         );
     }
 }
@@ -2216,14 +2216,40 @@ fn draw_diff_rows(
     focused: bool,
     frame_width: u16,
 ) {
-    if app.effective_diff_layout(frame_width) == DiffLayout::Split {
-        let split_rows = app.split_diff_rows();
-        let cursor = app.diff_cursor.min(split_rows.len().saturating_sub(1));
-        draw_split_diff_rows(frame, area, app, &split_rows, cursor, focused);
+    // One screen on either side preserves centering and end-of-file backfill.
+    let (first, rows) = if let Some(hunk) = app.whole_file_hunk() {
+        let cursor = app.diff_cursor.min(hunk.lines.len());
+        let height = area.height as usize;
+        let first = cursor.saturating_sub(height);
+        let end = (cursor + height + 1).min(hunk.lines.len() + 1);
+        let rows = (first..end).map(|idx| {
+            if idx == 0 {
+                return DiffRow::HunkHeader { hunk_idx: 0, text: hunk.header.clone() };
+            }
+            let line = &hunk.lines[idx - 1];
+            DiffRow::Line {
+                hunk_idx: Some(0),
+                hunk_hash: hunk.hash.clone(),
+                kind: line.kind,
+                old_line: line.old_line,
+                new_line: line.new_line,
+                text: line.text.clone(),
+                emphasis: None,
+            }
+        }).collect();
+        (first, rows)
     } else {
-        let rows = app.diff_rows();
-        let cursor = app.diff_cursor.min(rows.len().saturating_sub(1));
-        draw_diff_row_slice(frame, area, app, &rows, Some(cursor), focused, true);
+        (0, app.diff_rows())
+    };
+    if app.effective_diff_layout(frame_width) == DiffLayout::Split {
+        let split_rows = super::build_split_rows(&rows);
+        let cursor = app
+            .diff_cursor
+            .min(first + split_rows.len().saturating_sub(1));
+        draw_split_diff_rows(frame, area, app, &split_rows, cursor, focused, first);
+    } else {
+        let cursor = app.diff_cursor.min(first + rows.len().saturating_sub(1));
+        draw_diff_row_slice(frame, area, app, &rows, Some(cursor), focused, first);
     }
 }
 
@@ -2234,8 +2260,9 @@ fn draw_diff_row_slice(
     rows: &[DiffRow],
     cursor: Option<usize>,
     focused: bool,
-    record_hits: bool,
+    first: usize,
 ) {
+    let record_hits = cursor.is_some();
     let t = &app.theme;
     let visible_height = area.height as usize;
     let space_hunks = visible_height >= 22;
@@ -2255,15 +2282,16 @@ fn draw_diff_row_slice(
         .map(|r| diff_row_visual_height(r, total_w)
             + usize::from(space_hunks && matches!(r, DiffRow::HunkHeader { .. })))
         .collect();
-    let scroll = cursor.map_or(0, |c| compute_visual_scroll(c, &row_heights, scroll_budget));
+    let scroll = cursor.map_or(0, |c| compute_visual_scroll(c - first, &row_heights, scroll_budget));
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
-    let active_thread_id = cursor.and_then(|c| rows.get(c).and_then(|r| r.thread_id()));
+    let active_thread_id = cursor.and_then(|c| rows.get(c - first).and_then(|r| r.thread_id()));
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
     let mut range_bar_rendered = false;
 
-    for (row_idx, row) in rows.iter().enumerate().skip(scroll) {
+    for (idx, row) in rows.iter().enumerate().skip(scroll) {
+        let row_idx = first + idx;
         if screen_row >= visible_height {
             break;
         }
@@ -2497,6 +2525,7 @@ fn draw_split_diff_rows(
     rows: &[SplitRow],
     cursor: usize,
     focused: bool,
+    first: usize,
 ) {
     let t = &app.theme;
     let visible_height = area.height as usize;
@@ -2522,15 +2551,16 @@ fn draw_split_diff_rows(
             SplitRow::Pair { .. } => 1,
         })
         .collect();
-    let scroll = compute_visual_scroll(cursor, &row_heights, scroll_budget);
+    let scroll = compute_visual_scroll(cursor - first, &row_heights, scroll_budget);
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
-    let active_thread_id = rows.get(cursor).and_then(|r| r.thread_id());
+    let active_thread_id = rows.get(cursor - first).and_then(|r| r.thread_id());
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
     let mut range_bar_rendered = false;
 
-    for (row_idx, row) in rows.iter().enumerate().skip(scroll) {
+    for (idx, row) in rows.iter().enumerate().skip(scroll) {
+        let row_idx = first + idx;
         if screen_row >= visible_height {
             break;
         }
@@ -2999,6 +3029,21 @@ fn highlight_code_line(
     text: &str,
     emphasis: Option<Range<usize>>,
 ) -> Vec<StyledSpan> {
+    if text.len() > highlight::MAX_HIGHLIGHT_LINE_BYTES {
+        // Include one pan step beyond the viewport so the scroll limit can
+        // advance without measuring or styling an entire embedded output.
+        let limit = app.code_offset + app.last_width as usize + 8;
+        let mut prefix = String::new();
+        let mut cells = 0;
+        for g in Span::raw(text).styled_graphemes(Style::default()) {
+            prefix.push_str(g.symbol);
+            cells += g.symbol.width();
+            if cells >= limit {
+                break;
+            }
+        }
+        return vec![StyledSpan { text: prefix, kind: TokenKind::Plain, emphasized: false }];
+    }
     if kind != DiffLineKind::Delete
         && let Some(hl) = app.file_highlights_cache.get(file_path)
     {
@@ -5683,6 +5728,20 @@ mod tests {
     }
 
     #[test]
+    fn progress_tracks_file_and_symbol_marks_after_rendering() {
+        let (_tmp, mut app) = sample_app(120);
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(app.build_osc7501_report().progress, Some(0));
+        app.handle_key(space);
+        assert_eq!(app.review_progress(), (1, 1, 100));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Main);
+        app.handle_key(space);
+        assert_eq!(app.review_progress(), (0, 1, 0));
+        assert_eq!(app.build_osc7501_report().progress, Some(0));
+    }
+
+    #[test]
     fn reviewed_toggle_brief_expand_threads_drawer_reopen_and_quit_semantics() {
         let (_tmp, mut app) = sample_app(120);
 
@@ -5757,6 +5816,63 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         assert!(app.should_quit);
         assert!(app.explicit_quit);
+    }
+
+    #[test]
+    fn notebook_viewport_preserves_global_rows_selection_and_pan() {
+        let (_tmp, mut app) = sample_app(140);
+        app.state.threads.clear();
+        app.state.brief = None;
+        app.view_mode = ViewMode::FullFileDiff;
+        app.focus = Focus::Main;
+        let mut patch = String::from("diff --git a/demo.ipynb b/demo.ipynb\nnew file mode 100644\n--- /dev/null\n+++ b/demo.ipynb\n@@ -0,0 +1,501 @@\n");
+        for i in 1..=500 {
+            patch.push_str(&format!("+cell-{i}\n"));
+        }
+        patch.push_str(&format!("+{}TAIL\n", "x".repeat(50_000)));
+        app.diffs = vcs::parse_unified_diff(&patch);
+        for layout in [DiffLayout::Unified, DiffLayout::Split] {
+            app.diff_layout = layout;
+            app.code_offset = 0;
+            app.diff_cursor = 325;
+            app.selection_anchor = Some(323);
+            let screen = render_to_string(&app, 140, 28);
+            assert!(
+                screen.contains("cell-325") && screen.contains("L323–325"),
+                "{screen}"
+            );
+            assert_eq!(app.active_diff_row_count(), 502);
+            find_hit_rect(&app, |t| matches!(t, ClickTarget::DiffLineSelect { row_idx: 325 }));
+            app.selection_anchor = None;
+            app.diff_cursor = 501;
+            app.code_offset = 49_995;
+            let end = render_to_string(&app, 140, 28);
+            assert!(end.contains("TAIL"), "{end}");
+        }
+    }
+
+    #[test]
+    fn quick_open_keeps_stable_ties_and_late_exact_matches() {
+        let (_tmp, mut app) = sample_app(130);
+        let original = app.diffs.remove(0);
+        app.diffs = (0..200)
+            .map(|i| FileDiff {
+                path: format!("unit{i:03}.rs"),
+                ..original.clone()
+            })
+            .collect();
+        for query in ["", "UNIT"] {
+            let hits = app.quick_file_hits(query);
+            assert_eq!(hits.len(), 120);
+            assert!(matches!(
+                hits[119],
+                FileSearchHit::ChangedFile { file_idx: 119, .. }
+            ));
+        }
+        assert!(matches!(
+            app.quick_file_hits("unit199.rs")[0],
+            FileSearchHit::ChangedFile { file_idx: 199, .. }
+        ));
     }
 
     #[test]
@@ -6956,6 +7072,19 @@ mod tests {
             "idle reload_all(false) must not rewrite ReviewState to disk"
         );
         assert!(!app.disk_shared_state_differs());
+
+        // A mark from another viewer must invalidate the displayed progress.
+        assert_eq!(app.review_progress(), (0, 1, 0));
+        let mut external = app.store.load_by_id(&review_id).unwrap();
+        let file = app.active_file().unwrap();
+        let sym = &file.symbols[0];
+        external.mark_reviewed(
+            crate::model::review_key(&file.path, Some(&sym.id)),
+            sym.span_hash.clone(),
+        );
+        app.store.save(&external).unwrap();
+        app.reload_all(false);
+        assert_eq!(app.review_progress(), (1, 1, 100));
 
         // Unified FullDiff: position on line 4 (`let c = 30;`), Shift+Up twice -> lines 2..=4.
         app.open_in_full_file_at(4);
