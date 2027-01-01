@@ -1,4 +1,5 @@
 pub mod render;
+mod display;
 mod watch;
 
 #[cfg(test)]
@@ -625,6 +626,7 @@ pub struct App {
     pub symbol_row_cursor: usize,
     pub diff_cursor: usize,
     pub code_offset: usize,
+    display: display::DisplayState,
 
     pub selection_anchor: Option<usize>,
     pub gutter_dragging: bool,
@@ -736,6 +738,7 @@ impl App {
             symbol_row_cursor: 0,
             diff_cursor: 0,
             code_offset: 0,
+            display: display::DisplayState::default(),
             selection_anchor: None,
             gutter_dragging: false,
             gutter_drag_start: None,
@@ -2452,6 +2455,8 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Char('<') => self.resize_rail(-4),
+            KeyCode::Char('>') => self.resize_rail(4),
             KeyCode::Char('H') => {
                 self.code_offset = self.code_offset.saturating_sub(8);
             }
@@ -2756,6 +2761,10 @@ impl App {
                 },
                 _ => {}
             }
+            return;
+        }
+
+        if self.handle_display_mouse(mouse, rail_area) {
             return;
         }
 

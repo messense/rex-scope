@@ -588,13 +588,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
     if app.is_rail_visible(area.width) {
-        let rail_width = if area.width >= 120 {
-            ((u32::from(area.width) * 24) / 100).clamp(24, 34) as u16
-        } else if area.width >= NARROW_WIDTH_THRESHOLD {
-            ((u32::from(area.width) * 22) / 100).clamp(20, 25) as u16
-        } else {
-            ((u32::from(area.width) * 25) / 100).clamp(16, 22) as u16
-        };
+        let rail_width = app.display.rail_width(area.width);
         let panes = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(rail_width), Constraint::Min(24)])
@@ -6460,6 +6454,22 @@ mod tests {
         assert!(app.state.commit_ref.is_some());
         assert_eq!(app.diffs.len(), 1);
         assert_eq!(app.diffs[0].path, "src/tui/mod.rs");
+    }
+
+    #[test]
+    fn resize_rail_by_drag_and_keys() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+        render_to_string(&app, 130, 36);
+        let rail = app.hit_map.borrow().rail_area.unwrap();
+        app.handle_mouse(click_left(rail.right() - 1, rail.y));
+        app.handle_mouse(drag_left(44, rail.y));
+        app.handle_mouse(release_left(44, rail.y));
+        render_to_string(&app, 130, 36);
+        assert_eq!(app.hit_map.borrow().rail_area.unwrap().width, 45);
+        app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        render_to_string(&app, 130, 36);
+        assert_eq!(app.hit_map.borrow().rail_area.unwrap().width, 41);
+        assert_eq!(app.display.rail_width(75), 27);
     }
 
     #[test]
