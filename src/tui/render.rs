@@ -462,7 +462,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
     }
 
-    if !app.jump_history.is_empty() {
+    if app.history.has_back() {
         push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
         push_header_span(
             &mut spans,
@@ -6073,6 +6073,26 @@ mod tests {
             assert!(!app.hunk_folded(0));
             assert_eq!(app.current_diff_cursor_line(), Some(21));
         }
+    }
+
+    #[test]
+    fn history_restores_expanded_symbol_and_diff_layout_both_ways() {
+        let (_tmp, mut app) = sample_app(130);
+        app.focus = Focus::Main;
+        app.toggle_symbol_expanded(0);
+        app.set_symbol_row_cursor(1);
+        app.code_offset = 4;
+        app.push_jump_origin();
+        app.open_in_full_file_at(12);
+        app.diff_layout = DiffLayout::Split;
+        app.jump_back();
+        assert_eq!(app.view_mode, ViewMode::SymbolTree);
+        assert_eq!(app.symbol_row_cursor, 1);
+        assert_eq!(app.code_offset, 4);
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        assert_eq!(app.diff_layout, DiffLayout::Split);
+        assert_eq!(app.current_diff_cursor_line(), Some(12));
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {

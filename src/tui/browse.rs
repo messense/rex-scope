@@ -139,6 +139,7 @@ impl App {
             tree.rebuild(self.repo_files_cache.as_deref().unwrap_or_default(), None);
         } else {
             let path = row.path.clone();
+            self.push_jump_origin();
             self.open_repo_file(&path, Some(1));
         }
     }

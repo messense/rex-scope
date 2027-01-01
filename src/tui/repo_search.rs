@@ -237,6 +237,7 @@ impl App {
         };
         let (path, line) = (hit.path.clone(), hit.line);
         self.repo_search = None;
+        self.push_jump_origin();
         self.open_repo_file(&path, Some(line));
     }
 

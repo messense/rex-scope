@@ -5,6 +5,7 @@ mod browse;
 mod checkout;
 mod folds;
 use folds::Fold;
+mod history;
 mod markdown;
 mod repo_search;
 mod watch;
@@ -673,7 +674,7 @@ pub struct App {
     pub last_content_matches: Vec<ContentMatch>,
     pub active_match_idx: Option<usize>,
     pub pending_g: bool,
-    pub jump_history: Vec<(String, u32)>,
+    history: history::History,
 
     pub show_muted: bool,
     pub show_unchanged_symbols: bool,
@@ -789,7 +790,7 @@ impl App {
             last_content_matches: Vec::new(),
             active_match_idx: None,
             pending_g: false,
-            jump_history: Vec::new(),
+            history: history::History::default(),
             show_muted: false,
             show_unchanged_symbols: false,
             focus_only: false,
@@ -1225,6 +1226,7 @@ impl App {
         };
         self.clear_selection();
 
+        self.push_jump_origin();
         if let Some(idx) = self.diffs.iter().position(|d| d.path == step.file) {
             if self.diffs[idx].muted {
                 self.show_muted = true;
@@ -2444,6 +2446,7 @@ impl App {
                 KeyCode::Esc => { self.status_message = None; return; }
                 KeyCode::Enter => {
                     if let Ok(line @ 1..) = input.parse::<u32>() {
+                        self.push_jump_origin();
                         self.open_in_full_file_at(line);
                         if self.current_diff_cursor_line() != Some(line) {
                             self.status_message = Some(format!("Line {line} is outside this file."));
@@ -2475,6 +2478,8 @@ impl App {
         if self.pending_g {
             self.pending_g = false;
             match key.code {
+                KeyCode::Char('b') => { self.jump_back(); return; }
+                KeyCode::Char('F') => { self.history_step(true); return; }
                 KeyCode::Char('g') => {
                     self.clear_selection();
                     self.move_cursor_top();
@@ -2511,6 +2516,11 @@ impl App {
             || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Left)
         {
             self.jump_back();
+            return;
+        }
+
+        if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Right {
+            self.history_step(true);
             return;
         }
 
@@ -3849,6 +3859,7 @@ impl App {
                     return;
                 };
                 self.overlay = Overlay::None;
+                self.push_jump_origin();
                 match hit {
                     FileSearchHit::ChangedFile { file_idx, path, .. } => {
                         if self.diffs.get(file_idx).is_some_and(|d| d.muted) {
@@ -3899,6 +3910,7 @@ impl App {
 
     fn jump_to_content_match(&mut self, m: &ContentMatch, one_based_idx: usize, total: usize) {
         self.clear_selection();
+        self.push_jump_origin();
         if let Some(file_idx) = self.diffs.iter().position(|d| d.path == m.file) {
             if self.diffs[file_idx].muted {
                 self.show_muted = true;
@@ -4275,33 +4287,6 @@ impl App {
                 selected: 0,
             };
         }
-    }
-
-    fn push_jump_origin(&mut self) {
-        let Some(file) = self.active_file() else {
-            return;
-        };
-        let line = self
-            .current_cursor_line_and_text(file)
-            .map(|(ln, _)| ln)
-            .or_else(|| self.active_symbol().map(|s| s.start_line))
-            .unwrap_or(1);
-        let origin = (file.path.clone(), line);
-        if self.jump_history.last() != Some(&origin) {
-            self.jump_history.push(origin);
-            if self.jump_history.len() > 64 {
-                self.jump_history.remove(0);
-            }
-        }
-    }
-
-    pub fn jump_back(&mut self) {
-        let Some((file, line)) = self.jump_history.pop() else {
-            self.status_message = Some("Jump history is empty.".into());
-            return;
-        };
-        self.open_repo_file(&file, Some(line));
-        self.status_message = Some(format!("Jumped back to {file}:{line}."));
     }
 
     fn current_cursor_line_and_text(&self, file: &FileDiff) -> Option<(u32, String)> {
@@ -5605,6 +5590,7 @@ impl App {
     }
 
     pub fn jump_to_thread(&mut self, thread: &ReviewThread) {
+        self.push_jump_origin();
         if let Some(idx) = self.diffs.iter().position(|d| d.path == thread.anchor.file) {
             if self.diffs[idx].muted {
                 self.show_muted = true;
