@@ -1,45 +1,182 @@
 # rex-scope
 
-Symbol-first, agent-paired code review plugin for [Rex](https://www.superlogical.com/rex).
+A symbol-first, agent-paired code review TUI and plugin for [Rex](https://www.superlogical.com/rex), written in Rust.
 
-`rex-scope` focuses review one file and one symbol at a time, pairs with coding agents running in adjacent Rex panes (Claude Code, Codex, Antigravity, Pi, OpenCode, Crush, Vibe, Copilot), and uses Rex's native capabilities: `rex.ui.pick` quick open, exclusive key modes, `com.superlogical.viewer.file` context sync, floating layers, OSC 7501 status reporting, and OSC 7577 resume.
+`rex-scope` organizes diffs by file importance and Tree-sitter symbol hierarchy, anchors review threads to exact code lines, and pairs with coding agents running in adjacent Rex panes.
 
-## Features
+![rex-scope review interface showing file tree, Agent Review Brief, symbol hierarchy, and inline diff preview](assets/review-demo.png)
 
-- **Tree-sitter changed-symbol tree:** drills into changed functions, structs, impls, classes, and Markdown headings while muting unchanged symbols. Defaults to Symbol Tree view on narrow panes (`< 72` columns, such as Rex for iOS).
-- **Importance-sorted files:** sorts core source ahead of tests and config, and collapses lockfiles, snapshots, and generated files under a muted group.
-- **Typed two-way review threads:** anchor `fix`, `question`, `explain`, `suggestion`, and `nit` threads to symbols and hunks. Read-only `explain` and `question` threads instruct agents to answer without editing files.
-- **Safe agent dispatch:** checks `com.superlogical.terminal.program_status` before sending, queues comments when the agent is busy, uses atomic `rex send` input, and supports both CLI (`rex-scope reply`) and zero-permission scrollback fallback (`[T1 addressed] ...`).
-- **Hunk-hashed reviewed marks and round interdiffs:** supports Git (private temporary index `git write-tree` snapshots) and Jujutsu (`jj` operation IDs) without touching your index or working tree.
-- **Native Rex protocols:** emits OSC 7501 (`app=rex-scope`) for live tab/sidebar progress and blocked notifications, and OSC 7577 for restart-safe resume.
+## Highlights
 
-## Install
+- **Symbol-first navigation.** Inspect changed functions, structs, impls, classes, and Markdown headings in place, expand symbols inline, or switch between Symbol Tree, Symbol Diff, and Full File Diff (`Unified` and `Split`).
+- **Two-way agent review loop.** Pair with coding agents in Rex (`claude`, `codex`, `agy`, `gemini`, `opencode`, `pi`, `crush`, `vibe`, `copilot`), accumulate drafts or send immediately, run read-only Instant Explain, and read wrapped multi-line replies inline.
+- **Safe delivery and draft protection.** Check agent activity via `program_status`, queue threads while the agent is busy or has an unsent draft in its composer, flush queued threads once idle through `rex-scope-watch.lua`, and submit pasted batches without duplicate sends.
+- **Agent Review Brief and salience.** Render Markdown briefs with headings, lists, links, and syntax-highlighted fenced code blocks, jump to recommended steps with `1` through `9`, and separate `Focus` and `Low` priority signals from manual reviewed marks.
+- **Search, LSP, and file handoff.** Open any repository file with `Ctrl+P`, search changed files with `/`, inspect LSP hover and references (`K`) or go to definition (`gd` or `F12`), sync Rex's built-in read-only file viewer (`o`), or edit the working-tree file in `$EDITOR` (`O`).
+- **Git and Jujutsu support.** Review `uncommitted`, `branch`, `last-commit`, specific `commit`, `last-turn`, and `interdiff` scopes using private Git index snapshots or `jj` operations without modifying your index or working tree.
+- **Native Rex integration.** Follow Rex terminal colors automatically, update panel and tab titles with live review context, emit OSC 7501 status and OSC 7577 resume metadata, and support both keyboard and mouse controls across macOS, Linux, and Windows.
 
-Build and install the binary:
+## Installation
+
+Install `rex-scope` from a local checkout with Cargo:
 
 ```sh
 cargo install --path .
 ```
 
-Install the Rex Lua module (`~/.config/rex/rex_scope.lua`), watcher (`~/.config/rex/rex-scope-watch.lua`), `init.lua` wiring, and agent skill (`~/.agents/skills/rex-scope/SKILL.md`):
+Install the Rex Lua plugin, idle watcher, `init.lua` wiring, and agent skill, then reload Rex:
 
 ```sh
 rex-scope install
 rex config reload
 ```
 
-## Shortcuts and CLI
+`rex-scope install` writes four files using your platform config path (`$XDG_CONFIG_HOME/rex`, `%APPDATA%\rex` on Windows, or `~/.config/rex`):
 
-- `Shift+Cmd+R`: toggle `rex-scope` beside the focused pane (`rex_scope_toggle`)
-- `Option+Cmd+O`: open Rex's native `rex.ui.pick` palette across changed files and symbols (`rex_scope_quick_open`)
-- Inside `rex-scope`: `j`/`k` move, `Enter` drill into symbol diff, `Esc` step back, `Space` toggle hunk-hashed reviewed mark, `c` comment, `x` ask read-only explain, `A` apply suggestion locally, `a` resolve, `R` reopen, `s`/`S` send/submit to agent, `d` threads drawer, `b` toggle Agent Review Brief, `o` sync native Rex file viewer, `Shift+Tab` cycle diff scopes, `?` help, `q` quit.
+- `rex_scope.lua` (Rex actions, `scope` key mode, and OS-aware default shortcuts)
+- `rex-scope-watch.lua` (auto-flush and scrollback reply harvester on agent idle)
+- `init.lua` (idempotent `-- BEGIN rex-scope` / `-- END rex-scope` block)
+- `~/.agents/skills/rex-scope/SKILL.md` (agent protocol instructions)
 
-Agent commands:
+Preview changes without writing files, customize default placement, or uninstall later:
 
 ```sh
-rex-scope agent list
-rex-scope reply T1 --status addressed -m "Replaced unwrap with ? and added test"
-rex-scope brief --summary "Token expiry checks" --step "src/auth.rs:is_expired:Core overflow guard"
+rex-scope install --dry-run
+rex-scope install --placement tab-viewer --key "ctrl+shift+r"
+rex-scope uninstall
+```
+
+Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, and `tab-viewer`.
+
+## Quickstart
+
+1. Open a terminal pane inside a Git or Jujutsu repository in Rex.
+2. Toggle `rex-scope` beside your current pane with `Shift+Cmd+R` on macOS or `Ctrl+Shift+R` on Linux and Windows. You can also start it directly from a shell:
+
+   ```sh
+   rex-scope view
+   ```
+
+3. Move through files and symbols with `j` and `k` (or click directly). Press `Enter` to expand a symbol in place, `f` or `3` for Full File Diff, and `|` to toggle Unified and Split layouts.
+4. Press `c` to add a `fix` thread, `Q` for a read-only `question`, or `x` for Instant Explain. Press `Enter` in the composer to save a local draft, or `Cmd+Enter` / `Ctrl+Enter` to send immediately.
+5. Batch-send saved drafts with `Shift+S` (send and submit) or `s` (paste into the agent composer first, then press `Shift+S` or `Enter` in the agent pane to submit).
+
+## Workflows
+
+### Review views and diff scopes
+
+- **File rail and importance grouping.** Core source files appear ahead of tests and configuration, while lockfiles, snapshots, and generated assets stay under a muted group (`M` toggles visibility). Narrow desktop panes (`< 96` columns) collapse the file rail into a clickable `[Files z]` toggle.
+- **Tree-sitter symbols and highlighting.** Symbol extraction and syntax highlighting use Tree-sitter for Rust, TypeScript, TSX, JavaScript, Python, and Go, with heading extraction for Markdown and safe fallback highlighting for other text files.
+- **Diff scopes.** Press `v` to open the scope menu, `B` to compare with a branch, `C` to pick a commit, or `Shift+Tab` to cycle scopes (`uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff`).
+- **Reviewed progress.** Press `Space` to toggle hunk-hashed reviewed marks on a symbol, file, or folder, or `V` to toggle the active file. Marks invalidate automatically when the underlying diff hunk changes.
+
+### Agent collaboration
+
+- **Linking an agent pane.** Launching `rex-scope` beside a coding agent links that pane automatically. Press `@` inside the TUI to switch linked agents or flush queued threads (`f`).
+- **Read-only vs. actionable threads.** `explain` and `question` threads instruct the agent to answer without editing files (`--status explained` or `--status needs_human`). `fix`, `suggestion`, and `nit` threads allow code changes (`--status addressed`). Only the human reviewer resolves threads (`a`) or applies suggestions locally (`A`).
+- **Multi-line anchors and re-anchoring.** Hold `Shift+Up`/`Shift+Down` (or `J`), or click and drag the line-number gutter, to anchor a thread to a line range. When the file changes on disk, `rex-scope` recomputes drift and re-anchors threads by symbol and snippet.
+- **Agent Review Brief.** Agents can attach a Markdown walkthrough using `rex-scope brief`. Toggle the expanded Brief with `b`, scroll with `Alt+Up`/`Alt+Down` or the mouse wheel, and jump to steps with `1` through `9` or by clicking. Filter the file list to `Focus` items with `I`.
+
+### Search, LSP, Rex viewer, and `$EDITOR`
+
+- **Quick Open and content search.** Press `Ctrl+P` (or `Ctrl+O`) to open any changed or unchanged repository file or symbol. Press `/` to search content across changed files with case sensitivity (`Alt+C`) and changed-lines-only (`Alt+D`) filters, and step through matches with `}` and `{`.
+- **LSP navigation.** Press `K` for hover documentation and references, `gd` or `F12` for Go to Definition, and `Ctrl+T` or `Alt+Left` to jump back. Built-in server mappings cover `rust-analyzer` (`.rs`), `typescript-language-server` (`.ts`, `.tsx`, `.js`, `.jsx`), `gopls` (`.go`), `basedpyright-langserver` / `pyright-langserver` / `ty` (`.py`), and `lua-language-server` (`.lua`).
+- **Read-only Rex viewer (`o`).** Press `o` to open or sync Rex's native `com.superlogical.viewer.file` block beside the review pane. Switching files in `rex-scope` keeps the viewer synced automatically.
+- **External editor (`O`).** Press `Shift+O` to open the active working-tree file in `$EDITOR`. `rex-scope` reads `$EDITOR` strictly (never `$VISUAL` and never a hardcoded fallback), parses quoted paths and arguments without invoking a shell, passes safe line-jump arguments for recognized editors, suspends and restores the terminal for blocking editors, refreshes automatically on async GUI saves, and refuses deleted or binary files.
+
+## Shortcuts
+
+### Rex global shortcuts
+
+| Action | macOS | Linux and Windows | Rex action name |
+| --- | --- | --- | --- |
+| Toggle Rex Scope | `Shift+Cmd+R` | `Ctrl+Shift+R` | `rex_scope_toggle` |
+| Rex Quick Open | `Option+Cmd+O` | `Ctrl+Alt+O` | `rex_scope_quick_open` |
+| Choose placement | Command palette | Command palette | `rex_scope_choose_placement` |
+| Open Rex viewer | `scope/v` | `scope/v` | `rex_scope_open_viewer` |
+
+### TUI shortcuts
+
+| Category | Keys | Action |
+| --- | --- | --- |
+| Navigation | `j` / `k`, `Up` / `Down`, `gg`, `G` | Move cursor, jump to top or bottom |
+| Hierarchy and views | `Enter` / `l`, `h`, `f`, `1`, `2`, `3` | Expand or collapse, open file diff, switch view mode |
+| Diff display | `\|`, `e`, `E`, `u`, `[` / `]`, `z`, `M` | Unified or Split, expand gap or all context, unchanged symbols, previous or next file, toggle rail, toggle muted files |
+| Selection | `Shift+Up` / `Shift+Down`, `J`, `Esc` | Extend or clear multi-line range |
+| Search and scopes | `Ctrl+P`, `/`, `}` / `{`, `v`, `B`, `C`, `Shift+Tab` | Quick Open, content search, next or previous match, scope menu, branch, commit, cycle scope |
+| Brief and LSP | `b`, `1`..`9`, `Alt+Up`/`Down`, `I`, `K`, `gd` / `F12`, `Ctrl+T` | Toggle Brief, jump step, scroll Brief, Focus filter, LSP Hover, Go to Definition, jump back |
+| Review and threads | `Space`, `V`, `c`, `Q`, `x`, `n` / `N`, `d`, `a`, `A`, `R` | Mark reviewed, mark file, comment, question, Explain, next or previous thread, drawer, resolve, apply suggestion, reopen |
+| Agent and files | `S`, `s`, `@`, `o`, `O`, `r`, `?`, `q` | Send and submit drafts (or submit pasted prompt), paste drafts, agent picker, Rex viewer, `$EDITOR`, reload, help, quit |
+
+Mouse support covers clicking header pills, tabs, file rail folders and reviewed marks, Brief steps, inline thread actions, modal buttons, and clicking or dragging the diff line-number gutter. Hold `Shift` or `Option` to select native terminal text.
+
+## CLI reference
+
+Run the interactive TUI (default subcommand):
+
+```sh
+rex-scope view [--cwd DIR] [--agent-block BLOCK] [--file PATH] [--symbol NAME] [--scope SCOPE]
+```
+
+Inspect review state, list repositories, or output Quick Open items:
+
+```sh
+rex-scope status [--cwd DIR] [--review ID] [--json]
+rex-scope pick [--cwd DIR] [--json]
+rex-scope repos [--cwd DIR] [--depth N] [--json]
+```
+
+Agent workflow commands (also documented in the installed `rex-scope` skill):
+
+```sh
+rex-scope agent list [--review ID] [--json] [--all]
+rex-scope agent start T1 [--review ID]
+rex-scope reply T1 --review rev_12345678 --status addressed -m "Added bounds check and test"
+rex-scope reply T2 --review rev_12345678 --status explained -m "Trims whitespace before length check"
+rex-scope brief --summary "Auth token validation" \
+  --step "src/auth.rs:verify_token:Core length and trim check" \
+  --focus "src/auth.rs:Security boundary change" \
+  --low "tests/fixtures.rs:Mechanical fixture update" \
+  --risk "Whitespace-only tokens now fail validation" \
+  --check "Run cargo test auth"
+rex-scope agent flush-queued --block <AGENT_BLOCK> [--submit]
+rex-scope agent harvest --block <AGENT_BLOCK>
+rex-scope agent status [--json]
+rex-scope skill setup
+```
+
+Valid `--status` values for `rex-scope reply` are `in_progress`, `addressed`, `explained`, and `needs_human`.
+
+## Configuration
+
+### Rex `init.lua`
+
+`rex-scope install` adds a managed setup block to your Rex `init.lua`:
+
+```lua
+local rex_scope = require("rex_scope")
+rex_scope.setup({
+  binary = "rex-scope",
+  placement = "right", -- "right", "down", "layer", "tab", or "tab_viewer"
+  ratio = 0.5,
+  -- key = "shift+cmd+r", -- string, list, per-OS table ({ macos = ..., linux = ..., windows = ... }), or false
+  -- quick_open_key = "alt+cmd+o",
+})
+```
+
+### Environment variables and state
+
+- **`$EDITOR`.** Required for `Shift+O`. Supports arguments and quoted paths (for example `EDITOR="nvim -u NONE"` or `EDITOR="code --wait"`). `rex-scope` ignores `$VISUAL`.
+- **`$XDG_STATE_HOME`.** Stores per-repository review JSON under `$XDG_STATE_HOME/rex-scope` (default `~/.local/state/rex-scope`). Setting `XDG_STATE_HOME` isolates temporary reviews when both `rex-scope` and the linked agent share the same value.
+- **`$XDG_CONFIG_HOME` and `%APPDATA%`.** Override the Rex config directory used by `rex-scope install` and `rex-scope uninstall`.
+
+## Development
+
+Run the test suite and linter:
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## License
