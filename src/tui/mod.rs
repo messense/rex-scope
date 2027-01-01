@@ -535,6 +535,7 @@ pub enum ClickTarget {
     RangeQuestion,
     ComposerAddDraft,
     ComposerSendNow,
+    PreviewAction(KeyCode),
     QuickSearchSetMode(SearchMode),
     QuickSearchToggleCase,
     QuickSearchToggleChangedOnly,
@@ -2824,6 +2825,9 @@ impl App {
                 MouseEventKind::ScrollUp => self.scroll_overlay(-1),
                 MouseEventKind::ScrollDown => self.scroll_overlay(1),
                 MouseEventKind::Down(MouseButton::Left) => match hit {
+                    Some(ClickTarget::PreviewAction(code)) if matches!(self.overlay, Overlay::Preview { .. }) => {
+                        self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+                    }
                     Some(ClickTarget::OverlayItem(idx)) => self.activate_overlay_item(idx),
                     Some(ClickTarget::SendAllPending)
                         if matches!(self.overlay, Overlay::Threads { .. })
@@ -3196,7 +3200,8 @@ impl App {
             ClickTarget::ComposerSendNow => {
                 self.submit_composer(true);
             }
-            ClickTarget::QuickSearchSetMode(_)
+            ClickTarget::PreviewAction(_)
+            | ClickTarget::QuickSearchSetMode(_)
             | ClickTarget::QuickSearchToggleCase
             | ClickTarget::QuickSearchToggleChangedOnly
             | ClickTarget::AgentPickerFlushQueued => {}

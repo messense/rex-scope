@@ -3905,7 +3905,8 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         None
     };
-    for (key, label) in pan_hint.into_iter().chain(actions) {
+    let preview = (app.pending_send_count() > 0).then_some(("p", "preview"));
+    for (key, label) in pan_hint.into_iter().chain(preview).chain(actions) {
         let width = key.width() + 1 + label.width() + "  ".width();
         if width > remaining {
             break;
@@ -4508,7 +4509,13 @@ fn draw_commit_picker_overlay(
 
 fn draw_preview(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize, edit: Option<&str>) {
     let t = &app.theme;
-    let modal = centered_rect(area, 92, area.height.saturating_sub(3).min(34));
+    use crossterm::event::KeyCode;
+    let height = area.height.saturating_sub(3).min(32);
+    let mut modal = centered_rect(area, 94, height);
+    if modal.width > 100 {
+        modal.x += (modal.width - 100) / 2;
+        modal.width = 100;
+    }
     app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
     frame.render_widget(Clear, modal);
     let drafts: Vec<_> = app.state.threads.iter().filter(|tr| tr.status.is_pending_send()).collect();
@@ -4519,7 +4526,8 @@ fn draw_preview(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize, edi
         .style(modal_block_style(t));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
-    let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let footer_height = if inner.width < 36 && app.preview_agent().is_some() && edit.is_none() { 2 } else { 1 };
+    let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)]).areas(inner);
     let width = body.width as usize;
     let mut lines = Vec::new();
     let mut append = |text: &str, style| {
@@ -4563,16 +4571,39 @@ fn draw_preview(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize, edi
     app.hit_map.borrow_mut().preview_max_scroll = max;
     let start = if edit.is_some() { max } else { scroll.min(max) };
     frame.render_widget(Paragraph::new(Text::from(lines.into_iter().skip(start).collect::<Vec<_>>())), body);
-    let hint = if edit.is_some() {
-        "Enter Save   Esc Cancel"
-    } else if app.preview_agent().is_none() {
-        "e Note   y Copy   Esc Close"
-    } else if inner.width < 62 {
-        "e Note  y Copy  s Paste  S Send"
-    } else {
-        "e Overall note    y Copy    s Paste    S Send    Esc Close"
+    let mut spans = Vec::new();
+    let mut row = Rect::new(footer.x, footer.y, footer.width, 1);
+    let mut x = row.x;
+    let mut button = |code, label: &str, style| {
+        if x + label.width() as u16 > footer.right() {
+            if row.bottom() == footer.bottom() {
+                return;
+            }
+            frame.render_widget(Paragraph::new(Line::from(std::mem::take(&mut spans))), row);
+            row.y += 1;
+            x = row.x;
+        }
+        push_header_span(&mut spans, &mut x, row, label.to_owned(), style, app,
+            Some(ClickTarget::PreviewAction(code)));
+        push_header_span(&mut spans, &mut x, row, " ".into(), muted, app, None);
     };
-    frame.render_widget(Paragraph::new(hint).style(chip_accent_style(t)), footer);
+    if edit.is_some() {
+        button(KeyCode::Enter, " Enter Save ", chip_primary_style(t));
+        button(KeyCode::Esc, " Esc Cancel ", chip_accent_style(t));
+    } else {
+        let action = chip_accent_style(t);
+        button(KeyCode::Char('e'), " e Note ", action);
+        button(KeyCode::Char('y'), " y Copy ", action);
+        if app.preview_agent().is_some() {
+            button(KeyCode::Char('s'), " s Paste ", action);
+            button(KeyCode::Char('S'), " S Send ", chip_primary_style(t));
+        }
+        if app.rex.is_some() {
+            button(KeyCode::Char('@'), " @ Agent ", action);
+        }
+        button(KeyCode::Esc, " Esc Close ", muted);
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), row);
 }
 
 fn draw_threads_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: usize) {
@@ -6001,6 +6032,22 @@ mod tests {
         let screen = render_to_string(&app, 70, 24);
         assert_eq!(screen.matches("Batch note").count(), 1);
         assert!(!screen.contains("S Send"));
+    }
+
+    #[test]
+    fn compact_preview_buttons_edit_and_save_without_dispatch() {
+        let (_tmp, mut app) = sample_app(40);
+        app.state.threads[0].status = ThreadStatus::Draft;
+        app.open_preview();
+        render_to_string(&app, 40, 10);
+        let edit = find_hit_rect(&app, |t| matches!(t, ClickTarget::PreviewAction(KeyCode::Char('e'))));
+        app.handle_mouse(click_left(edit.x, edit.y));
+        app.handle_paste("Ship together".into());
+        render_to_string(&app, 40, 10);
+        let save = find_hit_rect(&app, |t| matches!(t, ClickTarget::PreviewAction(KeyCode::Enter)));
+        app.handle_mouse(click_left(save.x, save.y));
+        assert_eq!(app.state.pending_note().as_deref(), Some("Ship together"));
+        assert_eq!(app.pending_send_count(), 1);
     }
 
     fn render_to_string(app: &App, width: u16, height: u16) -> String {
