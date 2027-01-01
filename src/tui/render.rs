@@ -1408,7 +1408,8 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 } else {
                     format!("{}└─ ", "  ".repeat(sym.depth.saturating_sub(1)))
                 };
-                let compact = total_w < 76;
+                let compact = total_w < 72;
+                let show_status_word = total_w >= 90;
                 let kind_col = if compact {
                     sym.kind.clone()
                 } else {
@@ -1416,47 +1417,51 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 };
                 let sig_clean = clean_symbol_signature(&sym.kind, &sym.name, &sym.signature);
 
-                let (badge, badge_style) = match sym.change {
-                    SymbolChange::Added => (
-                        if compact { "+" } else { "+ added  " },
-                        Style::default().fg(t.added_fg),
-                    ),
-                    SymbolChange::Changed => (
-                        if compact { "~" } else { "~ changed" },
-                        Style::default().fg(t.changed_fg),
-                    ),
-                    SymbolChange::Removed => (
-                        if compact { "-" } else { "- removed" },
-                        Style::default().fg(t.deleted_fg),
-                    ),
-                    SymbolChange::Unchanged => (
-                        if compact { "·" } else { "unchanged" },
-                        Style::default().fg(t.text_muted),
-                    ),
+                let (badge_word, badge_short, badge_style) = match sym.change {
+                    SymbolChange::Added => ("+ added  ", "+", Style::default().fg(t.added_fg)),
+                    SymbolChange::Changed => ("~ changed", "~", Style::default().fg(t.changed_fg)),
+                    SymbolChange::Removed => ("- removed", "-", Style::default().fg(t.deleted_fg)),
+                    SymbolChange::Unchanged => {
+                        ("unchanged", "·", Style::default().fg(t.text_muted))
+                    }
                 };
 
-                let mut right_spans: Vec<(String, Style)> = Vec::new();
+                // Each group is a Vec<(text, style)> joined tightly; groups are separated by sep_w.
+                let mut right_groups: Vec<Vec<(String, Style)>> = Vec::new();
                 for tr in sym_threads {
-                    right_spans.push((format!("[{}]", tr.id), thread_status_style(t, tr.status)));
+                    right_groups.push(vec![(
+                        format!("[{}]", tr.id),
+                        thread_status_style(t, tr.status),
+                    )]);
                 }
-                if !compact {
-                    right_spans.push((badge.to_string(), badge_style));
+                if show_status_word {
+                    right_groups.push(vec![(badge_word.to_string(), badge_style)]);
                 }
                 if sym.added > 0 || sym.deleted > 0 {
-                    let mut stat = String::new();
+                    let mut stat_parts: Vec<(String, Style)> = Vec::new();
                     if sym.added > 0 {
-                        stat.push_str(&format!("+{}", sym.added));
+                        stat_parts.push((format!("+{}", sym.added), Style::default().fg(t.added_fg)));
                     }
                     if sym.deleted > 0 {
-                        if !stat.is_empty() {
-                            stat.push(' ');
+                        if !stat_parts.is_empty() {
+                            stat_parts.push((" ".to_string(), Style::default()));
                         }
-                        stat.push_str(&format!("-{}", sym.deleted));
+                        stat_parts.push((
+                            format!("-{}", sym.deleted),
+                            Style::default().fg(t.deleted_fg),
+                        ));
                     }
-                    let formatted = if compact { stat } else { format!("{stat:>8}") };
-                    right_spans.push((formatted, Style::default().fg(t.added_fg)));
-                } else if !compact {
-                    right_spans.push(("        ".to_string(), Style::default()));
+                    if show_status_word {
+                        let stat_w: usize = stat_parts.iter().map(|(s, _)| s.chars().count()).sum();
+                        if stat_w < 8 {
+                            stat_parts.insert(0, (" ".repeat(8 - stat_w), Style::default()));
+                        }
+                    }
+                    right_groups.push(stat_parts);
+                } else if show_status_word {
+                    right_groups.push(vec![("        ".to_string(), Style::default())]);
+                } else {
+                    right_groups.push(vec![(badge_short.to_string(), badge_style)]);
                 }
                 if !compact {
                     let line_span = if sym.end_line > sym.start_line {
@@ -1464,20 +1469,25 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     } else {
                         format!("L{}", sym.start_line)
                     };
-                    right_spans.push((
-                        format!("{line_span:>9}"),
+                    let formatted_span = if show_status_word {
+                        format!("{line_span:>9}")
+                    } else {
+                        line_span
+                    };
+                    right_groups.push(vec![(
+                        formatted_span,
                         Style::default().fg(t.text_muted),
-                    ));
+                    )]);
                 }
 
                 let is_focus = salience == Some(ReviewSalience::Focus);
                 let focus_w = if is_focus { 2 } else { 0 };
-                let sep_w = if compact { 1 } else { 2 };
-                let right_w: usize = right_spans
+                let sep_w = if show_status_word { 2 } else { 1 };
+                let right_w: usize = right_groups
                     .iter()
-                    .map(|(s, _)| s.chars().count())
+                    .map(|grp| grp.iter().map(|(s, _)| s.chars().count()).sum::<usize>())
                     .sum::<usize>()
-                    + right_spans.len().saturating_sub(1) * sep_w
+                    + right_groups.len().saturating_sub(1) * sep_w
                     + 1;
                 // Prefix: " {pointer}{caret} {rev_icon} [★ ]{tree_prefix}{kind_col} "
                 let left_prefix_w = 1
@@ -1557,11 +1567,13 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 spans.extend(sig_spans);
                 spans.push(Span::raw(" ".repeat(pad)));
 
-                for (i, (text, style)) in right_spans.into_iter().enumerate() {
+                for (i, group) in right_groups.into_iter().enumerate() {
                     if i > 0 {
-                        spans.push(Span::raw(if compact { " " } else { "  " }));
+                        spans.push(Span::raw(" ".repeat(sep_w)));
                     }
-                    spans.push(Span::styled(text, style));
+                    for (text, style) in group {
+                        spans.push(Span::styled(text, style));
+                    }
                 }
                 spans.push(Span::raw(" "));
 
@@ -6357,7 +6369,40 @@ while True:
             "\n{wide_140}"
         );
 
-        // 3. `?` Help overlay on tight 76x18 pane scrolls cleanly so bottom Mouse section is reachable.
+        // 3. Symbols list omits verbose `changed`/`added` words on smaller desktop widths
+        //    (giving more room to long signatures while keeping +/- stats), and keeps them on wide.
+        app.diffs[0].symbols[0].signature =
+            "pub fn verify_desktop_token_signature_with_context(tok: &str, scope: &Scope) -> Result<bool>"
+                .into();
+        app.view_mode = ViewMode::SymbolTree;
+        app.on_resize(80);
+        let sym_80 = render_to_string(&app, 80, 24);
+        assert!(
+            !sym_80.contains("~ changed") && !sym_80.contains("+ added"),
+            "smaller desktop width (80 cols) should omit verbose status words to give signature space:\n{sym_80}"
+        );
+        assert!(sym_80.contains("+1") && sym_80.contains("-1"), "\n{sym_80}");
+        assert!(
+            sym_80.contains("verify_desktop_token_signature_with_context"),
+            "longer signature should fit at 80 cols once status word is omitted:\n{sym_80}"
+        );
+
+        app.on_resize(104);
+        let sym_104 = render_to_string(&app, 104, 28);
+        assert!(
+            !sym_104.contains("~ changed"),
+            "medium desktop half-split (104 cols, main inner <90) should omit verbose status words:\n{sym_104}"
+        );
+        assert!(sym_104.contains("+1") && sym_104.contains("-1"), "\n{sym_104}");
+
+        app.on_resize(140);
+        let sym_140 = render_to_string(&app, 140, 32);
+        assert!(
+            sym_140.contains("~ changed"),
+            "wide desktop (140 cols) keeps full status badge alongside signature:\n{sym_140}"
+        );
+
+        // 4. `?` Help overlay on tight 76x18 pane scrolls cleanly so bottom Mouse section is reachable.
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         assert!(matches!(app.overlay, Overlay::Help { scroll: 0 }));
         let help_top = render_to_string(&app, 76, 18);
