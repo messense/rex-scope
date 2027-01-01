@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Explore All Files, search the worktree, preview Markdown and switch Git worktrees or initialized submodules.
+- Compare Git commit ranges, open an external diff, wrap code, resize the rail and jump to lines or hunks.
+- Comment on files and hunks, manage drafts, preview a batch, add a note and copy a review.
+- Read the current branch’s GitHub.com or Enterprise Server PR through `gh`, including checks and comments.
+- Keep unit tests off the system clipboard. Treat bracketed pastes as text and require an actual drag to copy code.
 - Manage named reviews with `rex-scope review`. Create, list, inspect, rename, complete, archive, reopen or delete a review by ID.
 - Resume active reviews by branch and scope, or use `view --no-persist` for an in-memory review.
 - Run `status`, `agent list` and `agent status` without creating a review. These commands now fail when no review matches.

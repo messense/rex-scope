@@ -14,6 +14,7 @@ A symbol-first, agent-paired code review TUI and plugin for [Rex](https://www.su
 - **Agent Review Brief and salience.** Render Markdown briefs with headings, lists, links, and syntax-highlighted fenced code blocks, jump to recommended steps with `1` through `9`, and separate `Focus` and `Low` priority signals from manual reviewed marks.
 - **Search, LSP, and file handoff.** Open any repository file with `Ctrl+P`, search changed files with `/`, inspect LSP hover and references (`K`) or go to definition (`gd` or `F12`), sync Rex's built-in read-only file viewer (`o`), or edit the working-tree file in `$EDITOR` (`O`).
 - **Git and Jujutsu support.** Review `uncommitted`, `branch`, `last-commit`, specific `commit`, `last-turn`, and `interdiff` scopes using private Git index snapshots or `jj` operations without modifying your index or working tree.
+- **GitHub pull requests.** Press `P` for the current branch’s PR, checks, reviews and inline comments. Jump from a comment to local code. GitHub CLI selects GitHub.com or GitHub Enterprise Server from your checkout.
 - **Native Rex integration.** Follow Rex terminal colors automatically, update panel and tab titles with live review context, emit OSC 7501 status and OSC 7577 resume metadata, and support both keyboard and mouse controls across macOS, Linux, and Windows.
 
 ## Installation
@@ -94,8 +95,26 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 - **Diff scopes.** Press `v` to open the scope menu, `B` to compare with a branch, `C` to pick a commit, or `Shift+Tab` to cycle scopes (`uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff`).
 - **Reviewed progress.** Press `Space` to toggle hunk-hashed reviewed marks on a symbol, file, or folder, or `V` to toggle the active file. Marks invalidate automatically when the underlying diff hunk changes.
 
+### Explore the checkout
+
+- Press `4` to switch between Changes and All Files. Use `Enter` to open a file or fold a directory. When a Brief is expanded, its numbered steps take priority.
+- Press `Ctrl+G` to search worktree text, including untracked, non-ignored files. `Alt+C` switches case sensitivity. Results stop at 500 matching lines. Search skips symlinks, binary files, non-UTF-8 text and files larger than 8 MiB.
+- Use `Ctrl+F` for the current file, `/` for changed files, and `{` or `}` to step through those matches. Type `:42` and press `Enter` to open line 42. Use `(` and `)` to move between hunks in the active file.
+- Press `m` to preview a worktree Markdown file up to 512 KiB. Comments and questions use the corresponding source line. Click a web link or press `Enter` on it. In source code, use `Ctrl+click`. Press `m` or `Esc` to return to source.
+- In Git, press `W` to switch to another worktree, an initialized submodule or its parent. This changes the review location without checking out a different branch. With `--no-persist`, each checkout keeps its own drafts until you quit.
+- In the Git commit picker (`C`), press `Space` on one commit and `Enter` on another to compare the older tree with the newer one. Use `Ctrl+Space` while filtering. The CLI accepts `--commit A..B` and preserves the given direction.
+
+### Review a pull request
+
+Install [GitHub CLI](https://cli.github.com/) and authenticate with `gh auth login` or `gh auth login --hostname github.example.com`. Press `P` to load the current branch’s PR. The lookup runs on demand. It uses the checkout’s authenticated remotes and ignores `GH_REPO`. Inline comments come from the PR’s base repository, including when the branch lives in a fork.
+
+Use `n` and `N` to select an inline comment, then `Enter` to jump to its location in the current review. Old or outdated lines may have moved. Press `Ctrl+T` to go back, `r` to refresh the PR, `o` to open it in your browser or `Esc` to close the panel. The panel is read-only. Sending local drafts targets your agent.
+
 ### Agent collaboration
 
+- **File and hunk comments.** Type `gf` to comment on the whole active file, including a binary. Press `c` on a hunk header to attach the patch. Local suggestion application requires a line or range.
+- **Manage drafts.** Press `d` for the thread drawer, then `e` to edit or `D` to delete the selected unsent draft. Press `U` to recover the last cancelled or deleted draft during this session.
+- **Preview and submit.** Press `p` to inspect pending threads and `e` to add an overall note. Press `Enter` to save the note, or save an empty note to clear it. Notes travel with queued threads. Use `@` to choose an agent in Rex. With a linked agent, `s` pastes and `S` submits. Press `y` to copy a self-contained review and keep the drafts. Outside the preview, sending without an agent falls back to the clipboard and marks drafts sent on success.
 - **Linking an agent pane.** Launching `rex-scope` beside a coding agent links that pane automatically. Press `@` inside the TUI to switch linked agents or flush queued threads (`f`).
 - **Read-only vs. actionable threads.** `explain` and `question` threads instruct the agent to answer without editing files (`--status explained` or `--status needs_human`). `fix`, `suggestion`, and `nit` threads allow code changes (`--status addressed`). Only the human reviewer resolves threads (`a`) or applies suggestions locally (`A`).
 - **Multi-line anchors and re-anchoring.** Hold `Shift+Up`/`Shift+Down` (or `J`), or click and drag the line-number gutter, to anchor a thread to a line range. When the file changes on disk, `rex-scope` recomputes drift and re-anchors threads by symbol and snippet.
@@ -106,6 +125,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 - **Quick Open and content search.** Press `Ctrl+P` (or `Ctrl+O`) to open any changed or unchanged repository file or symbol. Press `/` to search content across changed files with case sensitivity (`Alt+C`) and changed-lines-only (`Alt+D`) filters, and step through matches with `}` and `{`.
 - **LSP navigation.** Press `K` for hover documentation and references, `gd` or `F12` for Go to Definition, and `Ctrl+T` or `Alt+Left` to jump back. Built-in server mappings cover `rust-analyzer` (`.rs`), `typescript-language-server` (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), `gopls` (`.go`), `basedpyright-langserver` / `pyright-langserver` / `ty` (`.py`, `.pyi`), and `lua-language-server` (`.lua`).
 - **Read-only Rex viewer (`o`).** Press `o` to open or sync Rex's native `com.superlogical.viewer.file` block beside the review pane. Switching files in `rex-scope` keeps the viewer synced automatically.
+- **External diff (`D`).** Set `REX_SCOPE_DIFF_EDITOR` or use `$EDITOR`. For example, use `code`, `nvim` or `vimdiff`. The editor receives the old and new paths. The right side is the working file for local edits. Historical comparisons use read-only temporary snapshots, cleaned up when you leave the checkout or quit.
 - **External editor (`O`).** Press `Shift+O` to open the active working-tree file in `$EDITOR`. `rex-scope` reads `$EDITOR` strictly (never `$VISUAL` and never a hardcoded fallback), parses quoted paths and arguments without invoking a shell, passes safe line-jump arguments for recognized editors, suspends and restores the terminal for blocking editors, refreshes automatically on async GUI saves, and refuses deleted or binary files.
 
 ## Shortcuts
@@ -126,14 +146,16 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 | Navigation | `j` / `k`, `Up` / `Down`, `gg`, `G` | Move cursor, jump to top or bottom |
 | Hierarchy and views | `Enter` / `l`, `h`, `f`, `1`, `2`, `3` | Expand or collapse, open file diff, switch view mode |
 | Diff display | `\|`, `e`, `E`, `u`, `[` / `]`, `z`, `M` | Unified or Split, expand gap or all context, unchanged symbols, previous or next visible file in rail order, toggle rail, toggle muted files |
-| Long lines | `H` / `L`, `0` | Pan code left or right in unified, split, and symbol views, or reset to the first column |
+| Long lines | `w`, `H` / `L`, `0` | Toggle wrap, pan or scroll within an oversized wrapped line, reset |
+| Explore | `4`, `Ctrl+G`, `Ctrl+F`, `:`, `(` / `)`, `m`, `W`, `D`, `P` | All Files, worktree search, find in file, go to line, jump hunks, Markdown, checkouts, diff editor, PR |
+| Drafts | `gf`, `d` then `e` or `D`, `U`, `p`, `y` | File comment, edit or delete draft, recover, preview, copy |
 | Selection | `Shift+Up` / `Shift+Down`, `J`, `Esc` | Extend or clear multi-line range |
 | Search and scopes | `Ctrl+P`, `/`, `}` / `{`, `v`, `B`, `C`, `Shift+Tab` | Quick Open, content search, next or previous match, scope menu, branch, commit, cycle scope |
 | Brief and LSP | `b`, `1`..`9`, `Alt+Up`/`Down`, `I`, `K`, `gd` / `F12`, `Ctrl+T` | Toggle Brief, jump step, scroll Brief, Focus filter, LSP Hover, Go to Definition, jump back |
 | Review and threads | `Space`, `V`, `c`, `Q`, `x`, `n` / `N`, `d`, `a`, `A`, `R` | Mark reviewed, mark file, comment, question, Explain, next or previous thread, drawer, resolve, apply suggestion, reopen |
 | Agent and files | `S`, `s`, `@`, `o`, `O`, `r`, `?`, `q` | Send and submit drafts (or submit pasted prompt), paste drafts, agent picker, Rex viewer, `$EDITOR`, reload, help, quit |
 
-Mouse support covers clicking header pills, tabs, file rail folders and reviewed marks, Brief steps, inline thread actions, modal buttons, and clicking or dragging the diff line-number gutter. Hold `Shift` or `Option` to select native terminal text.
+Mouse support covers clicking header pills, tabs, file rail folders and reviewed marks, Brief steps, inline thread actions, modal buttons, and clicking or dragging the diff line-number gutter. Drag across code to copy visible text. Drag the file rail divider or use `<` and `>` to resize it. Hold `Shift` or `Option` to select native terminal text.
 
 ## CLI reference
 
@@ -153,6 +175,7 @@ Git uses the branch name or the commit ID for a detached HEAD. Jujutsu uses loca
 ```sh
 rex-scope review create --name "Auth refactor" --scope branch --base main
 rex-scope review create --scope commit --commit HEAD --json
+rex-scope review create --scope commit --commit HEAD~3..HEAD
 rex-scope review list [--cwd DIR] [--json]
 rex-scope review list --all-repos [--json]
 rex-scope review show ID [--json]
