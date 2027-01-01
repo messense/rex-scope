@@ -101,7 +101,8 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 | --- | --- | --- |
 | Navigation | `j` / `k`, `Up` / `Down`, `gg`, `G` | Move cursor, jump to top or bottom |
 | Hierarchy and views | `Enter` / `l`, `h`, `f`, `1`, `2`, `3` | Expand or collapse, open file diff, switch view mode |
-| Diff display | `\|`, `e`, `E`, `u`, `[` / `]`, `z`, `M` | Unified or Split, expand gap or all context, unchanged symbols, previous or next file, toggle rail, toggle muted files |
+| Diff display | `\|`, `e`, `E`, `u`, `[` / `]`, `z`, `M` | Unified or Split, expand gap or all context, unchanged symbols, previous or next visible file in rail order, toggle rail, toggle muted files |
+| Long lines | `H` / `L`, `0` | Pan code left or right in unified, split, and symbol views, or reset to the first column |
 | Selection | `Shift+Up` / `Shift+Down`, `J`, `Esc` | Extend or clear multi-line range |
 | Search and scopes | `Ctrl+P`, `/`, `}` / `{`, `v`, `B`, `C`, `Shift+Tab` | Quick Open, content search, next or previous match, scope menu, branch, commit, cycle scope |
 | Brief and LSP | `b`, `1`..`9`, `Alt+Up`/`Down`, `I`, `K`, `gd` / `F12`, `Ctrl+T` | Toggle Brief, jump step, scroll Brief, Focus filter, LSP Hover, Go to Definition, jump back |

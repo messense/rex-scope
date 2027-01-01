@@ -16,7 +16,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
@@ -91,22 +91,41 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     app.hit_map.borrow_mut().clear();
 
     let area = frame.area();
-    if area.width < 10 || area.height < 5 {
+    if area.width < 40 || area.height < 10 {
+        frame.render_widget(
+            Paragraph::new("Terminal too small. Resize to 40×10.")
+                .wrap(Wrap { trim: true }),
+            area,
+        );
         return;
     }
 
+    let status_visible = app.status_message.is_some();
+    let separate_status = status_visible && area.height >= 20;
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
+            Constraint::Length(if area.height >= 28 { 2 } else { 1 }),
             Constraint::Min(3),
+            Constraint::Length(u16::from(separate_status)),
             Constraint::Length(1),
         ])
         .split(area);
 
     draw_header(frame, root[0], app);
     draw_body(frame, root[1], app, area.width);
-    draw_footer(frame, root[2], app);
+    if let Some(message) = &app.status_message {
+        draw_status(
+            frame,
+            if separate_status { root[2] } else { root[3] },
+            app,
+            message,
+            !separate_status,
+        );
+    }
+    if !status_visible || separate_status {
+        draw_footer(frame, root[3], app);
+    }
 
     if let Some(comp) = &app.composer {
         draw_composer_modal(frame, area, app, comp);
@@ -164,7 +183,7 @@ fn push_header_span(
     app: &App,
     target: Option<ClickTarget>,
 ) {
-    let w = text.chars().count() as u16;
+    let w = text.width() as u16;
     if let Some(t) = target
         && *x < area.x.saturating_add(area.width)
     {
@@ -177,9 +196,17 @@ fn push_header_span(
     spans.push(Span::styled(text, style));
 }
 
+fn view_tab_icon(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::SymbolTree => "1 ├",
+        ViewMode::SymbolDiff => "2 Δ",
+        ViewMode::FullFileDiff => "3 ≡",
+    }
+}
+
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let t = &app.theme;
-    let (reviewed, total, pct) = app.review_progress();
+    let (reviewed, total, _) = app.review_progress();
     let open_threads = app
         .state
         .threads
@@ -190,7 +217,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let rail_visible = app.is_rail_visible(area.width);
     let scope_pill = format!("[{}]", app.scope_pill_label());
 
-    let bar_style = with_opt_bg(Style::default().fg(t.text), opt_bg(t.surface_bg));
+    let bar_style = Style::default().fg(t.text);
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut x = area.x;
 
@@ -208,48 +235,11 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
         push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
-        let raw_file_label = app
-            .active_file()
-            .map(|f| {
-                if area.width < 76 {
-                    std::path::Path::new(&f.path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(f.path.as_str())
-                } else {
-                    f.path.as_str()
-                }
-            })
-            .unwrap_or("(no files)");
         let file_pos = if app.diffs.is_empty() {
             String::new()
         } else {
-            format!(" [{}/{}]", app.active_file_idx + 1, app.diffs.len())
+            format!("{}/{}", app.active_file_idx + 1, app.diffs.len())
         };
-        let split_reserve = if matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
-            && app.is_split_degraded(area.width)
-        {
-            16usize
-        } else {
-            0
-        };
-        let fixed_right = scope_pill.chars().count()
-            + app.view_mode.label().chars().count()
-            + file_pos.chars().count()
-            + split_reserve
-            + 20;
-        let max_file_chars = (area.width as usize).saturating_sub(fixed_right).clamp(8, 36);
-        let file_label = truncate_ellipsis(raw_file_label, max_file_chars);
-
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            file_label,
-            bar_style.add_modifier(Modifier::BOLD),
-            app,
-            None,
-        );
         push_header_span(
             &mut spans,
             &mut x,
@@ -261,27 +251,12 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
         push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
-        if matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
-            && app.is_split_degraded(area.width)
-        {
-            push_header_span(
-                &mut spans,
-                &mut x,
-                area,
-                "[Split→Unified]".into(),
-                bar_style.fg(t.changed_fg).add_modifier(Modifier::BOLD),
-                app,
-                Some(ClickTarget::ToggleDiffLayout),
-            );
-            push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
-        }
-
         push_header_span(
             &mut spans,
             &mut x,
             area,
-            scope_pill,
-            bar_style.fg(t.changed_fg),
+            format!("[{}]", truncate_ellipsis(&app.scope_pill_label(), 12)),
+            bar_style.fg(t.text_dim),
             app,
             Some(ClickTarget::OpenScopeMenu),
         );
@@ -295,11 +270,26 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             &mut spans,
             &mut x,
             area,
-            format!("[{}]", app.view_mode.label()),
+            view_tab_icon(app.view_mode).into(),
             bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
             app,
             Some(ClickTarget::SetView(next_view)),
         );
+        let split_label = " [Split→Unified]";
+        if matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
+            && app.is_split_degraded(area.width)
+            && split_label.width() <= usize::from(area.right().saturating_sub(x))
+        {
+            push_header_span(
+                &mut spans,
+                &mut x,
+                area,
+                split_label.into(),
+                bar_style.fg(t.text_dim),
+                app,
+                Some(ClickTarget::ToggleDiffLayout),
+            );
+        }
         push_header_span(
             &mut spans,
             &mut x,
@@ -346,33 +336,26 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    // Wide / rail-visible header starting cleanly with interactive view tabs.
-    if area.width >= 96 {
-        let tabs = [
-            (ViewMode::SymbolTree, "1:Symbols"),
-            (ViewMode::SymbolDiff, "2:SymDiff"),
-            (ViewMode::FullFileDiff, "3:FullDiff"),
-        ];
-        for (i, (mode, label)) in tabs.into_iter().enumerate() {
+    if area.width >= NARROW_WIDTH_THRESHOLD {
+        let tabs = [ViewMode::SymbolTree, ViewMode::SymbolDiff, ViewMode::FullFileDiff];
+        for (i, mode) in tabs.into_iter().enumerate() {
             if i > 0 {
                 push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
             }
-            let active = app.view_mode == mode;
-            let text = if active {
-                format!("[{label}]")
+            let icon = view_tab_icon(mode);
+            let (label, style) = if app.view_mode == mode {
+                (
+                    format!("{icon} {}", mode.label()),
+                    bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
+                )
             } else {
-                label.to_string()
-            };
-            let style = if active {
-                bar_style.fg(t.accent).add_modifier(Modifier::BOLD)
-            } else {
-                bar_style.fg(t.text_muted)
+                (icon.into(), bar_style.fg(t.text_muted))
             };
             push_header_span(
                 &mut spans,
                 &mut x,
                 area,
-                text,
+                label,
                 style,
                 app,
                 Some(ClickTarget::SetView(mode)),
@@ -383,7 +366,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             &mut spans,
             &mut x,
             area,
-            format!("[{}]", app.view_mode.label()),
+            view_tab_icon(app.view_mode).into(),
             bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
             app,
             Some(ClickTarget::SetView(match app.view_mode {
@@ -395,75 +378,42 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
-    // Contextual pill: [Changed|All u] in Symbols, or [Unified|Split |] / [Split→Unified] in Diff.
-    match app.view_mode {
-        ViewMode::SymbolTree => {
-            let pill_start = x;
-            let changed_style = if !app.show_unchanged_symbols {
-                bar_style.fg(t.added_fg).add_modifier(Modifier::BOLD)
+    let (context_label, context_target) = match app.view_mode {
+        ViewMode::SymbolTree => (
+            if app.show_unchanged_symbols {
+                "All u"
             } else {
-                bar_style.fg(t.text_muted)
-            };
-            let all_style = if app.show_unchanged_symbols {
-                bar_style.fg(t.added_fg).add_modifier(Modifier::BOLD)
-            } else {
-                bar_style.fg(t.text_muted)
-            };
-            push_header_span(&mut spans, &mut x, area, "[".into(), bar_style.fg(t.text_muted), app, None);
-            push_header_span(&mut spans, &mut x, area, "Changed".into(), changed_style, app, None);
-            push_header_span(&mut spans, &mut x, area, "|".into(), bar_style.fg(t.text_muted), app, None);
-            push_header_span(&mut spans, &mut x, area, "All".into(), all_style, app, None);
-            push_header_span(&mut spans, &mut x, area, " u]".into(), bar_style.fg(t.text_muted), app, None);
-            let w = x.saturating_sub(pill_start);
-            app.hit_map.borrow_mut().push(
-                Rect::new(pill_start, area.y, w, 1),
-                ClickTarget::ToggleUnchangedSymbols,
-            );
-        }
-        ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
+                "Changed u"
+            },
+            ClickTarget::ToggleUnchangedSymbols,
+        ),
+        ViewMode::SymbolDiff | ViewMode::FullFileDiff => (
             if app.is_split_degraded(area.width) {
-                push_header_span(
-                    &mut spans,
-                    &mut x,
-                    area,
-                    "[Split→Unified]".into(),
-                    bar_style.fg(t.changed_fg).add_modifier(Modifier::BOLD),
-                    app,
-                    Some(ClickTarget::ToggleDiffLayout),
-                );
+                "Split→Unified"
+            } else if app.diff_layout == DiffLayout::Split {
+                "Split |"
             } else {
-                let pill_start = x;
-                let uni_style = if app.diff_layout == DiffLayout::Unified {
-                    bar_style.fg(t.added_fg).add_modifier(Modifier::BOLD)
-                } else {
-                    bar_style.fg(t.text_muted)
-                };
-                let spl_style = if app.diff_layout == DiffLayout::Split {
-                    bar_style.fg(t.added_fg).add_modifier(Modifier::BOLD)
-                } else {
-                    bar_style.fg(t.text_muted)
-                };
-                push_header_span(&mut spans, &mut x, area, "[".into(), bar_style.fg(t.text_muted), app, None);
-                push_header_span(&mut spans, &mut x, area, "Unified".into(), uni_style, app, None);
-                push_header_span(&mut spans, &mut x, area, "|".into(), bar_style.fg(t.text_muted), app, None);
-                push_header_span(&mut spans, &mut x, area, "Split".into(), spl_style, app, None);
-                push_header_span(&mut spans, &mut x, area, " |]".into(), bar_style.fg(t.text_muted), app, None);
-                let w = x.saturating_sub(pill_start);
-                app.hit_map.borrow_mut().push(
-                    Rect::new(pill_start, area.y, w, 1),
-                    ClickTarget::ToggleDiffLayout,
-                );
-            }
-        }
-    }
-
-    push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+                "Unified |"
+            },
+            ClickTarget::ToggleDiffLayout,
+        ),
+    };
+    push_header_span(
+        &mut spans,
+        &mut x,
+        area,
+        context_label.into(),
+        bar_style.fg(t.text_dim),
+        app,
+        Some(context_target),
+    );
+    push_header_span(&mut spans, &mut x, area, "   ".into(), bar_style, app, None);
     push_header_span(
         &mut spans,
         &mut x,
         area,
         scope_pill,
-        bar_style.fg(t.changed_fg),
+        bar_style.fg(t.text_dim),
         app,
         Some(ClickTarget::OpenScopeMenu),
     );
@@ -522,11 +472,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Some(ClickTarget::ToggleFocus),
     );
 
-    let progress_text = if area.width >= 136 && pending_drafts == 0 {
-        format!(" R{} {reviewed}/{total} ({pct}%)", app.state.round)
-    } else {
-        format!(" R{} {reviewed}/{total}", app.state.round)
-    };
+    let progress_text = format!("  R{} {reviewed}/{total}", app.state.round);
     push_header_span(
         &mut spans,
         &mut x,
@@ -665,7 +611,13 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
     };
     let block = Block::default()
         .title(rail_title)
-        .borders(Borders::ALL)
+        .title_style(if focused {
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.text_dim)
+        })
+        .borders(Borders::RIGHT)
+        .padding(Padding::left(1))
         .border_style(border_style)
         .style(Style::default().fg(t.text).bg(t.canvas_bg));
 
@@ -1424,9 +1376,8 @@ fn draw_brief_banner(
     if !expanded {
         let block = Block::default()
             .title(" Agent Review Brief [b: expand] ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(t.changed_fg))
-            .style(modal_block_style(t));
+            .padding(Padding::new(1, 1, 0, 1))
+            .title_style(Style::default().fg(t.text_dim));
 
         // First non-empty summary line (stripping leading `#` heading markers) with inline Markdown.
         let first_line = brief
@@ -1515,9 +1466,8 @@ fn draw_brief_banner(
 
     let block = Block::default()
         .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.changed_fg))
-        .style(modal_block_style(t));
+        .padding(Padding::new(1, 1, 0, 1))
+        .title_style(Style::default().fg(t.text_dim));
     let inner = block.inner(area);
 
     // Register exact scrolled hit-rects for clickable Brief steps.
@@ -1550,12 +1500,6 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
     app.hit_map.borrow_mut().main_area = Some(area);
 
     let focused = app.focus == Focus::Main;
-    let border_style = if focused {
-        Style::default().fg(t.border_active)
-    } else {
-        Style::default().fg(t.border_inactive)
-    };
-
     let layout_tag = if matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff) {
         if app.is_split_degraded(frame_width) {
             " · Split→Unified"
@@ -1596,8 +1540,12 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
 
     let block = Block::default()
         .title(title)
-        .borders(Borders::ALL)
-        .border_style(border_style)
+        .title_style(if focused {
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.text_dim)
+        })
+        .padding(Padding::horizontal(1))
         .style(Style::default().fg(t.text).bg(t.canvas_bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1614,7 +1562,7 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(3)])
             .split(inner);
-        let strip_style = with_opt_bg(Style::default(), opt_bg(t.surface_bg));
+        let strip_style = Style::default();
         let banner_line = match prio {
             ReviewSalience::Focus => {
                 let mut spans = vec![Span::styled(
@@ -1744,18 +1692,24 @@ fn clean_symbol_signature(kind: &str, name: &str, signature: &str) -> String {
     }
 }
 
-fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
+fn truncate_ellipsis(text: &str, max_width: usize) -> String {
+    if text.width() <= max_width {
+        return text.to_owned();
+    }
+    let Some(mut remaining) = max_width.checked_sub(1) else {
         return String::new();
-    }
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
+    };
+    let mut out: String = text
+        .chars()
+        .take_while(|ch| {
+            let width = ch.width().unwrap_or(0);
+            if width > remaining {
+                return false;
+            }
+            remaining -= width;
+            true
+        })
+        .collect();
     out.push('…');
     out
 }
@@ -1851,7 +1805,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     let range_info = active_multiline_range(app);
 
     // Bottom preview ONLY when the active symbol is NOT currently expanded in place.
-    let show_preview = area.width >= 82
+    let show_preview = area.width >= 60
         && area.height >= 16
         && app.active_symbol().is_some()
         && !app.is_active_symbol_expanded();
@@ -1921,8 +1875,10 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 let caret = if *expanded { "▾" } else { "▸" };
                 let (rev_icon, rev_style) = if reviewed {
                     ("✓", Style::default().fg(t.added_fg))
+                } else if selected && focused {
+                    ("○", Style::default().fg(t.text_dim))
                 } else {
-                    ("○", Style::default().fg(t.text_muted))
+                    (" ", Style::default())
                 };
                 let tree_prefix = if sym.depth == 0 {
                     String::new()
@@ -1930,24 +1886,9 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     format!("{}└─ ", "  ".repeat(sym.depth.saturating_sub(1)))
                 };
                 let compact = total_w < 72;
-                let show_status_word = total_w >= 90;
-                let kind_col = if compact {
-                    sym.kind.clone()
-                } else {
-                    format!("{:<6}", sym.kind)
-                };
+                let kind_col = sym.kind.as_str();
                 let sig_clean = clean_symbol_signature(&sym.kind, &sym.name, &sym.signature);
 
-                let (badge_word, badge_short, badge_style) = match sym.change {
-                    SymbolChange::Added => ("+ added  ", "+", Style::default().fg(t.added_fg)),
-                    SymbolChange::Changed => ("~ changed", "~", Style::default().fg(t.changed_fg)),
-                    SymbolChange::Removed => ("- removed", "-", Style::default().fg(t.deleted_fg)),
-                    SymbolChange::Unchanged => {
-                        ("unchanged", "·", Style::default().fg(t.text_muted))
-                    }
-                };
-
-                // Each group is a Vec<(text, style)> joined tightly; groups are separated by sep_w.
                 let mut right_groups: Vec<Vec<(String, Style)>> = Vec::new();
                 for tr in sym_threads {
                     right_groups.push(vec![(
@@ -1955,55 +1896,41 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                         thread_status_style(t, tr.status),
                     )]);
                 }
-                if show_status_word {
-                    right_groups.push(vec![(badge_word.to_string(), badge_style)]);
+                let mut stat_parts = Vec::new();
+                if sym.added > 0 {
+                    stat_parts.push((format!("+{}", sym.added), Style::default().fg(t.added_fg)));
                 }
-                if sym.added > 0 || sym.deleted > 0 {
-                    let mut stat_parts: Vec<(String, Style)> = Vec::new();
-                    if sym.added > 0 {
-                        stat_parts.push((format!("+{}", sym.added), Style::default().fg(t.added_fg)));
+                if sym.deleted > 0 {
+                    if !stat_parts.is_empty() {
+                        stat_parts.push((" ".to_string(), Style::default()));
                     }
-                    if sym.deleted > 0 {
-                        if !stat_parts.is_empty() {
-                            stat_parts.push((" ".to_string(), Style::default()));
-                        }
-                        stat_parts.push((
-                            format!("-{}", sym.deleted),
-                            Style::default().fg(t.deleted_fg),
-                        ));
-                    }
-                    if show_status_word {
-                        let stat_w: usize = stat_parts.iter().map(|(s, _)| s.chars().count()).sum();
-                        if stat_w < 8 {
-                            stat_parts.insert(0, (" ".repeat(8 - stat_w), Style::default()));
-                        }
-                    }
-                    right_groups.push(stat_parts);
-                } else if show_status_word {
-                    right_groups.push(vec![("        ".to_string(), Style::default())]);
-                } else {
-                    right_groups.push(vec![(badge_short.to_string(), badge_style)]);
+                    stat_parts.push((
+                        format!("-{}", sym.deleted),
+                        Style::default().fg(t.deleted_fg),
+                    ));
                 }
-                if !compact {
+                if stat_parts.is_empty() {
+                    let (label, color) = match sym.change {
+                        SymbolChange::Added => ("+", t.added_fg),
+                        SymbolChange::Changed => ("~", t.changed_fg),
+                        SymbolChange::Removed => ("-", t.deleted_fg),
+                        SymbolChange::Unchanged => ("·", t.text_muted),
+                    };
+                    stat_parts.push((label.into(), Style::default().fg(color)));
+                }
+                right_groups.push(stat_parts);
+                if !compact || selected {
                     let line_span = if sym.end_line > sym.start_line {
                         format!("L{}–{}", sym.start_line, sym.end_line)
                     } else {
                         format!("L{}", sym.start_line)
                     };
-                    let formatted_span = if show_status_word {
-                        format!("{line_span:>9}")
-                    } else {
-                        line_span
-                    };
-                    right_groups.push(vec![(
-                        formatted_span,
-                        Style::default().fg(t.text_muted),
-                    )]);
+                    right_groups.push(vec![(line_span, Style::default().fg(t.text_muted))]);
                 }
 
                 let is_focus = salience == Some(ReviewSalience::Focus);
                 let focus_w = if is_focus { 2 } else { 0 };
-                let sep_w = if show_status_word { 2 } else { 1 };
+                let sep_w = if compact { 1 } else { 2 };
                 let right_w: usize = right_groups
                     .iter()
                     .map(|grp| grp.iter().map(|(s, _)| s.chars().count()).sum::<usize>())
@@ -2024,7 +1951,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 let avail_sig = total_w.saturating_sub(left_prefix_w + right_w + 1).max(8);
                 let display_sig = truncate_ellipsis(&sig_clean, avail_sig);
                 let pad = total_w
-                    .saturating_sub(left_prefix_w + display_sig.chars().count() + right_w)
+                    .saturating_sub(left_prefix_w + display_sig.width() + right_w)
                     .max(1);
 
                 // Hit regions: whole row select -> caret expand -> checkmark toggle.
@@ -2067,7 +1994,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 let mut spans = vec![
                     Span::raw(" "),
                     Span::styled(pointer, Style::default().fg(t.accent)),
-                    Span::styled(caret, Style::default().fg(t.accent)),
+                    Span::styled(caret, Style::default().fg(t.text_dim)),
                     Span::raw(" "),
                     Span::styled(rev_icon, rev_style),
                     Span::raw(" "),
@@ -2279,10 +2206,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     frame.render_widget(List::new(items), tree_area);
 
     if let (Some(p_area), Some(sym)) = (preview_area, app.active_symbol()) {
-        let preview_title = format!(
-            " Preview · {} (L{}–{}) [Enter/l: expand · 2: sym diff · f: file] ",
-            sym.id, sym.start_line, sym.end_line
-        );
+        let preview_title = format!(" Preview · {} ", sym.name);
         let preview_block = Block::default()
             .title(preview_title)
             .borders(Borders::TOP)
@@ -2332,6 +2256,7 @@ fn draw_diff_row_slice(
 ) {
     let t = &app.theme;
     let visible_height = area.height as usize;
+    let space_hunks = visible_height >= 22;
     let range_info = if record_hits {
         active_multiline_range(app)
     } else {
@@ -2345,7 +2270,8 @@ fn draw_diff_row_slice(
     };
     let row_heights: Vec<usize> = rows
         .iter()
-        .map(|r| diff_row_visual_height(r, total_w))
+        .map(|r| diff_row_visual_height(r, total_w)
+            + usize::from(space_hunks && matches!(r, DiffRow::HunkHeader { .. })))
         .collect();
     let scroll = cursor.map_or(0, |c| compute_visual_scroll(c, &row_heights, scroll_budget));
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
@@ -2367,6 +2293,14 @@ fn draw_diff_row_slice(
             break;
         }
 
+        if space_hunks && screen_row > 0 && matches!(row, DiffRow::HunkHeader { .. }) {
+            if screen_row + 1 == visible_height {
+                break;
+            }
+            items.push(ListItem::new(Line::default()));
+            screen_row += 1;
+        }
+
         let remaining_h = visible_height.saturating_sub(screen_row);
         let row_y = area.y.saturating_add(screen_row as u16);
         let row_rect = Rect::new(area.x, row_y, area.width, 1);
@@ -2377,10 +2311,10 @@ fn draw_diff_row_slice(
         match row {
             DiffRow::HunkHeader { text, .. } => {
                 let line = Line::from(vec![
-                    Span::raw(" "),
+                    Span::raw("  "),
                     Span::styled(
                         text.clone(),
-                        Style::default().fg(t.accent).add_modifier(Modifier::DIM),
+                        Style::default().fg(t.text_dim),
                     ),
                 ]);
                 items.push(
@@ -2404,7 +2338,7 @@ fn draw_diff_row_slice(
                 }
                 let end_ln = new_start.saturating_add((*line_count as u32).saturating_sub(1));
                 let label = format!(
-                    " ┈┈ ↕ Expand {line_count} unchanged line(s) (L{new_start}–{end_ln}) [Enter/e · E: all] ┈┈"
+                    "  ⋯ Expand {line_count} unchanged line(s) · L{new_start}–{end_ln}  Enter/e"
                 );
                 let style = if selected && focused {
                     Style::default()
@@ -2584,6 +2518,7 @@ fn draw_split_diff_rows(
 ) {
     let t = &app.theme;
     let visible_height = area.height as usize;
+    let space_hunks = visible_height >= 22;
     let range_info = active_multiline_range(app);
     let sep_w: usize = 3; // " │ "
     let total_w = area.width as usize;
@@ -2598,7 +2533,10 @@ fn draw_split_diff_rows(
     let row_heights: Vec<usize> = rows
         .iter()
         .map(|r| match r {
-            SplitRow::Full(inner) => diff_row_visual_height(inner, total_w),
+            SplitRow::Full(inner) => {
+                diff_row_visual_height(inner, total_w)
+                    + usize::from(space_hunks && matches!(inner, DiffRow::HunkHeader { .. }))
+            }
             SplitRow::Pair { .. } => 1,
         })
         .collect();
@@ -2622,6 +2560,14 @@ fn draw_split_diff_rows(
             break;
         }
 
+        if space_hunks && screen_row > 0 && matches!(row, SplitRow::Full(DiffRow::HunkHeader { .. })) {
+            if screen_row + 1 == visible_height {
+                break;
+            }
+            items.push(ListItem::new(Line::default()));
+            screen_row += 1;
+        }
+
         let remaining_h = visible_height.saturating_sub(screen_row);
         let row_y = area.y.saturating_add(screen_row as u16);
         let row_rect = Rect::new(area.x, row_y, area.width, 1);
@@ -2633,10 +2579,10 @@ fn draw_split_diff_rows(
             SplitRow::Full(inner_row) => match inner_row {
                 DiffRow::HunkHeader { text, .. } => {
                     let line = Line::from(vec![
-                        Span::raw(" "),
+                        Span::raw("  "),
                         Span::styled(
                             text.clone(),
-                            Style::default().fg(t.accent).add_modifier(Modifier::DIM),
+                            Style::default().fg(t.text_dim),
                         ),
                     ]);
                     items.push(
@@ -2658,7 +2604,7 @@ fn draw_split_diff_rows(
                     );
                     let end_ln = new_start.saturating_add((*line_count as u32).saturating_sub(1));
                     let label = format!(
-                        " ┈┈ ↕ Expand {line_count} unchanged line(s) (L{new_start}–{end_ln}) [Enter/e · E: all] ┈┈"
+                        "  ⋯ Expand {line_count} unchanged line(s) · L{new_start}–{end_ln}  Enter/e"
                     );
                     let style = if selected && focused {
                         Style::default()
@@ -2779,8 +2725,13 @@ fn draw_split_diff_rows(
                 spans.push(Span::styled(" │ ", Style::default().fg(t.border_inactive)));
 
                 let show_chips = selected && focused && range_info.is_none() && right_w >= 34;
+                let labels = if right_w >= 48 {
+                    INLINE_ACTION_LABELS
+                } else {
+                    ["[c]", "[x]"]
+                };
                 let right_code_w = if show_chips {
-                    right_w.saturating_sub(24)
+                    right_w.saturating_sub(inline_actions_width(labels))
                 } else {
                     right_w
                 };
@@ -2804,6 +2755,7 @@ fn draw_split_diff_rows(
                         app,
                         chip_x,
                         row_y,
+                        labels,
                         ClickTarget::DiffLineComment { row_idx },
                         ClickTarget::DiffLineExplain { row_idx },
                     );
@@ -2862,7 +2814,7 @@ fn render_unified_code_line(
     chips: Option<(ClickTarget, ClickTarget)>,
 ) -> Line<'static> {
     let t = &app.theme;
-    let base_bg = diff_base_bg(t, kind, selected, in_range, focused);
+    let base_bg = diff_selection_bg(t, selected, in_range, focused);
     let emph_bg = diff_emphasis_bg(t, kind);
 
     let pointer = if in_range {
@@ -2878,11 +2830,14 @@ fn render_unified_code_line(
         DiffLineKind::Context => (" ", t.text_muted),
     };
 
-    let mut gutter_style = with_opt_bg(Style::default().fg(t.text_muted), base_bg);
+    let mut gutter_style = with_opt_bg(Style::default().fg(t.text_dim), base_bg);
     if in_range {
         gutter_style = gutter_style.fg(t.accent);
     }
-    let mut sigil_style = with_opt_bg(Style::default().fg(sigil_fg), base_bg);
+    let mut sigil_style = with_opt_bg(
+        Style::default().fg(sigil_fg),
+        base_bg.or_else(|| diff_marker_bg(t, kind)),
+    );
     if matches!(kind, DiffLineKind::Add | DiffLineKind::Delete) {
         sigil_style = sigil_style.add_modifier(Modifier::BOLD);
     }
@@ -2915,12 +2870,16 @@ fn render_unified_code_line(
     };
     let mut spans: Vec<Span<'static>> = spans_prefix;
 
-    let chip_w = if chips.is_some() { 24 } else { 0 };
+    let chip_w = if chips.is_some() {
+        inline_actions_width(INLINE_ACTION_LABELS)
+    } else {
+        0
+    };
     let code_budget = total_w.saturating_sub(gutter_chars + chip_w);
 
     let styled = highlight_code_line(app, file_path, kind, new_line, text, emphasis);
     let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
-    let fitted = clip_and_pad_spans(code_spans, code_budget, base_bg);
+    let fitted = code_window(app, code_spans, code_budget, base_bg);
     spans.extend(fitted);
 
     if let Some((comment_target, explain_target)) = chips {
@@ -2930,6 +2889,7 @@ fn render_unified_code_line(
             app,
             chip_x,
             row_y,
+            INLINE_ACTION_LABELS,
             comment_target,
             explain_target,
         );
@@ -2938,30 +2898,35 @@ fn render_unified_code_line(
     Line::from(spans)
 }
 
+const INLINE_ACTION_LABELS: [&str; 2] = ["[c:Comment]", "[x:Explain]"];
+
+fn inline_actions_width(labels: [&str; 2]) -> usize {
+    labels.iter().map(|label| label.width() + 1).sum()
+}
+
 fn push_inline_action_chips(
     spans: &mut Vec<Span<'static>>,
     app: &App,
     start_x: u16,
     row_y: u16,
+    labels: [&'static str; 2],
     comment_target: ClickTarget,
     explain_target: ClickTarget,
 ) {
     let t = &app.theme;
-    // " [c:Comment] [x:Explain]" -> 1 + 11 + 1 + 11 = 24 chars
     let mut map = app.hit_map.borrow_mut();
-    map.push(
-        Rect::new(start_x.saturating_add(1), row_y, 11, 1),
-        comment_target,
-    );
-    map.push(
-        Rect::new(start_x.saturating_add(13), row_y, 11, 1),
-        explain_target,
-    );
-
-    spans.push(Span::raw(" "));
-    spans.push(Span::styled("[c:Comment]", chip_thread_style(t)));
-    spans.push(Span::raw(" "));
-    spans.push(Span::styled("[x:Explain]", chip_accent_style(t)));
+    let mut x = start_x;
+    for (label, target, style) in [
+        (labels[0], comment_target, chip_thread_style(t)),
+        (labels[1], explain_target, chip_accent_style(t)),
+    ] {
+        let width = label.width() as u16;
+        x = x.saturating_add(1);
+        map.push(Rect::new(x, row_y, width, 1), target);
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(label, style));
+        x = x.saturating_add(width);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2980,20 +2945,12 @@ fn render_split_side(
         return Vec::new();
     }
     let Some(s) = side else {
-        let bg = if in_range {
-            opt_bg(t.accent_soft_bg).or_else(|| opt_bg(t.selected_unfocused_bg))
-        } else if selected && focused {
-            opt_bg(t.selected_bg)
-        } else if selected {
-            opt_bg(t.selected_unfocused_bg)
-        } else {
-            None
-        };
+        let bg = diff_selection_bg(t, selected, in_range, focused);
         let style = with_opt_bg(Style::default().fg(t.text_muted), bg);
         return vec![Span::styled(" ".repeat(width), style)];
     };
 
-    let base_bg = diff_base_bg(t, s.kind, selected, in_range, focused);
+    let base_bg = diff_selection_bg(t, selected, in_range, focused);
     let emph_bg = diff_emphasis_bg(t, s.kind);
 
     let pointer = if in_range && is_left {
@@ -3012,18 +2969,20 @@ fn render_split_side(
         DiffLineKind::Context => (" ", t.text_muted),
     };
 
-    let mut gutter_style = with_opt_bg(Style::default().fg(t.text_muted), base_bg);
+    let mut gutter_style = with_opt_bg(Style::default().fg(t.text_dim), base_bg);
     if in_range {
         gutter_style = gutter_style.fg(t.accent);
     }
-    let mut sigil_style = with_opt_bg(Style::default().fg(sigil_fg), base_bg);
+    let mut sigil_style = with_opt_bg(
+        Style::default().fg(sigil_fg),
+        base_bg.or_else(|| diff_marker_bg(t, s.kind)),
+    );
     if matches!(s.kind, DiffLineKind::Add | DiffLineKind::Delete) {
         sigil_style = sigil_style.add_modifier(Modifier::BOLD);
     }
     let ptr_style = with_opt_bg(Style::default().fg(t.accent), base_bg);
 
-    // Gutter: "{pointer}{ln:4} {sigil} " = 8 chars
-    let gutter_w = 8usize;
+    let gutter_w = ln_str.width() + 4;
     let code_w = width.saturating_sub(gutter_w);
 
     let line_for_hl = if s.kind == DiffLineKind::Delete {
@@ -3046,7 +3005,7 @@ fn render_split_side(
         Span::styled(format!("{ln_str} "), gutter_style),
         Span::styled(format!("{sigil} "), sigil_style),
     ];
-    spans.extend(clip_and_pad_spans(code_spans, code_w, base_bg));
+    spans.extend(code_window(app, code_spans, code_w, base_bg));
     spans
 }
 
@@ -3066,9 +3025,8 @@ fn highlight_code_line(
     highlight::highlight_standalone_line(file_path, text, emphasis)
 }
 
-fn diff_base_bg(
+fn diff_selection_bg(
     t: &Theme,
-    kind: DiffLineKind,
     selected: bool,
     in_range: bool,
     focused: bool,
@@ -3080,11 +3038,15 @@ fn diff_base_bg(
     } else if selected {
         opt_bg(t.selected_unfocused_bg)
     } else {
-        match kind {
-            DiffLineKind::Add => opt_bg(t.added_bg),
-            DiffLineKind::Delete => opt_bg(t.deleted_bg),
-            DiffLineKind::Context => None,
-        }
+        None
+    }
+}
+
+fn diff_marker_bg(t: &Theme, kind: DiffLineKind) -> Option<Color> {
+    match kind {
+        DiffLineKind::Add => opt_bg(t.added_bg),
+        DiffLineKind::Delete => opt_bg(t.deleted_bg),
+        DiffLineKind::Context => None,
     }
 }
 
@@ -3120,45 +3082,82 @@ fn styled_spans_to_ratatui(
         .collect()
 }
 
-fn clip_and_pad_spans(
+fn code_window(
+    app: &App,
     spans: Vec<Span<'static>>,
-    max_width: usize,
+    width: usize,
     fill_bg: Option<Color>,
 ) -> Vec<Span<'static>> {
-    if max_width == 0 {
+    if width == 0 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    let mut used = 0usize;
-
-    for sp in spans {
-        if used >= max_width {
-            break;
-        }
-        let remain = max_width - used;
-        let len = sp.content.chars().count();
-        if len <= remain {
-            used += len;
-            out.push(sp);
-        } else {
-            let truncated: String = if remain > 1 {
-                let mut s: String = sp.content.chars().take(remain - 1).collect();
-                s.push('…');
-                s
-            } else {
-                "…".to_string()
-            };
-            used = max_width;
-            out.push(Span::styled(truncated, sp.style));
-            break;
-        }
+    let total_width: usize = spans.iter().map(Span::width).sum();
+    if total_width > width {
+        let mut map = app.hit_map.borrow_mut();
+        map.max_code_offset = map.max_code_offset.max(total_width - width + 1);
     }
 
-    if used < max_width {
-        let pad_style = with_opt_bg(Style::default(), fill_bg);
-        out.push(Span::styled(" ".repeat(max_width - used), pad_style));
+    let offset = app.code_offset;
+    let has_left = offset > 0 && total_width > 0;
+    let visible_width = width - usize::from(has_left);
+    let has_right = visible_width > 0 && total_width > offset.saturating_add(visible_width);
+    let body_width = visible_width - usize::from(has_right);
+    let fill = with_opt_bg(Style::default(), fill_bg);
+    let marker = fill.fg(app.theme.text_dim);
+    let mut out = Vec::with_capacity(spans.len() + 2);
+    if has_left {
+        out.push(Span::styled("‹", marker));
     }
 
+    if offset == 0 && !has_right {
+        out.extend(spans);
+        if total_width < width {
+            out.push(Span::styled(" ".repeat(width - total_width), fill));
+        }
+        return out;
+    }
+
+    // Keep both split sides on the same display columns even when a wide glyph
+    // crosses an edge. Render the intersecting cells as padding in that case.
+    let end = offset.saturating_add(body_width);
+    let mut col = 0;
+    let mut used = 0;
+    for span in spans {
+        let span_width = span.width();
+        if col + span_width <= offset {
+            col += span_width;
+            continue;
+        }
+        if col >= end {
+            break;
+        }
+        let mut visible = String::new();
+        for grapheme in span.styled_graphemes(Style::default()) {
+            if col >= end {
+                break;
+            }
+            let next = col + grapheme.symbol.width();
+            if next > offset {
+                let cells = next.min(end) - col.max(offset);
+                if col >= offset && next <= end {
+                    visible.push_str(grapheme.symbol);
+                } else {
+                    visible.push_str(&" ".repeat(cells));
+                }
+                used += cells;
+            }
+            col = next;
+        }
+        if !visible.is_empty() {
+            out.push(Span::styled(visible, span.style));
+        }
+    }
+    if used < body_width {
+        out.push(Span::styled(" ".repeat(body_width - used), fill));
+    }
+    if has_right {
+        out.push(Span::styled("…", marker));
+    }
     out
 }
 
@@ -3667,54 +3666,66 @@ fn render_symbol_signature_spans(
     out
 }
 
+fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App, message: &str, show_help: bool) {
+    let t = &app.theme;
+    let (marker, color) = match classify_status_severity(message) {
+        StatusSeverity::Error => (" ✕ ", t.deleted_fg),
+        StatusSeverity::Warning => (" ! ", t.changed_fg),
+        StatusSeverity::Info => (" ", t.text_dim),
+    };
+    let hint = if !show_help {
+        ""
+    } else if app.code_offset > 0 || app.hit_map.borrow().max_code_offset > 0 {
+        "  H/L pan  ? help"
+    } else {
+        "   ? help"
+    };
+    let budget = usize::from(area.width).saturating_sub(marker.width() + hint.width());
+    let line = Line::from(vec![
+        Span::styled(marker, Style::default().fg(color)),
+        Span::styled(truncate_ellipsis(message, budget), Style::default().fg(color)),
+        Span::styled(hint, Style::default().fg(t.text_dim)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let t = &app.theme;
-    let text = if let Some(ref msg) = app.status_message {
-        match classify_status_severity(msg) {
-            StatusSeverity::Error => Line::from(vec![
-                Span::styled(
-                    " ✕ ",
-                    Style::default()
-                        .fg(t.deleted_fg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(msg.as_str(), Style::default().fg(t.deleted_fg)),
-                Span::styled("   [?:help  q:quit]", Style::default().fg(t.text_muted)),
-            ]),
-            StatusSeverity::Warning => Line::from(vec![
-                Span::styled(" ! ", Style::default().fg(t.changed_fg)),
-                Span::styled(msg.as_str(), Style::default().fg(t.changed_fg)),
-                Span::styled("   [?:help  q:quit]", Style::default().fg(t.text_muted)),
-            ]),
-            StatusSeverity::Info => Line::from(vec![
-                Span::styled(" · ", Style::default().fg(t.text_muted)),
-                Span::styled(msg.as_str(), Style::default().fg(t.text_dim)),
-                Span::styled("   [?:help  q:quit]", Style::default().fg(t.text_muted)),
-            ]),
-        }
-    } else if area.width < NARROW_WIDTH_THRESHOLD {
-        let hint = match app.view_mode {
-            ViewMode::SymbolTree => " j/k:move l/Enter:expand f:file c:comment x:explain v:scope ?:help",
-            ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
-                " j/k:move e:gap |:split c:comment x:explain n/N:thread Esc:tree ?:help"
-            }
-        };
-        Line::from(Span::styled(hint, Style::default().fg(t.text_muted)))
-    } else {
-        let hint = match (app.focus, app.view_mode) {
-            (Focus::FileRail, _) => {
-                " j/k:move h/l:folder Enter:open Space:✓ Ctrl+P:files /:search @:agent v:scope ?:help"
-            }
-            (Focus::Main, ViewMode::SymbolTree) => {
-                " j/k:move Shift+↓:range c:comment x:explain Q:question K:hover /:search v:scope ?:help"
-            }
-            (Focus::Main, ViewMode::SymbolDiff | ViewMode::FullFileDiff) => {
-                " j/k:move Shift+↓:range |:split e/E:ctx c:comment x:explain K:hover n/N:thread Esc:tree ?:help"
-            }
-        };
-        Line::from(Span::styled(hint, Style::default().fg(t.text_muted)))
+    let rail_visible = app.is_rail_visible(area.width);
+    let actions = match (app.focus, app.view_mode, rail_visible) {
+        (Focus::FileRail, _, true) => [
+            ("Enter", "open"), ("Space", "reviewed"), ("Tab", "code"), ("[ / ]", "file"),
+        ],
+        (_, ViewMode::SymbolTree, _) => [
+            ("Enter", "expand"), ("f", "diff"), ("z", "files"), ("[ / ]", "file"),
+        ],
+        _ => [
+            ("c", "comment"), ("e", "context"), ("Esc", "symbols"), ("[ / ]", "file"),
+        ],
     };
-    frame.render_widget(Paragraph::new(text), area);
+    let key_style = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
+    let label_style = Style::default().fg(t.text_dim);
+    let mut remaining = usize::from(area.width).saturating_sub(" ? help".width());
+    let mut spans = vec![Span::raw(" ")];
+    let pan_hint = if app.code_offset > 0 {
+        Some(("H/L", "pan (0 reset)"))
+    } else if app.hit_map.borrow().max_code_offset > 0 {
+        Some(("H/L", "pan"))
+    } else {
+        None
+    };
+    for (key, label) in pan_hint.into_iter().chain(actions) {
+        let width = key.width() + 1 + label.width() + "  ".width();
+        if width > remaining {
+            break;
+        }
+        remaining -= width;
+        spans.push(Span::styled(key, key_style));
+        spans.push(Span::styled(format!(" {label}  "), label_style));
+    }
+    spans.push(Span::styled("?", key_style));
+    spans.push(Span::styled(" help", label_style));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_composer_modal(frame: &mut Frame<'_>, area: Rect, app: &App, comp: &ComposerState) {
@@ -5109,7 +5120,10 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from(" h ←          Collapse / jump to parent"),
             Line::from(" f 1 2 3      FileDiff / Symbols / Sym / Full"),
             Line::from(" | e E        Unified↔Split / Gap / All ctx"),
+            Line::from(" H / L / 0    Pan code left / right / reset"),
             Line::from(" u [ ] z M    All syms / Prev-Next / Rail / Muted"),
+            Line::from(" Tab          Focus pane / Switch view (rail hidden)"),
+            Line::from(" Shift+Tab    Cycle scope"),
             Line::raw(""),
             Line::from(Span::styled("Search, LSP & Agent", heading)),
             Line::from(" Ctrl+P  /    Quick open files / Content search"),
@@ -5138,7 +5152,9 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from("  h / ←           Collapse symbol or folder / jump to parent"),
             Line::from("  f / 1 / 2 / 3   Open in Full Diff / Symbol Tree / SymDiff / FullDiff"),
             Line::from("  | / e / E       Unified↔Split diff / Expand gap / Toggle all context"),
+            Line::from("  H / L / 0       Pan code left / right / reset"),
             Line::from("  u / [ / ] / z   All symbols / Prev-Next file / Toggle rail   M: Muted"),
+            Line::from("  Tab             Focus pane / Switch view when the rail is hidden"),
             Line::raw(""),
             Line::from(Span::styled("Search, Salience, LSP & Agent Loop", heading)),
             Line::from("  Ctrl+P / /      Quick open any repo file & symbols / Content search (}/{} next/prev)"),
@@ -5168,7 +5184,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
     let wrapped_rows: usize = lines
         .iter()
         .map(|line| {
-            let w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+            let w: usize = line.width();
             if inner_w == 0 || w == 0 {
                 1
             } else {
@@ -5553,7 +5569,7 @@ mod tests {
             "static rex-scope badge must not appear in header:\n{header_line}"
         );
         assert!(
-            header_line.contains("[1:Symbols]"),
+            header_line.contains("1 ├ Symbols 2 Δ 3 ≡"),
             "header should start with interactive view tabs:\n{header_line}"
         );
 
@@ -5574,7 +5590,10 @@ mod tests {
             screen.contains("pub fn verify_token(tok: &str) -> bool"),
             "expected symbol row or preview:\n{screen}"
         );
-        assert!(screen.contains("~ changed"), "expected change badge:\n{screen}");
+        assert!(
+            screen.lines().any(|line| line.contains("verify_token") && line.contains("+1 -1")),
+            "expected change counts next to the symbol:\n{screen}"
+        );
         assert!(screen.contains("[T1]"), "expected inline thread badge:\n{screen}");
     }
 
@@ -5595,7 +5614,7 @@ mod tests {
             "file rail must be hidden on <72 cols:\n{screen}"
         );
         assert!(
-            screen.contains("[Files z] auth.rs [1/2]"),
+            screen.contains("[Files z] 1/2"),
             "expected compact top file breadcrumb with [Files z] toggle:\n{screen}"
         );
         assert!(
@@ -5759,6 +5778,80 @@ mod tests {
     }
 
     #[test]
+    fn pans_long_diff_lines_by_keyboard_without_moving_the_gutters() {
+        for (width, mode, layout) in [
+            (60, ViewMode::FullFileDiff, DiffLayout::Unified),
+            (80, ViewMode::SymbolTree, DiffLayout::Unified),
+            (120, ViewMode::FullFileDiff, DiffLayout::Split),
+        ] {
+            let (_tmp, mut app) = sample_app(width);
+            app.view_mode = mode;
+            app.diff_layout = layout;
+            app.focus = Focus::Main;
+            app.state.brief = None;
+            app.state.threads.clear();
+            let prefix = "x".repeat(140);
+            app.diffs[0].hunks[0].lines[1].text = format!("{prefix}OLD_END");
+            app.diffs[0].hunks[0].lines[2].text = format!("{prefix}NEW_END");
+
+            let height = 32;
+            let before = render_to_string(&app, width, height);
+            assert!(!before.contains("NEW_END") && before.contains("H/L pan"), "{before}");
+            let gutter = if layout == DiffLayout::Split {
+                "11 - "
+            } else {
+                "11 │ + "
+            };
+            // Compact unified mode omits the space before the gutter divider.
+            let gutter = if width == 60 { "11│+ " } else { gutter };
+            assert!(before.contains(gutter), "{before}");
+            let original_cursor = (app.diff_cursor, app.symbol_row_cursor);
+            let hits = app.hit_map.borrow().regions.clone();
+
+            let mut after = before.clone();
+            for _ in 0..24 {
+                app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT));
+                after = render_to_string(&app, width, height);
+            }
+            assert!(after.contains("OLD_END") && after.contains("NEW_END"), "{after}");
+            assert!(after.contains(gutter), "{after}");
+            assert_eq!((app.diff_cursor, app.symbol_row_cursor), original_cursor);
+            assert_eq!(app.hit_map.borrow().regions, hits);
+            assert_eq!(app.code_offset, app.hit_map.borrow().max_code_offset);
+
+            let end_offset = app.code_offset;
+            app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+            assert_eq!(app.code_offset, end_offset - 8);
+            app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+            assert_eq!(render_to_string(&app, width, height), before);
+        }
+    }
+
+    #[test]
+    fn code_window_keeps_graphemes_and_display_cell_width() {
+        let (_tmp, mut app) = sample_app(60);
+        let sample = vec![
+            Span::styled("界e\u{301}", Style::default().fg(Color::Red)),
+            Span::styled("👩‍💻尾", Style::default().fg(Color::Green)),
+        ];
+        let head = code_window(&app, sample.clone(), 5, None);
+        assert_eq!(head.iter().map(Span::width).sum::<usize>(), 5);
+        assert_eq!(head.iter().map(|s| s.content.as_ref()).collect::<String>(), "界e\u{301} …");
+
+        app.code_offset = 1;
+        let middle = code_window(&app, sample.clone(), 5, None);
+        assert_eq!(middle.iter().map(Span::width).sum::<usize>(), 5);
+        assert_eq!(middle.iter().map(|s| s.content.as_ref()).collect::<String>(), "‹ e\u{301} …");
+        assert_eq!(middle[1].style.fg, Some(Color::Red));
+
+        app.code_offset = 3;
+        let tail = code_window(&app, sample, 5, None);
+        assert_eq!(tail.iter().map(Span::width).sum::<usize>(), 5);
+        assert_eq!(tail.iter().map(|s| s.content.as_ref()).collect::<String>(), "‹👩‍💻尾");
+        assert_eq!(tail[1].style.fg, Some(Color::Green));
+    }
+
+    #[test]
     fn in_place_symbol_expansion_syntax_highlighting_and_open_in_file() {
         let (_tmp, mut app) = sample_app_with_source_file(130);
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // Focus Main
@@ -5891,7 +5984,7 @@ mod tests {
         assert_eq!(app.effective_diff_layout(140), DiffLayout::Split);
         let wide_split = render_to_string(&app, 140, 36);
         assert!(
-            wide_split.contains("[Unified|Split |]"),
+            wide_split.contains("Split |"),
             "expected Split header:\n{wide_split}"
         );
         // Both deleted and added sides of line 11 render side by side on one row!
@@ -5920,6 +6013,74 @@ mod tests {
             rows_after.get(app.diff_cursor),
             Some(DiffRow::ThreadHeader { thread_id }) if thread_id == "T1"
         ));
+    }
+
+    #[test]
+    fn file_shortcuts_follow_the_rail_across_folders_and_filters() {
+        for width in [80, 130] {
+            let (_tmp, mut app) = sample_app(width);
+            let source = app.diffs.remove(0);
+            for path in ["src/editor.rs", "src/lib.rs", "src/tui/mod.rs", "src/tui/render.rs"] {
+                app.diffs.push(FileDiff {
+                    path: path.into(),
+                    ..source.clone()
+                });
+            }
+            // The backing list is sorted by importance and path, with the muted
+            // fixture from sample_app outside the normal file tree.
+            app.diffs.rotate_left(1);
+            app.active_file_idx = 0;
+            app.focus = Focus::Main;
+            let brief = app.state.brief.as_mut().unwrap();
+            brief.annotations = ["src/tui/mod.rs", "src/lib.rs"]
+                .into_iter()
+                .map(|file| crate::model::BriefAnnotation {
+                    file: file.into(),
+                    symbol: None,
+                    priority: ReviewSalience::Focus,
+                    reason: "Review this file".into(),
+                })
+                .collect();
+
+            let drive = |app: &mut App, key, path, listed| {
+                app.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+                assert_eq!(app.active_file().unwrap().path, path, "{width} cols, key {key}");
+                if listed {
+                    assert!(matches!(
+                        app.rail_entries().get(app.rail_index),
+                        Some(RailEntry::File { file_idx, .. }) if *file_idx == app.active_file_idx
+                    ));
+                }
+            };
+
+            drive(&mut app, '[', "src/tui/render.rs", true);
+            drive(&mut app, '[', "src/tui/mod.rs", true);
+            drive(&mut app, '[', "src/tui/mod.rs", true);
+            drive(&mut app, ']', "src/tui/render.rs", true);
+            drive(&mut app, ']', "src/editor.rs", true);
+            drive(&mut app, ']', "src/lib.rs", true);
+            drive(&mut app, ']', "src/lib.rs", true);
+            assert!(!app.show_muted);
+            drive(&mut app, 'M', "src/lib.rs", true);
+            drive(&mut app, ']', "Cargo.lock", true);
+            drive(&mut app, 'M', "Cargo.lock", false);
+            drive(&mut app, '[', "src/lib.rs", true);
+
+            drive(&mut app, '[', "src/editor.rs", true);
+            drive(&mut app, '[', "src/tui/render.rs", true);
+            app.collapsed_folders.insert("src/tui".into());
+            drive(&mut app, ']', "src/editor.rs", true);
+            drive(&mut app, '[', "src/editor.rs", true);
+            assert!(app.collapsed_folders.contains("src/tui"));
+            app.collapsed_folders.insert("src".into());
+            drive(&mut app, ']', "src/editor.rs", false);
+            app.collapsed_folders.clear();
+
+            drive(&mut app, 'I', "src/editor.rs", false);
+            drive(&mut app, '[', "src/tui/mod.rs", true);
+            drive(&mut app, ']', "src/lib.rs", true);
+            drive(&mut app, '[', "src/tui/mod.rs", true);
+        }
     }
 
     #[test]
@@ -6034,13 +6195,13 @@ mod tests {
     fn mouse_clicks_drive_header_tabs_rail_folders_and_gutter_comment() {
         let (_tmp, mut app) = sample_app_with_source_file(130);
 
-        // 1. Render initial view and click `3:FullDiff` in header.
+        // 1. Render initial view and click `3 ≡` in the header.
         let _ = render_to_string(&app, 130, 36);
         let full_tab = find_hit_rect(&app, |t| matches!(t, ClickTarget::SetView(ViewMode::FullFileDiff)));
         app.handle_mouse(click_left(full_tab.x, full_tab.y));
         assert_eq!(app.view_mode, ViewMode::FullFileDiff);
 
-        // 2. Render FullFileDiff and click `[Unified|Split |]` in header.
+        // 2. Render FullFileDiff and click the layout control in the header.
         let _ = render_to_string(&app, 130, 36);
         let split_pill = find_hit_rect(&app, |t| matches!(t, ClickTarget::ToggleDiffLayout));
         app.handle_mouse(click_left(split_pill.x, split_pill.y));
@@ -6203,7 +6364,7 @@ mod tests {
         assert!(!app.theme.is_light);
         let dark_screen = render_to_string(&app, 130, 36);
         assert!(!dark_screen.lines().next().unwrap().contains("rex-scope"));
-        assert!(dark_screen.contains("[1:Symbols]"));
+        assert!(dark_screen.contains("1 ├ Symbols"));
 
         let light_vt = concat!(
             "\x1b]4;0;rgb:2e2e/3434/4040\x1b\\",
@@ -6222,8 +6383,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let buf = terminal.backend().buffer();
-        // Header surface uses the derived light Theme's RGB surface_bg!
-        assert_eq!(buf[(1, 0)].bg, app.theme.surface_bg);
+        assert_eq!(buf[(1, 0)].bg, Color::Reset);
         let header_row: String = (0..130).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(!header_row.contains("rex-scope"));
     }
@@ -7180,14 +7340,12 @@ while True:
             terminal.backend().buffer().clone()
         };
 
-        // Normal/empty info message uses muted dot + secondary text_dim (not loud yellow/white).
+        // Routine status text uses the secondary foreground without a severity marker.
         app.status_message = Some("No agent brief attached yet.".into());
         let buf_info = render_footer_buf(&app);
-        let footer_y = 23u16;
-        assert_eq!(buf_info[(1, footer_y)].symbol(), "·");
-        assert_eq!(buf_info[(1, footer_y)].fg, app.theme.text_muted);
-        assert_eq!(buf_info[(3, footer_y)].symbol(), "N");
-        assert_eq!(buf_info[(3, footer_y)].fg, app.theme.text_dim);
+        let footer_y = 22u16;
+        assert_eq!(buf_info[(1, footer_y)].symbol(), "N");
+        assert_eq!(buf_info[(1, footer_y)].fg, app.theme.text_dim);
 
         // Warning message uses changed_fg.
         app.status_message = Some("Agent busy; queued thread.".into());
@@ -7202,6 +7360,23 @@ while True:
         assert_eq!(buf_err[(1, footer_y)].symbol(), "✕");
         assert_eq!(buf_err[(1, footer_y)].fg, app.theme.deleted_fg);
         assert_eq!(buf_err[(3, footer_y)].fg, app.theme.deleted_fg);
+    }
+
+    #[test]
+    fn keeps_keyboard_hints_visible_with_feedback_and_at_the_minimum() {
+        let (_tmp, mut app) = sample_app(60);
+        app.focus = Focus::Main;
+        app.view_mode = ViewMode::FullFileDiff;
+        app.status_message = Some("Opened 文件.rs in Full Diff.".into());
+        let standard = render_to_string(&app, 60, 24);
+        let rows: Vec<_> = standard.lines().collect();
+        assert!(rows[22].contains("Opened") && rows[22].contains(".rs in Full Diff."));
+        assert_eq!(truncate_ellipsis("文件.rs", 5), "文件…");
+        assert!(rows[23].contains("c comment") && rows[23].contains("? help"));
+
+        let minimum = render_to_string(&app, 40, 10);
+        assert!(minimum.lines().last().unwrap().contains("? help"));
+        assert!(render_to_string(&app, 39, 10).contains("Terminal too small"));
     }
 
     #[test]
@@ -7306,6 +7481,9 @@ while True:
 
         let narrow_80 = render_to_string(&app, 80, 24);
         assert!(narrow_80.contains("[Files z]"), "\n{narrow_80}");
+        let header = narrow_80.lines().next().unwrap_or_default();
+        assert!(header.contains("3 ≡") && !header.contains("FullDiff"), "{header}");
+
         assert!(
             narrow_80.contains("check_desktop_viewport_width_without_tr"),
             "at 80 cols with auto-hidden rail, Unified Diff should show ~60 chars of code:\n{narrow_80}"
@@ -7349,7 +7527,7 @@ while True:
         );
 
         // 3. Symbols list omits verbose `changed`/`added` words on smaller desktop widths
-        //    (giving more room to long signatures while keeping +/- stats), and keeps them on wide.
+        //    to give long signatures room while keeping +/- stats.
         app.diffs[0].symbols[0].signature =
             "pub fn verify_desktop_token_signature_with_context(tok: &str, scope: &Scope) -> Result<bool>"
                 .into();
@@ -7377,8 +7555,8 @@ while True:
         app.on_resize(140);
         let sym_140 = render_to_string(&app, 140, 32);
         assert!(
-            sym_140.contains("~ changed"),
-            "wide desktop (140 cols) keeps full status badge alongside signature:\n{sym_140}"
+            !sym_140.contains("~ changed") && sym_140.contains("+1") && sym_140.contains("-1"),
+            "wide desktop keeps change counts without repeating the change label:\n{sym_140}"
         );
 
         // 4. `?` Help overlay on tight 76x18 pane scrolls cleanly so bottom Mouse section is reachable.

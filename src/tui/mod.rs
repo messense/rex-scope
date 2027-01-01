@@ -532,6 +532,7 @@ pub struct UiHitMap {
     pub main_area: Option<Rect>,
     pub brief_area: Option<Rect>,
     pub brief_max_scroll: usize,
+    pub max_code_offset: usize,
     pub composer_max_scroll: usize,
     pub overlay_modal_area: Option<Rect>,
     pub regions: Vec<(Rect, ClickTarget)>,
@@ -543,6 +544,7 @@ impl UiHitMap {
         self.main_area = None;
         self.brief_area = None;
         self.brief_max_scroll = 0;
+        self.max_code_offset = 0;
         self.composer_max_scroll = 0;
         self.overlay_modal_area = None;
         self.regions.clear();
@@ -609,6 +611,7 @@ pub struct App {
     pub symbol_index: usize,
     pub symbol_row_cursor: usize,
     pub diff_cursor: usize,
+    pub code_offset: usize,
 
     pub selection_anchor: Option<usize>,
     pub gutter_dragging: bool,
@@ -690,6 +693,7 @@ impl App {
             symbol_index: 0,
             symbol_row_cursor: 0,
             diff_cursor: 0,
+            code_offset: 0,
             selection_anchor: None,
             gutter_dragging: false,
             gutter_drag_start: None,
@@ -1353,17 +1357,22 @@ impl App {
     }
 
     pub fn rail_entries(&self) -> Vec<RailEntry> {
+        self.build_rail_entries(false)
+    }
+
+    fn build_rail_entries(&self, include_hidden: bool) -> Vec<RailEntry> {
         let mut root = DirNode::default();
         let mut muted_indices = Vec::new();
 
         for (idx, diff) in self.diffs.iter().enumerate() {
             if diff.muted {
-                if !self.focus_only {
+                if include_hidden || !self.focus_only {
                     muted_indices.push(idx);
                 }
                 continue;
             }
-            if self.focus_only
+            if !include_hidden
+                && self.focus_only
                 && !self
                     .file_salience(&diff.path)
                     .is_some_and(|(p, _)| p == ReviewSalience::Focus)
@@ -1383,11 +1392,11 @@ impl App {
         }
 
         let mut entries = Vec::new();
-        self.emit_dir_children(&root, "", 0, &mut entries);
+        self.emit_dir_children(&root, "", 0, include_hidden, &mut entries);
 
         if !muted_indices.is_empty() {
             entries.push(RailEntry::MutedHeader(muted_indices.len()));
-            if self.show_muted {
+            if include_hidden || self.show_muted {
                 for idx in muted_indices {
                     entries.push(RailEntry::File {
                         file_idx: idx,
@@ -1406,6 +1415,7 @@ impl App {
         node: &DirNode,
         prefix: &str,
         depth: usize,
+        include_hidden: bool,
         out: &mut Vec<RailEntry>,
     ) {
         for (dir_name, child) in &node.subdirs {
@@ -1442,8 +1452,8 @@ impl App {
                 total_count,
             });
 
-            if !collapsed {
-                self.emit_dir_children(cur, &key, depth + 1, out);
+            if include_hidden || !collapsed {
+                self.emit_dir_children(cur, &key, depth + 1, include_hidden, out);
             }
         }
 
@@ -2290,6 +2300,18 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Char('H') => {
+                self.code_offset = self.code_offset.saturating_sub(8);
+            }
+            KeyCode::Char('L') => {
+                let limit = self.hit_map.borrow().max_code_offset;
+                if self.code_offset < limit {
+                    self.code_offset = (self.code_offset + 8).min(limit);
+                }
+            }
+            KeyCode::Char('0') => {
+                self.code_offset = 0;
+            }
             KeyCode::Char('q') => {
                 self.explicit_quit = true;
                 self.should_quit = true;
@@ -5117,15 +5139,50 @@ impl App {
     }
 
     fn step_active_file(&mut self, delta: isize) {
-        if self.diffs.is_empty() {
+        let file_index = |entry| match entry {
+            RailEntry::File { file_idx, .. } => Some(file_idx),
+            _ => None,
+        };
+        let visible: Vec<_> = self
+            .rail_entries()
+            .into_iter()
+            .filter_map(file_index)
+            .collect();
+        if visible.is_empty() {
             return;
         }
-        let next = apply_delta(self.active_file_idx, delta, self.diffs.len());
-        if self.diffs[next].muted {
-            self.show_muted = true;
+
+        let next = if let Some(pos) = visible.iter().position(|&idx| idx == self.active_file_idx) {
+            visible.get(apply_delta(pos, delta, visible.len())).copied()
+        } else {
+            // The active file can remain open when its folder is collapsed or
+            // a filter hides it. Use its unfiltered position as the anchor.
+            let ordered: Vec<_> = self
+                .build_rail_entries(true)
+                .into_iter()
+                .filter_map(file_index)
+                .collect();
+            let Some(pos) = ordered.iter().position(|&idx| idx == self.active_file_idx) else {
+                return;
+            };
+            let visible: BTreeSet<_> = visible.into_iter().collect();
+            if delta < 0 {
+                ordered[..pos]
+                    .iter()
+                    .rfind(|idx| visible.contains(idx))
+                    .copied()
+            } else {
+                ordered[pos + 1..]
+                    .iter()
+                    .find(|idx| visible.contains(idx))
+                    .copied()
+            }
+        };
+
+        if let Some(next) = next.filter(|&idx| idx != self.active_file_idx) {
+            self.select_file_by_idx(next);
+            self.sync_rail_to_active_file();
         }
-        self.select_file_by_idx(next);
-        self.sync_rail_to_active_file();
     }
 
     fn select_file_by_idx(&mut self, file_idx: usize) {
@@ -5134,6 +5191,7 @@ impl App {
             return;
         }
         self.active_file_idx = file_idx;
+        self.code_offset = 0;
         self.diff_cursor = 0;
         self.ensure_active_file_cached();
 
