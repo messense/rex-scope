@@ -1693,7 +1693,6 @@ mod tests {
             .trim()
             .to_string();
 
-        // Overwrite working tree after pinning v1.
         fs::write(repo_dir.join("a.rs"), "fn v2_dirty() {}\n").unwrap();
 
         let repo = RepoContext {

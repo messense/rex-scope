@@ -399,7 +399,6 @@ mod tests {
             .iter()
             .find(|(_, _, url)| url.as_ref() == "https://example.com/arch.png")
             .expect("arch image link indexed");
-        // Click region starts on the `[Image: Arch diagram]` badge itself (column 1 after left pad).
         assert!(arch_link.1.contains(&1), "badge should be clickable: {:?}", arch_link.1);
         assert!(
             layout

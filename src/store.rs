@@ -132,7 +132,6 @@ impl Store {
         self.root.join(repo_hash(repo_root))
     }
 
-    // Repository-local UI preferences, independent of review JSON and its watcher.
     pub(crate) fn display_prefs(&self, root: &str) -> DisplayPrefs {
         let dir = self.repo_dir(root);
         let prefs_path = dir.join(".display-prefs.json");

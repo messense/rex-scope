@@ -11,10 +11,8 @@ use unicode_width::UnicodeWidthStr;
 pub(super) const ENABLE_QUIET_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 pub(super) const DISABLE_QUIET_MOUSE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 
-/// Quiet Kitty graphics clear sequence emitted before alt-screen exit when Kitty was active.
-pub(super) const KITTY_CLEAR_ALL_SEQ: &str = "\x1b_Ga=d,d=a,q=2;\x1b\\";
+pub(super) const KITTY_CLEAR_ALL_SEQ: &str = "\x1b_Ga=d,d=A,q=2;\x1b\\";
 
-/// Reverse teardown sequence emitted by the panic hook before disabling raw mode.
 pub(super) const PANIC_RESTORE_SEQ: &str =
     "\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[0 q\x1b[?1049l\x1b[?25h";
 
@@ -26,11 +24,6 @@ pub(super) fn disable_quiet_mouse<W: Write>(writer: &mut W) -> io::Result<()> {
     writer.write_all(DISABLE_QUIET_MOUSE.as_bytes())
 }
 
-/// Sanitizes pasted text for single-line or multiline TUI inputs:
-/// - normalizes `\r\n` and `\r` to `\n`
-/// - expands `\t` to 4 spaces so `unicode-width` matches terminal cells
-/// - strips control characters other than `\n` (in multiline mode)
-/// - keeps only the first line in single-line mode without trimming leading/trailing spaces
 pub(super) fn clean_paste(raw: &str, multiline: bool) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let source = if multiline {
@@ -49,7 +42,6 @@ pub(super) fn clean_paste(raw: &str, multiline: bool) -> String {
     out
 }
 
-/// Returns `Some(ch)` when `key` represents plain character input (no `Ctrl`, `Alt`, or `Super`).
 pub(super) fn accepts_text_char(key: KeyEvent) -> Option<char> {
     match key.code {
         KeyCode::Char(c)
@@ -64,9 +56,6 @@ pub(super) fn accepts_text_char(key: KeyEvent) -> Option<char> {
     }
 }
 
-/// Slices `text` from the end on extended grapheme cluster boundaries so decomposed NFD strings
-/// (such as `e\u{0301}`) are never split between a base character and its combining marks.
-/// Returns the tail slice and its exact display cell width.
 pub(super) fn tail_graphemes(text: &str, max_cols: usize) -> (&str, u16) {
     if text.is_empty() || max_cols == 0 {
         return ("", 0);
@@ -92,7 +81,6 @@ pub(super) fn tail_graphemes(text: &str, max_cols: usize) -> (&str, u16) {
     (&text[start..], used.min(u16::MAX as usize) as u16)
 }
 
-/// Places the hardware terminal cursor only when `(x, y)` lies strictly inside `area`.
 pub(super) fn set_hardware_cursor(frame: &mut Frame<'_>, area: Rect, x: u16, y: u16) {
     if area.width > 0
         && area.height > 0

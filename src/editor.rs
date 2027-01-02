@@ -821,7 +821,6 @@ mod tests {
             "{miss_out:?}"
         );
 
-        // 4. Zero-exit command without file changes completes cleanly.
         let noop_ed = bin_dir.join("noop-wrapper");
         fs::write(&noop_ed, "#!/bin/sh\nexit 0\n").unwrap();
         let mut p3 = fs::metadata(&noop_ed).unwrap().permissions();
@@ -903,7 +902,6 @@ mod tests {
         .to_string();
         assert!(err.contains("outside repository root"), "{err}");
 
-        // A symlink staying inside the repository root remains allowed.
         let inside = repo.join("src/real.rs");
         fs::write(&inside, "fn ok() {}\n").unwrap();
         let inside_link = repo.join("src/alias.rs");

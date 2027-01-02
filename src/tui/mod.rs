@@ -683,8 +683,6 @@ pub(crate) enum ResolvedMarkdownImage {
     },
 }
 
-/// Lexically normalizes a repo-relative target against `base_dir`, rejecting absolute paths,
-/// Windows drive prefixes, and any `..` traversal escaping above repository root.
 pub(crate) fn normalize_repo_rel_path(base_dir: &str, target: &str) -> Option<String> {
     use std::path::{Component, Path};
 
@@ -1707,8 +1705,6 @@ impl App {
         Ok(Some((placement, summary.changed_pixels, summary.total_pixels)))
     }
 
-    /// Reads a repo-local Markdown image safely (rejecting symlink escapes on live scopes)
-    /// with per-`(scope, active_ref, rel_path)` caching on `App`.
     pub(crate) fn resolve_markdown_image(
         &self,
         base_doc_path: Option<&str>,
@@ -1883,8 +1879,6 @@ impl App {
         ResolvedMarkdownImage::Unavailable
     }
 
-    /// Rasterizes and stages an inline ```` ```svg ```` fenced block for Markdown preview when
-    /// `svg-preview` is compiled and Kitty graphics is supported.
     pub(crate) fn prepare_markdown_svg_fence(
         &self,
         svg_source: &str,
@@ -3617,7 +3611,6 @@ impl App {
             return;
         }
 
-        // Scroll expanded Agent Review Brief with Ctrl+Up/Down, Ctrl+K/J, or Alt+Up/Down without losing code focus.
         if self.brief_expanded
             && self.state.brief.is_some()
             && (key.modifiers.contains(KeyModifiers::CONTROL)
@@ -9216,6 +9209,14 @@ struct LoopSyncState {
     last_viewer_file: Option<String>,
 }
 
+impl LoopSyncState {
+    fn invalidate_titles(&mut self) {
+        self.last_outer_title.clear();
+        self.last_tab_title.clear();
+        self.last_osc7501.clear();
+    }
+}
+
 fn run_editor_request(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -9237,7 +9238,6 @@ fn run_editor_request(
                 );
                 editor::execute_editor_launch(&req)
             };
-            // Drain stale TTY input events queued while the external editor owned the terminal.
             while event::poll(Duration::ZERO).unwrap_or(false) {
                 let _ = event::read();
             }
@@ -9246,10 +9246,7 @@ fn run_editor_request(
             if let Ok((cols, _)) = crossterm::terminal::size() {
                 app.on_resize(cols);
             }
-            // Force outer titles & OSC 7501 re-emission in case the editor overwrote terminal title.
-            sync.last_outer_title.clear();
-            sync.last_tab_title.clear();
-            sync.last_osc7501.clear();
+            sync.invalidate_titles();
             if let Some(rx) = watcher_rx {
                 while rx.try_recv().is_ok() {}
             }
@@ -9519,9 +9516,7 @@ pub fn run_tui(
                         KITTY_ACTIVE_FOR_PANIC
                             .store(app.kitty.is_supported(), Ordering::SeqCst);
                         watcher = start_fs_watcher(&app.repo, state_dir.as_deref());
-                        sync.last_outer_title.clear();
-                        sync.last_tab_title.clear();
-                        sync.last_osc7501.clear();
+                        sync.invalidate_titles();
                         sync.last_viewer_file = None;
                         sync.last_resume_file = None;
                     }

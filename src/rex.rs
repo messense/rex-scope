@@ -1845,7 +1845,6 @@ mod tests {
 
         let gui_bin = gui_dir.join("Rex");
         make_exec(&gui_bin);
-        // Also ensure lowercase `rex` inside `Rex.app/Contents/MacOS` is rejected on case-sensitive FS.
         let gui_lower = gui_dir.join("rex");
         if !gui_lower.exists() {
             make_exec(&gui_lower);
@@ -1855,14 +1854,12 @@ mod tests {
         let server_bin = server_dir.join("rex");
         make_exec(&server_bin);
 
-        // `Rex.app/Contents/MacOS` alone or via symlink must be rejected.
         assert_eq!(resolve_rex_binary(Some(gui_dir.as_os_str()), None), None);
         assert_eq!(
             resolve_rex_binary(Some(symlink_dir.as_os_str()), None),
             None
         );
 
-        // `Rex Server.app/Contents/MacOS/rex` must be accepted even when `Rex.app` comes first in PATH.
         let joined_path = env::join_paths([&gui_dir, &symlink_dir, &server_dir]).unwrap();
         assert_eq!(
             resolve_rex_binary(None, Some(joined_path.as_os_str())),

@@ -689,9 +689,9 @@ pub fn encode_delete_slot(slot: ImageSlotId, out: &mut Vec<u8>) {
     let _ = write!(out, "\x1b_Ga=d,d=I,i={},q=2;\x1b\\", slot.get());
 }
 
-/// Encodes a quiet (`q=2`) Kitty command to delete all active placements on screen.
+/// Encodes a quiet (`q=2`) Kitty command to delete all active placements and free stored image data.
 pub fn encode_delete_all(out: &mut Vec<u8>) {
-    out.extend_from_slice(b"\x1b_Ga=d,d=a,q=2;\x1b\\");
+    out.extend_from_slice(b"\x1b_Ga=d,d=A,q=2;\x1b\\");
 }
 
 /// Display-sized PNG ready for Kitty `f=100` virtual placement transmission.
@@ -1365,7 +1365,6 @@ impl KittySession {
         false
     }
 
-    /// Evicts all cached slots and queues `a=d,d=a,q=2` so terminal memory is freed.
     pub fn evict_all(&self) {
         let mut inner = self.inner.borrow_mut();
         let should_clear = inner.supported || inner.entries.values().any(|e| e.uploaded);
@@ -1377,7 +1376,7 @@ impl KittySession {
         }
     }
 
-    /// Writes `a=d,d=a,q=2` directly to `out` before `$EDITOR` suspend or TUI exit and marks
+    /// Writes `a=d,d=A,q=2` directly to `out` before `$EDITOR` suspend or TUI exit and marks
     /// cached slots unuploaded so the next redraw automatically re-transmits active images.
     pub fn suspend_cleanup(&self, out: &mut impl Write) -> io::Result<()> {
         let mut inner = self.inner.borrow_mut();
@@ -1504,19 +1503,16 @@ mod tests {
 
     #[test]
     fn probe_image_dimensions_parses_all_raster_headers() {
-        // PNG
         let png = minimal_png_header(1280, 720);
         assert_eq!(detect_image_format("shot.bin", &png), Some(ImageFormat::Png));
         assert_eq!(probe_image_dimensions(&png), Some((1280, 720)));
 
-        // GIF89a
         let mut gif = b"GIF89a".to_vec();
         gif.extend_from_slice(&320u16.to_le_bytes());
         gif.extend_from_slice(&200u16.to_le_bytes());
         assert_eq!(detect_image_format("anim.gif", &gif), Some(ImageFormat::Gif));
         assert_eq!(probe_image_dimensions(&gif), Some((320, 200)));
 
-        // WebP VP8 (lossy)
         let mut vp8 = Vec::new();
         vp8.extend_from_slice(b"RIFF\x20\x00\x00\x00WEBPVP8 \x14\x00\x00\x00");
         vp8.extend_from_slice(&[0, 0, 0, 0x9D, 0x01, 0x2A]);
@@ -1525,7 +1521,6 @@ mod tests {
         assert_eq!(detect_image_format("a.webp", &vp8), Some(ImageFormat::Webp));
         assert_eq!(probe_image_dimensions(&vp8), Some((640, 480)));
 
-        // WebP VP8L (lossless)
         let mut vp8l = Vec::new();
         vp8l.extend_from_slice(b"RIFF\x14\x00\x00\x00WEBPVP8L\x08\x00\x00\x00");
         vp8l.push(0x2F);
@@ -1533,7 +1528,6 @@ mod tests {
         vp8l.extend_from_slice(&bits.to_le_bytes());
         assert_eq!(probe_image_dimensions(&vp8l), Some((512, 256)));
 
-        // WebP VP8X (extended)
         let mut vp8x = Vec::new();
         vp8x.extend_from_slice(b"RIFF\x1E\x00\x00\x00WEBPVP8X\x0A\x00\x00\x00");
         vp8x.extend_from_slice(&[0, 0, 0, 0]);
@@ -1549,7 +1543,6 @@ mod tests {
         ]);
         assert_eq!(probe_image_dimensions(&vp8x), Some((1920, 1080)));
 
-        // BMP (BITMAPINFOHEADER with negative top-down height)
         let mut bmp = vec![0u8; 26];
         bmp[0..2].copy_from_slice(b"BM");
         bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
@@ -1558,27 +1551,25 @@ mod tests {
         assert_eq!(detect_image_format("x.bmp", &bmp), Some(ImageFormat::Bmp));
         assert_eq!(probe_image_dimensions(&bmp), Some((800, 600)));
 
-        // ICO (picks largest entry, 0 => 256)
         let mut ico = vec![0u8; 6 + 32];
         ico[0..4].copy_from_slice(&[0, 0, 1, 0]);
         ico[4..6].copy_from_slice(&2u16.to_le_bytes());
         ico[6] = 32;
         ico[7] = 32;
-        ico[22] = 0; // 256
-        ico[23] = 0; // 256
+        ico[22] = 0;
+        ico[23] = 0;
         assert_eq!(detect_image_format("app.ico", &ico), Some(ImageFormat::Ico));
         assert_eq!(probe_image_dimensions(&ico), Some((256, 256)));
 
-        // JPEG (APP0 + SOF0)
         let jpeg = vec![
-            0xFF, 0xD8, // SOI
-            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0 (len 4)
-            0xFF, 0xC0, 0x00, 0x0B, // SOF0 (len 11)
-            0x08, // precision
-            0x02, 0xD0, // height = 720
-            0x05, 0x00, // width = 1280
-            0x03, 0x00, 0x00, 0x00, // components placeholder
-            0xFF, 0xD9, // EOI
+            0xFF, 0xD8,
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+            0xFF, 0xC0, 0x00, 0x0B,
+            0x08,
+            0x02, 0xD0,
+            0x05, 0x00,
+            0x03, 0x00, 0x00, 0x00,
+            0xFF, 0xD9,
         ];
         assert_eq!(
             detect_image_format("photo.jpg", &jpeg),
@@ -1586,7 +1577,6 @@ mod tests {
         );
         assert_eq!(probe_image_dimensions(&jpeg), Some((1280, 720)));
 
-        // SVG detection
         let svg = b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
         assert_eq!(detect_image_format("icon.svg", svg), Some(ImageFormat::Svg));
         assert!(!ImageFormat::Svg.is_raster());
@@ -1597,15 +1587,12 @@ mod tests {
         let desktop = CellPixelSize::new(8, 16).unwrap();
         let ipad = CellPixelSize::new(16, 30).unwrap();
 
-        // 4:3 image (1600x1200)
         assert_eq!(fit_image_cells(1600, 1200, 40, 20, desktop), (40, 15));
         assert_eq!(fit_image_cells(1600, 1200, 40, 20, ipad), (40, 16));
 
-        // Never upscales a tiny 16x16 icon
         assert_eq!(fit_image_cells(16, 16, 40, 20, desktop), (2, 1));
         assert_eq!(fit_image_cells(16, 16, 40, 20, ipad), (1, 1));
 
-        // Capped at Kitty's 297 diacritic limit
         let (cols, rows) = fit_image_cells(10_000, 10_000, 400, 400, desktop);
         assert!(cols <= MAX_PLACEHOLDER_DIM);
         assert!(rows <= MAX_PLACEHOLDER_DIM);
@@ -1614,7 +1601,7 @@ mod tests {
     #[test]
     fn encode_virtual_png_placement_chunks_at_4096_bytes_with_q2_and_u1() {
         let slot = ImageSlotId::new(42).unwrap();
-        let payload = vec![0xABu8; 7000]; // base64 length = 9336 => 3 chunks (4096, 4096, 1144)
+        let payload = vec![0xABu8; 7000];
         let mut wire = Vec::new();
         encode_virtual_png_placement(slot, &payload, 30, 12, &mut wire);
 
@@ -1681,22 +1668,19 @@ mod tests {
         let p2 = session.prepare_image(&png2, 10, 10).unwrap().unwrap();
         let _ = session.take_pending_writes();
 
-        // Touch p1 so p2 becomes least-recently-used.
         let p1_again = session.prepare_image(&png1, 10, 10).unwrap().unwrap();
         assert_eq!(p1_again.slot, p1.slot);
         assert!(!session.has_pending_writes());
 
-        // Inserting p3 should evict p2 and queue a=d,d=I for p2.slot.
         let _p3 = session.prepare_image(&png3, 10, 10).unwrap().unwrap();
         assert_eq!(session.cached_slot_count(), 2);
         let wire = String::from_utf8(session.take_pending_writes()).unwrap();
         let expected_delete = format!("\x1b_Ga=d,d=I,i={},q=2;\x1b\\", p2.slot.get());
         assert!(wire.contains(&expected_delete), "missing eviction delete: {wire}");
 
-        // Suspend cleanup emits a=d,d=a,q=2 and marks cached slots for automatic re-upload.
         let mut out = Vec::new();
         session.suspend_cleanup(&mut out).unwrap();
-        assert_eq!(out, b"\x1b_Ga=d,d=a,q=2;\x1b\\");
+        assert_eq!(out, b"\x1b_Ga=d,d=A,q=2;\x1b\\");
         assert_eq!(session.cached_slot_count(), 2);
 
         let p1_after_resume = session.prepare_image(&png1, 10, 10).unwrap().unwrap();
@@ -1707,13 +1691,12 @@ mod tests {
             "expected automatic re-upload after suspend: {reupload}"
         );
 
-        // Changing cell pixel size invalidates cached placements and clears screen slots.
         session.set_cell_pixel_size(CellPixelSize::new(16, 30).unwrap());
         assert_eq!(session.cached_slot_count(), 0);
         assert_eq!(session.cached_bytes(), 0);
         let mut flushed = Vec::new();
         session.flush_to(&mut flushed).unwrap();
-        assert_eq!(flushed, b"\x1b_Ga=d,d=a,q=2;\x1b\\");
+        assert_eq!(flushed, b"\x1b_Ga=d,d=A,q=2;\x1b\\");
         assert!(!session.has_pending_writes());
     }
 
@@ -1724,7 +1707,6 @@ mod tests {
         assert_eq!(disabled.prepare_image(&png, 10, 10).unwrap(), None);
         assert!(!disabled.has_pending_writes());
 
-        // Small PNG within bounds passes through verbatim without re-encoding.
         let passthrough =
             prepare_display_png(&png, 10, 10, CellPixelSize::new(8, 16).unwrap()).unwrap();
         assert_eq!(passthrough.png_bytes, png);
@@ -1733,7 +1715,6 @@ mod tests {
             (16, 16)
         );
 
-        // Tight byte budget evicts older slots when total cached bytes exceed limit.
         let session = KittySession::with_limits(
             true,
             CellPixelSize::new(8, 16).unwrap(),
@@ -1769,7 +1750,6 @@ mod tests {
             Some((prepared.encoded_width, prepared.encoded_height))
         );
 
-        // Pixel diff between two 20x10 PNGs differing in a 5x4 block (20 changed pixels).
         let old_png = make_solid_png(20, 10, [10, 20, 30, 255]);
         let mut new_rgba = image::RgbaImage::from_pixel(20, 10, image::Rgba([10, 20, 30, 255]));
         for y in 2..6 {
@@ -1790,7 +1770,6 @@ mod tests {
         assert!((diff.changed_percent() - 10.0).abs() < 1e-6);
         assert_eq!(probe_image_dimensions(&diff.png_bytes), Some((20, 10)));
 
-        // Dimension mismatch marks out-of-bounds area as changed.
         let taller = make_solid_png(20, 15, [10, 20, 30, 255]);
         let mismatch = build_pixel_diff_png(&old_png, &taller, (200, 200)).expect("mismatch diff");
         assert_eq!((mismatch.width, mismatch.height), (20, 15));

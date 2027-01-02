@@ -99,7 +99,6 @@ struct RawSymbol {
 /// Extracts a Tree-sitter (or Markdown heading) symbol tree from `content` and maps
 /// diff `hunks` onto each symbol to compute `change`, `added`, `deleted`, and `span_hash`.
 pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<SymbolNode> {
-    // Avoid indexing every package in generated JSON/YAML lockfiles or oversized files.
     if content.is_empty()
         || content.len() > crate::highlight::MAX_HIGHLIGHT_FILE_BYTES
         || Path::new(path)

@@ -790,8 +790,14 @@ fn draw_file_rail(
                     stat_parts.push((format!("-{deleted}"), Style::default().fg(t.deleted_fg)));
                 }
 
-                // Prefix: " {indent}{caret} {rev_icon} "
-                let prefix_w = 1 + indent.width() + 1 + 1 + 1 + 1;
+                let prefix_spans = vec![
+                    Span::raw(format!(" {indent}")),
+                    Span::styled(caret, Style::default().fg(t.accent)),
+                    Span::raw(" "),
+                    Span::styled(rev_icon, rev_style),
+                    Span::raw(" "),
+                ];
+                let prefix_w: usize = prefix_spans.iter().map(Span::width).sum();
                 if !stat_parts.is_empty()
                     && prefix_w + label.width() + stat_parts_width(&stat_parts) + 2 > total_w
                 {
@@ -806,20 +812,14 @@ fn draw_file_rail(
                 let used = prefix_w + display_label.width() + right_len + 1;
                 let pad = total_w.saturating_sub(used).max(min_gap);
 
-                let mut spans = vec![
-                    Span::raw(format!(" {indent}")),
-                    Span::styled(caret, Style::default().fg(t.accent)),
-                    Span::raw(" "),
-                    Span::styled(rev_icon, rev_style),
-                    Span::raw(" "),
-                    Span::styled(
-                        display_label,
-                        Style::default()
-                            .fg(t.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" ".repeat(pad)),
-                ];
+                let mut spans = prefix_spans;
+                spans.push(Span::styled(
+                    display_label,
+                    Style::default()
+                        .fg(t.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::raw(" ".repeat(pad)));
                 push_stat_spans(&mut spans, stat_parts);
                 spans.push(Span::raw(" "));
                 items.push(ListItem::new(Line::from(spans)).style(row_style));
@@ -871,7 +871,6 @@ fn draw_file_rail(
                 let focus_prefix_w = if is_focus { 2 } else { 0 };
                 let indent_w = indent.width();
                 let prefix_w = 5 + indent_w + focus_prefix_w;
-                // Drop +/- stats before truncating filenames, then drop [repo], keeping [NT] unless total_w < 14.
                 if !stat_parts.is_empty()
                     && prefix_w + name.width() + stat_parts_width(&stat_parts) + 2 > total_w
                 {
@@ -1001,7 +1000,6 @@ fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16
     }
 }
 
-/// Parsed Markdown image reference `![alt](target)` (with optional `"title"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MarkdownImageRef<'a> {
     pub(crate) alt: &'a str,
@@ -1022,14 +1020,12 @@ pub(crate) fn is_remote_or_external_image_target(target: &str) -> bool {
         || lower.starts_with("data:")
 }
 
-/// Parses `![alt](target)` or `![alt](target "title")` starting at byte index `start`.
 pub(crate) fn parse_markdown_image_at(text: &str, start: usize) -> Option<MarkdownImageRef<'_>> {
     let bytes = text.as_bytes();
     if start + 4 >= bytes.len() || bytes[start] != b'!' || bytes[start + 1] != b'[' {
         return None;
     }
 
-    // Scan alt text up to unescaped `](` on the same line.
     let mut i = start + 2;
     let mut bracket_depth = 0usize;
     let mut alt_end = None;
@@ -1066,7 +1062,6 @@ pub(crate) fn parse_markdown_image_at(text: &str, start: usize) -> Option<Markdo
         return None;
     }
 
-    // Parse destination: either `<...>` or bare destination with balanced parentheses.
     let (target_start, target_end) = if bytes[pos] == b'<' {
         pos += 1;
         let t_start = pos;
@@ -1108,7 +1103,6 @@ pub(crate) fn parse_markdown_image_at(text: &str, start: usize) -> Option<Markdo
         pos += 1;
     }
 
-    // Optional quoted title (`"..."` or `'...'`).
     if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
         let quote = bytes[pos];
         pos += 1;
@@ -1142,7 +1136,6 @@ pub(crate) fn parse_markdown_image_at(text: &str, start: usize) -> Option<Markdo
     })
 }
 
-/// Parses a standalone Markdown image line (`![alt](target)` with optional `"title"`).
 pub(crate) fn parse_standalone_markdown_image(trimmed_line: &str) -> Option<MarkdownImageRef<'_>> {
     let img = parse_markdown_image_at(trimmed_line, 0)?;
     if trimmed_line[img.end..].trim().is_empty() {
@@ -1152,8 +1145,6 @@ pub(crate) fn parse_standalone_markdown_image(trimmed_line: &str) -> Option<Mark
     }
 }
 
-/// Parses inline Markdown constructs (`**bold**`, `__bold__`, `*italic*`, `` `code` ``,
-/// `![alt](target)`, `[label](url)`) into styled Ratatui spans without leaving raw syntax delimiters.
 pub(crate) fn parse_inline_markdown(
     text: &str,
     base: Style,
@@ -1172,7 +1163,6 @@ pub(crate) fn parse_inline_markdown(
     };
 
     while i < len {
-        // Escaped punctuation (`\*`, `` \` ``, `\[`, `\!`)
         if bytes[i] == b'\\'
             && i + 1 < len
             && matches!(bytes[i + 1], b'*' | b'_' | b'`' | b'[' | b']' | b'\\' | b'!')
@@ -1200,7 +1190,6 @@ pub(crate) fn parse_inline_markdown(
             continue;
         }
 
-        // Markdown image: ![alt](target) — parsed before [label](url) so `!` never leaks.
         if bytes[i] == b'!'
             && let Some(img) = parse_markdown_image_at(text, i)
         {
@@ -1398,8 +1387,6 @@ fn wrap_styled_spans(
     lines.into_iter().map(Line::from).collect()
 }
 
-/// Optional repository and Kitty context enabling inline local images and ```` ```svg ````
-/// raster previews inside Markdown preview and Walkthrough Briefs.
 pub(super) struct MarkdownRenderContext<'a> {
     pub(super) app: &'a App,
     pub(super) base_doc_path: Option<&'a str>,
@@ -1626,7 +1613,6 @@ pub(super) fn markdown_rows_with_context<'a>(
             continue;
         }
 
-        // Standalone repo-local image: `![alt](rel/path)` (excluding http/https/mailto/data).
         if let Some(c) = ctx
             && let Some(img) = parse_standalone_markdown_image(trimmed)
             && !is_remote_or_external_image_target(img.target)
@@ -2969,7 +2955,6 @@ fn build_binary_image_card(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut pills: Vec<ImageModePill> = Vec::new();
 
-    // Header row: format badge + status + clickable mode pills when both versions exist.
     let badge = format!(" {} · {}", meta.format.label(), binary_image_status_label(meta));
     let badge_w = badge.width();
     let mut header_spans = vec![Span::styled(
@@ -3009,7 +2994,6 @@ fn build_binary_image_card(
         lines.push(Line::from(header_spans));
     }
 
-    // Metadata rows: Before / After pixel dimensions, human byte sizes, and signed delta.
     let meta_style = Style::default().fg(t.text_dim);
     match (meta.old_len, meta.new_len) {
         (Some(old_len), Some(new_len)) => {
@@ -9283,8 +9267,6 @@ mod tests {
             Some("block:pane-A"),
             "live process must always target its own REX_BLOCK, never a stale disk block_id"
         );
-        // When $REX_BLOCK is unset (current_block is None), persisted state.rex.review_block_id
-        // must NEVER be targeted for live outer titles or VT palette RPCs.
         let prev_rex = app.rex.take();
         app.rex = Some(crate::rex::RexClient {
             rex_bin: std::path::PathBuf::from("rex"),
@@ -10792,7 +10774,6 @@ EOF\n",
         app.state.threads[0].anchor.file = "src/tui/actions.rs".into();
         app.refresh_natural_rail_width();
 
-        // At 103x57, rail opens automatically and fits every filename and folder without .min(8) truncation.
         app.on_resize(103);
         let wide_ipad = render_to_string(&app, 103, 57);
         for name in [
@@ -10812,7 +10793,6 @@ EOF\n",
         let rail_103 = app.hit_map.borrow().rail_area.unwrap();
         assert!((25..=37).contains(&rail_103.width), "unexpected 103 rail width: {}", rail_103.width);
 
-        // At 83x57 iPad split with [Files z] toggled open, rail sizes within 24..=32 leaving >= 51 cols for diff.
         app.on_resize(83);
         assert!(!app.is_rail_visible(83));
         app.toggle_rail();
@@ -10835,14 +10815,12 @@ EOF\n",
             );
         }
 
-        // Narrow rail header exposes a clickable `[×]` close control matching exact rendered cells.
         let close_rect = find_hit_rect(&app, |t| matches!(t, ClickTarget::ToggleRail));
         assert_eq!(close_rect.y, rail_83.y);
         assert!(narrow_ipad.contains("[×]"), "expected [×] close button on narrow rail:\n{narrow_ipad}");
         app.handle_mouse(click_left(close_rect.x, close_rect.y));
         assert!(!app.is_rail_visible(83));
 
-        // All Files [4] truncates overly long names cleanly leaving 1-column margin before `│`.
         fs::create_dir_all(tmp.path().join("very/deep")).unwrap();
         fs::write(
             tmp.path().join("very/deep/extremely_long_filename_that_exceeds_narrow_rail.rs"),
@@ -10864,7 +10842,6 @@ EOF\n",
         );
         app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
 
-        // Manual rail width via `>` persists in repo DisplayPrefs, restores on relaunch, and resets on `g~`.
         app.on_resize(130);
         app.rail_override = None;
         let store = app.store.clone().unwrap();
@@ -10887,7 +10864,6 @@ EOF\n",
         }
         assert_eq!(store.display_prefs(&app.state.repo_root).rail_width, None);
 
-        // --no-persist (store == None) never writes DisplayPrefs.
         app.store = None;
         app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE));
         assert_eq!(store.display_prefs(&app.state.repo_root).rail_width, None);
@@ -10903,7 +10879,6 @@ EOF\n",
         app.focus = Focus::FileRail;
         render_to_string(&app, 130, 36);
 
-        // Single tap on a non-active file immediately selects it and moves focus to Main.
         let other_rect = find_hit_rect(&app, |t| {
             matches!(t, ClickTarget::RailFileSelect { file_idx, .. } if *file_idx == second_idx)
         });
@@ -10911,8 +10886,6 @@ EOF\n",
         assert_eq!(app.active_file_idx, second_idx);
         assert_eq!(app.focus, Focus::Main);
 
-        // Tap (Down + Up without horizontal movement) inside the 3-col drag strip at `rail.right() - 2`
-        // dispatches the underlying file click without resizing the rail.
         render_to_string(&app, 130, 36);
         let rail = app.hit_map.borrow().rail_area.unwrap();
         let first_rect = find_hit_rect(&app, |t| {
@@ -10924,7 +10897,6 @@ EOF\n",
         assert_eq!(app.focus, Focus::Main);
         assert_eq!(app.display.rail_width(130), rail.width);
 
-        // Horizontal drag starting from 1 col left (`rail.right() - 2`) and 1 col right (`rail.right()`) resizes.
         for (start_col, target_col, expected_w) in [
             (rail.right() - 2, 39, 40),
             (40, 34, 35),
@@ -10992,7 +10964,6 @@ EOF\n",
         let mut app = App::new(repo, store, state, diffs, None, 103, &LaunchOptions::default());
         assert_eq!(app.active_symbol().map(|s| s.name.as_str()), Some("alpha"));
 
-        // Switch commit via reload_all to commit where `mod notes;` is unchanged (symbols[0]) and `Commands` is changed.
         app.state.commit_ref = Some(commits[0].sha.clone());
         app.reload_all(false);
         assert_eq!(
@@ -11010,11 +10981,9 @@ EOF\n",
             "Preview must never point at hidden unchanged `mod notes;`:\n{screen}"
         );
 
-        // Even if symbol_index were stale, active_symbol() in SymbolTree derives from symbol_row_cursor.
         app.symbol_index = 0;
         assert_eq!(app.active_symbol().map(|s| s.name.as_str()), Some("Commands"));
 
-        // EmptyNotice wraps cleanly on narrow panes without mid-letter clipping like `"3 for F"`.
         app.diffs[0].hunks.clear();
         app.view_mode = ViewMode::SymbolDiff;
         let narrow = render_to_string(&app, 48, 24);
@@ -11032,7 +11001,6 @@ EOF\n",
     #[test]
     fn split_pure_added_cursor_reflow_selection_clear_narrow_full_diff_and_quiet_toggles() {
         let (_tmp, mut app) = sample_app_with_source_file(140);
-        // Make hunk pure-added lines so SplitRow::Pair has left: None, right: Some(_).
         app.diffs[0].hunks[0].lines = vec![
             DiffLine {
                 kind: DiffLineKind::Add,
@@ -11062,7 +11030,6 @@ EOF\n",
             "pure-added Split row must render ▸ cursor on right half:\n{split_single}"
         );
 
-        // Multi-line range selection over pure-added Split rows renders ┃ on right half.
         app.selection_anchor = Some(first_add_row);
         app.diff_cursor = first_add_row + 1;
         let split_range = render_to_string(&app, 140, 28);
@@ -11072,12 +11039,10 @@ EOF\n",
             "pure-added Split range must render ┃ on right half:\n{split_range}"
         );
 
-        // Automatic Split->Unified reflow in on_resize clears selection_anchor.
         app.on_resize(80);
         assert_eq!(app.effective_diff_layout(80), DiffLayout::Unified);
         assert!(app.selection_anchor.is_none());
 
-        // Automatic Split->Unified reflow in change_rail (via resize_rail) also clears selection_anchor.
         app.on_resize(140);
         assert_eq!(app.effective_diff_layout(140), DiffLayout::Split);
         app.selection_anchor = Some(first_add_row);
@@ -11085,7 +11050,6 @@ EOF\n",
         assert_eq!(app.effective_diff_layout(140), DiffLayout::Unified);
         assert!(app.selection_anchor.is_none());
 
-        // Narrow `[` / `]` stepping preserves FullFileDiff instead of resetting to SymbolTree.
         let mut second = app.diffs[0].clone();
         second.path = "src/second.rs".into();
         let second_idx = app.diffs.len();
@@ -11100,7 +11064,6 @@ EOF\n",
         assert_eq!(app.active_file_idx, 0);
         assert_eq!(app.view_mode, ViewMode::FullFileDiff);
 
-        // Persistent state toggles do not spam transient footer status text.
         app.state.agent_notes.push(crate::model::AgentNote {
             id: "N1".into(),
             anchor: app.state.threads[0].anchor.clone(),
@@ -11149,12 +11112,10 @@ EOF\n",
 
         assert!(!app.has_active_text_input());
 
-        // 1. InlineComposer with wide CJK and pasted tab expanded to 4 spaces.
         app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
         assert!(app.has_active_text_input());
         app.handle_paste("界\t端".into());
         assert_eq!(app.composer.as_ref().unwrap().body, "界    端");
-        // Reject ALT and SUPER chars in composer.
         app.handle_key(key(KeyCode::Char('x'), KeyModifiers::ALT));
         app.handle_key(key(KeyCode::Char('v'), KeyModifiers::SUPER));
         assert_eq!(app.composer.as_ref().unwrap().body, "界    端");
@@ -11164,7 +11125,6 @@ EOF\n",
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.has_active_text_input());
 
-        // 2. Footer path filter (nav.draft) with NFD combining mark.
         app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
         assert!(app.has_active_text_input());
@@ -11173,7 +11133,6 @@ EOF\n",
         assert_eq!(pos.y, 29);
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
-        // 3. Footer :line (goto_line) rejects modified digits and places hardware cursor.
         app.handle_key(key(KeyCode::Char(':'), KeyModifiers::NONE));
         assert!(app.has_active_text_input());
         app.handle_key(key(KeyCode::Char('4'), KeyModifiers::NONE));
@@ -11184,7 +11143,6 @@ EOF\n",
         assert_eq!(pos.y, 29);
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
-        // 4. QuickSearch (Files, Content, Find) + Ctrl+R / Ctrl+D toggles.
         app.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert!(app.has_active_text_input());
         app.handle_paste("e\u{0301}abc".into());
@@ -11210,7 +11168,6 @@ EOF\n",
         assert!(crate::tui::rect_contains(modal, pos_find.x, pos_find.y));
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
-        // 5. BranchPicker.
         app.overlay = Overlay::BranchPicker {
             selected: 0,
             filter: "main\u{0301}".into(),
@@ -11222,7 +11179,6 @@ EOF\n",
         assert!(crate::tui::rect_contains(modal, pos.x, pos.y));
         app.overlay = Overlay::None;
 
-        // 6. CommitPicker.
         app.overlay = Overlay::CommitPicker {
             selected: 0,
             filter: "abc".into(),
@@ -11235,7 +11191,6 @@ EOF\n",
         assert!(crate::tui::rect_contains(modal, pos.x, pos.y));
         app.overlay = Overlay::None;
 
-        // 7. RepoSearch + Ctrl+R case toggle.
         app.handle_key(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
         assert!(app.has_active_text_input());
         app.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
@@ -11246,7 +11201,6 @@ EOF\n",
         assert!(crate::tui::rect_contains(modal, pos.x, pos.y));
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
-        // 8. Preview overall-note editor: 4 rows reserved, trailing spaces preserved, real cursor.
         app.overlay = Overlay::Preview {
             scroll: 0,
             edit: Some("hello   ".into()),
@@ -11263,7 +11217,6 @@ EOF\n",
         assert!(screen.contains("hello   "));
         assert!(crate::tui::rect_contains(modal, pos.x, pos.y));
         assert_eq!(modal.y, 30 / 6);
-        // Push cursor to exact right edge of inner body width -> wraps to next row cleanly.
         let inner_w = popup::Popup::picker(Rect::new(0, 0, 100, 30), 96).capacity().width as usize;
         app.overlay = Overlay::Preview {
             scroll: 0,
@@ -11273,7 +11226,6 @@ EOF\n",
         assert!(wrapped_pos.y > pos.y && wrapped_pos.x < modal.right());
         app.overlay = Overlay::None;
 
-        // 9. PR lookup: preserves spaces on paste, rejects modified chars, top-anchored Popup::picker.
         app.overlay = Overlay::PullRequest;
         assert!(!app.has_active_text_input());
         let _ = render_to_string(&app, 100, 30);
@@ -11291,7 +11243,6 @@ EOF\n",
         assert!(crate::tui::rect_contains(pr_modal, pos.x, pos.y));
         app.overlay = Overlay::None;
 
-        // 10. Standalone workspace repo picker (draw_repo_picker_frame): <40x10 guard + Popup::picker + cursor.
         let discovered = [crate::vcs::DiscoveredRepo {
             name: "alpha".into(),
             rel_path: "alpha".into(),
@@ -11379,24 +11330,20 @@ EOF\n",
             assert!(saw_reversed, "{label}: expected Modifier::REVERSED selection");
         };
 
-        // Main screen with FileRail + Brief active step.
         let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
         assert_no_color_and_reversed(term.backend().buffer(), "Main + Brief");
 
-        // QuickSearch popup.
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         term.draw(|f| draw(f, &app)).unwrap();
         assert_no_color_and_reversed(term.backend().buffer(), "QuickSearch");
         app.overlay = Overlay::None;
 
-        // Preview popup.
         app.open_preview();
         term.draw(|f| draw(f, &app)).unwrap();
         assert_no_color_and_reversed(term.backend().buffer(), "Preview");
         app.overlay = Overlay::None;
 
-        // Markdown preview selected row.
         app.diffs[0].path = "README.md".into();
         app.file_lines_cache.insert(
             "README.md".into(),
@@ -11422,7 +11369,6 @@ EOF\n",
         });
         let scope_pill = find_hit_rect(&app, |t| matches!(t, ClickTarget::OpenScopeMenu));
 
-        // 1. goto_line blocks background rail & header clicks.
         app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
         let _ = render_to_string(&app, 120, 30);
         app.handle_mouse(click_left(rail_file1.x + 1, rail_file1.y));
@@ -11431,7 +11377,6 @@ EOF\n",
         assert_eq!(app.overlay, Overlay::None);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
-        // 2. RepoSearch clears underlying hit map & blocks click-through.
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
         let _ = render_to_string(&app, 120, 30);
         {
@@ -11445,7 +11390,6 @@ EOF\n",
         assert!(app.repo_search.is_none());
         assert_eq!(app.active_file_idx, 0);
 
-        // 3. Checkout picker clears underlying hit map & rejects modified keys.
         let wt_tmp = tempfile::tempdir().unwrap();
         let wt_root = wt_tmp.path().join("primary");
         std::fs::create_dir_all(&wt_root).unwrap();
@@ -11487,7 +11431,6 @@ EOF\n",
         wt_app.handle_mouse(click_left(0, 0));
         assert!(wt_app.checkout.is_none());
 
-        // 4. Overlay click arms gate on BOTH active variant AND modal_area bounds.
         app.overlay = Overlay::Help { scroll: 0 };
         let _ = render_to_string(&app, 120, 30);
         let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
@@ -11499,7 +11442,6 @@ EOF\n",
         assert!(matches!(app.overlay, Overlay::Help { .. }));
         app.overlay = Overlay::None;
 
-        // 5. Markdown preview title-row click keeps preview open and does not fall through.
         app.diffs[0].path = "README.md".into();
         app.file_lines_cache.insert(
             "README.md".into(),
@@ -11548,7 +11490,6 @@ EOF\n",
             .unwrap();
         let mut app = crate::tui::prepare_app(repo, Some(store), state, LaunchOptions::default()).unwrap();
 
-        // Ctrl+S sends composer without requiring Cmd/Ctrl+Enter.
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
         app.handle_paste("Check this".into());
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
@@ -11556,7 +11497,6 @@ EOF\n",
         assert_eq!(app.state.threads.len(), 1);
         assert!(matches!(app.overlay, Overlay::Preview { .. }));
 
-        // Preview stays top-anchored across expand/collapse.
         let _ = render_to_string(&app, 100, 30);
         let y_collapsed = app.hit_map.borrow().overlay_modal_area.unwrap().y;
         assert_eq!(y_collapsed, 30 / 6);
@@ -11566,7 +11506,6 @@ EOF\n",
         assert_eq!(y_expanded, y_collapsed);
         app.overlay = Overlay::None;
 
-        // Ctrl+Down / Ctrl+Up and Ctrl+J / Ctrl+K scroll expanded Brief without Alt.
         app.state.brief = Some(ReviewBrief {
             summary: (1..=30).map(|i| format!("Line {i} of brief")).collect::<Vec<_>>().join("\n"),
             steps: Vec::new(),
@@ -11589,8 +11528,6 @@ EOF\n",
         assert_eq!(app.brief_scroll, 0);
         app.brief_expanded = false;
 
-        // State-only reload preserves Markdown preview when file content is unchanged,
-        // and closes preview when file content changes on disk.
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         assert!(app.preview.is_some());
         app.store
@@ -11730,7 +11667,6 @@ EOF\n",
         app.select_file_by_idx(png_idx);
         app.focus = Focus::Main;
 
-        // 1. Wide (120x32) Compare mode renders side-by-side Before | After with U+10EEEE cells.
         let wide = render_to_string(&app, 120, 32);
         let wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
         let uploads = wire.matches("\x1b_Ga=T,U=1,t=d,f=100,").count();
@@ -11755,14 +11691,12 @@ EOF\n",
             "expected U+10EEEE placeholders on both sides of divider at 120x32:\n{wide}"
         );
 
-        // 2. Second cached redraw at identical geometry emits 0 wire bytes.
         let _ = render_to_string(&app, 120, 32);
         assert!(
             app.kitty.take_pending_writes().is_empty(),
             "cached redraw must transmit 0 new bytes"
         );
 
-        // 3. Narrow iPad split (83x57) with Retina cell metrics stacks Before above After.
         app.kitty
             .set_cell_pixel_size(crate::kitty::CellPixelSize::new(16, 30).unwrap());
         let _ = app.kitty.take_pending_writes();
@@ -11783,7 +11717,6 @@ EOF\n",
         assert!(narrow.contains(crate::kitty::PLACEHOLDER_CHAR));
         let _ = app.kitty.take_pending_writes();
 
-        // 4. Cycle m through PixelDiff -> After -> Before -> Compare.
         app.on_resize(120);
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         assert_eq!(app.image_diff_mode, crate::tui::ImageDiffViewMode::PixelDiff);
@@ -11795,7 +11728,6 @@ EOF\n",
         assert!(pdiff.contains(crate::kitty::PLACEHOLDER_CHAR));
         let pdiff_wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
         assert!(pdiff_wire.contains("\x1b_Ga=T,U=1,t=d,f=100,"));
-        // Cached PixelDiff redraw transmits 0 bytes.
         let _ = render_to_string(&app, 120, 32);
         assert!(
             app.kitty.take_pending_writes().is_empty(),
@@ -11816,7 +11748,6 @@ EOF\n",
         assert!(before_view.contains(crate::kitty::PLACEHOLDER_CHAR));
         let _ = app.kitty.take_pending_writes();
 
-        // Clicking [Pixel Diff] pill jumps directly back to PixelDiff.
         let pill_rect = find_hit_rect(&app, |t| {
             matches!(
                 t,
@@ -11850,7 +11781,6 @@ EOF\n",
         let mut app = App::new(repo, store, state, diffs, None, 100, &LaunchOptions::default());
         assert!(!app.kitty.is_supported());
 
-        // Non-Kitty fallback renders exact dimensions, byte delta, viewer hint, and 0 Kitty bytes.
         let plain = render_to_string(&app, 100, 28);
         assert!(app.kitty.take_pending_writes().is_empty());
         assert!(!plain.contains(crate::kitty::PLACEHOLDER_CHAR));
@@ -11860,13 +11790,11 @@ EOF\n",
         assert!(plain.contains("+2.8 KiB"), "{plain}");
         assert!(plain.contains("Press o to open in Rex viewer"), "{plain}");
 
-        // Narrow 40x10 renders cleanly without clipping/panicking.
         app.on_resize(40);
         let tiny = render_to_string(&app, 40, 10);
         assert!(tiny.contains("PNG"), "{tiny}");
         assert!(app.kitty.take_pending_writes().is_empty());
 
-        // NO_COLOR=1 emits zero Kitty bytes, zero RGB colors, and uses REVERSED on active pill.
         app.on_resize(100);
         app.theme = crate::theme::Theme::no_color();
         app.kitty.set_supported(false);
@@ -11889,7 +11817,6 @@ EOF\n",
         }
         assert!(saw_reversed, "expected REVERSED modifier in NO_COLOR mode");
 
-        // Corrupted PNG with Kitty enabled falls back gracefully without panicking.
         fs::write(root.join("assets/icon.png"), b"\x89PNG\r\n\x1a\ncorrupt-payload").unwrap();
         app.kitty = crate::kitty::KittySession::new(
             true,
@@ -11915,7 +11842,6 @@ EOF\n",
         fs::write(root.join("assets/logo.png"), &logo_bytes).unwrap();
         git_commit_all(root, "initial");
 
-        // Modify only src_main.rs so assets/logo.png is an unchanged repo asset.
         fs::write(root.join("src_main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
 
         let repo = vcs::detect_repo(root).unwrap();
@@ -11930,7 +11856,6 @@ EOF\n",
             crate::kitty::CellPixelSize::new(8, 16).unwrap(),
         );
 
-        // Open unchanged PNG via open_repo_file (used by All Files [4] and Ctrl+P).
         app.open_repo_file("assets/logo.png", Some(1));
         assert_eq!(app.active_file().unwrap().path, "assets/logo.png");
         assert!(app.active_file().unwrap().binary);
@@ -11942,11 +11867,9 @@ EOF\n",
             app.status_message
         );
 
-        // Mark reviewed with Space.
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert!(app.is_file_reviewed(app.active_file().unwrap()));
 
-        // Create a file-level thread with `c` + text + Enter.
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
         assert!(app.composer.is_some());
         for ch in "Check logo padding".chars() {
@@ -11958,7 +11881,6 @@ EOF\n",
         assert_eq!(app.state.threads[0].anchor.kind, crate::model::AnchorKind::File);
         assert_eq!(app.state.threads[0].anchor.file, "assets/logo.png");
 
-        // Render and verify thread hit-rect Y matches the exact row displaying T1 in buffer.
         let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
         let thread_rect = find_hit_rect(&app, |t| {
@@ -12019,7 +11941,6 @@ EOF\n",
             .unwrap();
         app.select_file_by_idx(png_idx);
 
-        // Stage a Kitty image slot directly or via render so both feature matrices test eviction.
         let _ = render_to_string(&app, 120, 32);
         #[cfg(not(feature = "kitty-images"))]
         {
@@ -12030,16 +11951,14 @@ EOF\n",
         assert!(app.kitty.cached_slot_count() > 0);
         let _ = app.kitty.take_pending_writes();
 
-        // Switching away from the image file queues a=d,d=a,q=2 and clears cached slots.
         app.select_file_by_idx(rs_idx);
         assert_eq!(app.kitty.cached_slot_count(), 0);
         let switch_wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
         assert!(
-            switch_wire.contains("\x1b_Ga=d,d=a,q=2;\x1b\\"),
+            switch_wire.contains("\x1b_Ga=d,d=A,q=2;\x1b\\"),
             "expected Kitty delete-all on file switch, got: {switch_wire:?}"
         );
 
-        // Suspend/teardown emits a=d,d=a,q=2 strictly before LeaveAlternateScreen (\x1b[?1049l).
         app.select_file_by_idx(png_idx);
         let _ = render_to_string(&app, 120, 32);
         #[cfg(not(feature = "kitty-images"))]
@@ -12054,7 +11973,7 @@ EOF\n",
         crate::tui::leave_alt_terminal_with_kitty(&mut teardown_wire, Some(&app.kitty)).unwrap();
         let teardown_str = String::from_utf8_lossy(&teardown_wire);
         let kitty_pos = teardown_str
-            .find("\x1b_Ga=d,d=a,q=2;\x1b\\")
+            .find("\x1b_Ga=d,d=A,q=2;\x1b\\")
             .expect("missing Kitty clear in teardown");
         let alt_pos = teardown_str
             .find("\x1b[?1049l")
@@ -12094,7 +12013,6 @@ EOF\n",
         );
         assert!(!local_text.contains("!icon"), "{local_text}");
 
-        // PR overlay renders remote images cleanly as clickable badges with zero external fetches.
         use crate::forge::{Comment, PullRequest};
         use crate::tui::pr::Panel;
         let (_tmp, mut app) = sample_app_with_source_file(100);
@@ -12164,7 +12082,6 @@ EOF\n",
         .trim()
         .to_string();
 
-        // Second commit + uncommitted edits, plus an out-of-repo symlink test.
         #[cfg(feature = "kitty-images")]
         let png_v2 = encode_test_png(240, 120, [220, 80, 40, 255], None);
         #[cfg(not(feature = "kitty-images"))]
@@ -12214,7 +12131,6 @@ EOF\n",
             .unwrap();
         app.select_file_by_idx(md_idx);
 
-        // 1. Non-Kitty fallback renders single-row metadata fallback and rejects traversal + symlink.
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         let non_kitty = render_to_string(&app, 110, 32);
         assert!(
@@ -12227,14 +12143,12 @@ EOF\n",
         );
         assert!(!non_kitty.contains(crate::kitty::PLACEHOLDER_CHAR));
 
-        // 2. NO_COLOR=1 fallback also omits placeholders and keeps metadata readable.
         app.theme = Theme::no_color();
         app.kitty.set_supported(false);
         let no_color = render_to_string(&app, 110, 32);
         assert!(no_color.contains("▪ [Image: demo (assets/review-demo.png · 240×120"));
         assert!(!no_color.contains(crate::kitty::PLACEHOLDER_CHAR));
 
-        // 3. Kitty mode renders U+10EEEE rows and preserves exact source line number below image.
         app.theme = Theme::ansi_fallback();
         app.kitty = crate::kitty::KittySession::new(
             true,
@@ -12252,7 +12166,6 @@ EOF\n",
                 "expected caption in Markdown preview:\n{kitty_md}"
             );
             let _ = app.kitty.take_pending_writes();
-            // Redrawing after scroll must not re-transmit cached image bytes.
             let _ = render_to_string(&app, 110, 36);
             assert!(app.kitty.take_pending_writes().is_empty());
         }
@@ -12264,7 +12177,6 @@ EOF\n",
             );
         }
 
-        // Step down until the title shows line 5 (`## Heading Below Image`) and press `c`.
         for _ in 0..40 {
             let screen = render_to_string(&app, 110, 36);
             if screen.contains("Markdown · README.md:5 ·") {
@@ -12289,18 +12201,16 @@ EOF\n",
             }
             other => panic!("expected NewThread anchor, got {other:?}"),
         }
-        // Cancel composer and close Markdown preview (`Esc`), verifying evict_all runs.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         let _ = app.kitty.take_pending_writes();
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.kitty.cached_slot_count(), 0);
         let close_wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
         assert!(
-            close_wire.contains("\x1b_Ga=d,d=a,q=2;\x1b\\"),
+            close_wire.contains("\x1b_Ga=d,d=A,q=2;\x1b\\"),
             "closing preview must evict Kitty slots: {close_wire:?}"
         );
 
-        // 4. Expanded Brief (`b`) renders standalone local image inline and evicts on collapse.
         app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
         assert!(app.brief_expanded);
         let brief_screen = render_to_string(&app, 110, 36);
@@ -12328,11 +12238,10 @@ EOF\n",
         assert_eq!(app.kitty.cached_slot_count(), 0);
         let collapse_wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
         assert!(
-            collapse_wire.contains("\x1b_Ga=d,d=a,q=2;\x1b\\"),
+            collapse_wire.contains("\x1b_Ga=d,d=A,q=2;\x1b\\"),
             "collapsing Brief must evict Kitty slots: {collapse_wire:?}"
         );
 
-        // 5. Historical Commit scope reads the pinned commit's 120×80 PNG blob, not worktree 240×120.
         let repo_hist = vcs::detect_repo(root).unwrap();
         let store_hist = Store::with_root(root.join(".state-hist"));
         let state_hist = Store::fresh(
@@ -12414,12 +12323,10 @@ EOF\n",
             .unwrap();
         app.select_file_by_idx(svg_idx);
 
-        // .svg defaults to XML text diff, not visual preview.
         let xml_view = render_to_string(&app, 120, 32);
         assert!(xml_view.contains("<svg"), "default .svg should show XML diff:\n{xml_view}");
         assert!(!app.svg_preview_active);
 
-        // Press `m` on .svg.
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
 
         #[cfg(not(feature = "svg-preview"))]
@@ -12448,7 +12355,6 @@ EOF\n",
             );
             let _ = app.kitty.take_pending_writes();
 
-            // Tab cycles to Pixel Diff.
             app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
             assert_eq!(
                 app.image_diff_mode,
@@ -12465,20 +12371,17 @@ EOF\n",
             );
             let _ = app.kitty.take_pending_writes();
 
-            // Esc returns to XML diff and evicts Kitty slots.
             app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             assert!(!app.svg_preview_active);
             assert_eq!(app.kitty.cached_slot_count(), 0);
             let back_to_xml = render_to_string(&app, 120, 32);
             assert!(back_to_xml.contains("<svg"), "expected XML diff after Esc:\n{back_to_xml}");
 
-            // Re-enter with `m`, exit with `m`.
             app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
             assert!(app.svg_preview_active);
             app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
             assert!(!app.svg_preview_active);
 
-            // Markdown ```svg fence renders U+10EEEE preview and keeps line 7 exact for `c`.
             let md_idx = app
                 .diffs
                 .iter()

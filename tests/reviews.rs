@@ -272,7 +272,6 @@ fn cli_exits_zero_without_panicking_on_broken_pipe() {
         .spawn()
         .unwrap();
 
-    // Read a few bytes and drop stdout immediately so the child hits BrokenPipe on write.
     let mut stdout = child.stdout.take().unwrap();
     let mut prefix = [0u8; 8];
     stdout.read_exact(&mut prefix).unwrap();

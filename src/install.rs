@@ -401,7 +401,6 @@ mod tests {
         let existing_file = existing_dir.join("init.lua");
         fs::write(&existing_file, "-- config\n").unwrap();
 
-        // `$REX_CONFIG` directory takes highest precedence.
         assert_eq!(
             resolve_rex_config_dir(
                 Some(existing_dir.as_os_str().to_owned()),
@@ -413,7 +412,6 @@ mod tests {
             .unwrap(),
             existing_dir
         );
-        // `$REX_CONFIG` pointing to an `init.lua` file (existing or not) resolves to its parent directory.
         assert_eq!(
             resolve_rex_config_dir(
                 Some(existing_file.as_os_str().to_owned()),
@@ -436,7 +434,6 @@ mod tests {
             .unwrap(),
             PathBuf::from("/custom/rex")
         );
-        // Non-existent non-.lua `$REX_CONFIG` path is treated as the config directory itself.
         assert_eq!(
             resolve_rex_config_dir(
                 Some(OsString::from("/custom/rex-dir")),
@@ -448,7 +445,6 @@ mod tests {
             .unwrap(),
             PathBuf::from("/custom/rex-dir")
         );
-        // Empty `$REX_CONFIG` falls through to `$XDG_CONFIG_HOME/rex`.
         assert_eq!(
             resolve_rex_config_dir(
                 Some(OsString::new()),
