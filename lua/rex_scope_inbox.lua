@@ -8,8 +8,16 @@ local function clean(s)
   return (tostring(s or ""):gsub("%c+", " "))
 end
 
+local function is_callable(v)
+  if type(v) == "function" then
+    return true
+  end
+  local mt = type(v) == "table" and getmetatable(v)
+  return type(mt) == "table" and type(mt.__call) == "function"
+end
+
 local function style_helpers()
-  if type(rex) ~= "table" or type(rex.tui) ~= "table" or type(rex.tui.style) ~= "function" then
+  if type(rex) ~= "table" or type(rex.tui) ~= "table" or not is_callable(rex.tui.style) then
     local id = function(x) return tostring(x or "") end
     return { head = id, dim = id, bold = id, accent = id, good = id, warn = id, bad = id }
   end
@@ -189,8 +197,38 @@ local function move_selection(rows, cur, delta)
   return cur or 1
 end
 
+local function open_selected(self)
+  local row = (self.cache.rows or {})[self.cache.at or 1]
+  if not row or not row.selectable or not row.review_id then
+    return
+  end
+  local args = { binary_path(), "view", "--review", row.review_id }
+  if row.file and row.file ~= "" then
+    args[#args + 1] = "--file"
+    args[#args + 1] = row.file
+  end
+  local layout = type(rex.layout) == "table" and type(rex.layout.block) == "function"
+      and rex.layout.block({
+        flavor = "com.superlogical.terminal.shell",
+        options = { command = args, cwd = row.cwd },
+      })
+    or {
+      block = {
+        flavor = "com.superlogical.terminal.shell",
+        options = { command = args, cwd = row.cwd },
+      },
+    }
+  rex.session.new_split({
+    anchor_id = self.id,
+    direction = "horizontal",
+    side = "after",
+    focus = true,
+    layout = layout,
+  })
+end
+
 local function register()
-  if type(rex) ~= "table" or type(rex.block_type) ~= "function" then
+  if type(rex) ~= "table" or not is_callable(rex.block_type) then
     return false
   end
   rex.block_type({
@@ -220,41 +258,21 @@ local function register()
       if step then
         self.cache.at = move_selection(self.cache.rows or {}, self.cache.at or 1, step)
         self:redraw()
+      elseif event.key == "enter" then
+        open_selected(self)
+      elseif event.key == "r" then
+        read_inbox(self)
       end
     end,
     methods = {
       open = {
         title = "Open in Rex Scope",
         description = "Open the selected review in a split.",
-        keys = "enter",
-        run = function(self)
-          local row = (self.cache.rows or {})[self.cache.at or 1]
-          if not row or not row.selectable or not row.review_id then
-            return
-          end
-          local args = { binary_path(), "view", "--review", row.review_id }
-          if row.file and row.file ~= "" then
-            args[#args + 1] = "--file"
-            args[#args + 1] = row.file
-          end
-          rex.session.new_split({
-            anchor_id = self.id,
-            direction = "horizontal",
-            side = "after",
-            focus = true,
-            layout = {
-              block = {
-                flavor = "com.superlogical.terminal.shell",
-                options = { command = args, cwd = row.cwd },
-              },
-            },
-          })
-        end,
+        run = open_selected,
       },
       refresh = {
         title = "Refresh inbox",
         description = "Reload review state from disk.",
-        keys = "r",
         run = function(self)
           read_inbox(self)
         end,

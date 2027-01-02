@@ -189,9 +189,11 @@ rex = {
   mode = function() end,
   bind = function() end,
   log = function() end,
-  plugin = function(spec)
-    ext_plugins[#ext_plugins + 1] = spec
-  end,
+  plugin = setmetatable({ restart = function() end }, {
+    __call = function(_, spec)
+      ext_plugins[#ext_plugins + 1] = spec
+    end,
+  }),
   action = function(spec)
     ext_actions[spec.name] = spec
   end,
@@ -259,7 +261,7 @@ rex = {
   },
 }
 
-dofile("lua/rex_scope.lua").setup({ binary = "/bin/rex-scope" })
+dofile("lua/rex_scope.lua").setup({ binary = "/bin/rex-scope", external_block = true })
 assert(#ext_plugins == 2)
 assert(ext_plugins[1].name == "app.messense.rex-scope")
 assert(shell_words(ext_plugins[1].command) == "/bin/rex-scope|internal|rex-block")
@@ -267,7 +269,7 @@ assert(ext_plugins[2].name == "rex_scope_inbox")
 assert(ext_plugins[2].module == "rex_scope_inbox")
 
 ext_actions = {}
-dofile("lua/rex_scope.lua").setup({ binary = "/bin/rex-scope", resume = false })
+dofile("lua/rex_scope.lua").setup({ binary = "/bin/rex-scope", external_block = true, resume = false })
 assert(#ext_plugins == 4)
 assert(shell_words(ext_plugins[3].command) == "/bin/rex-scope|internal|rex-block|--no-resume")
 

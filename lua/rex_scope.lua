@@ -570,7 +570,15 @@ function M.setup(opts)
     trust_resume()
   end
 
-  if type(rex.plugin) == "function" then
+  local function is_callable(v)
+    if type(v) == "function" then
+      return true
+    end
+    local mt = type(v) == "table" and getmetatable(v)
+    return type(mt) == "table" and type(mt.__call) == "function"
+  end
+
+  if opts.external_block == true and is_callable(rex.plugin) then
     local plugin_cmd = { cfg.binary, "internal", "rex-block" }
     if opts.resume == false then
       table.insert(plugin_cmd, "--no-resume")
@@ -879,7 +887,7 @@ function M.setup(opts)
     end,
   })
 
-  if type(rex.plugin) == "function" then
+  if is_callable(rex.plugin) then
     pcall(rex.plugin, {
       name = "rex_scope_inbox",
       module = "rex_scope_inbox",
