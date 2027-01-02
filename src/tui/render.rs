@@ -2777,18 +2777,15 @@ fn hunk_name(app: &App, hunk: &crate::model::DiffHunk, text: &str) -> String {
         .or_else(|| {
             let symbols = &app.active_file()?.symbols;
             if !has_add {
-                let old_at = hunk
-                    .lines
-                    .iter()
-                    .find(|l| l.kind == DiffLineKind::Delete)
-                    .and_then(|l| l.old_line)
-                    .unwrap_or(hunk.old_start);
-                if let Some(removed) = symbols
-                    .iter()
-                    .filter(|s| s.change == SymbolChange::Removed && s.kind != LOOSE_KIND)
-                    .filter(|s| (s.start_line..=s.end_line).contains(&old_at))
-                    .min_by_key(|s| s.end_line - s.start_line)
-                {
+                if let Some(removed) = hunk.lines.iter()
+                    .filter(|l| l.kind == DiffLineKind::Delete)
+                    .filter_map(|l| l.old_line)
+                    .find_map(|old_at| {
+                        symbols.iter()
+                            .filter(|s| s.change == SymbolChange::Removed && s.kind != LOOSE_KIND)
+                            .filter(|s| (s.start_line..=s.end_line).contains(&old_at))
+                            .min_by_key(|s| s.end_line - s.start_line)
+                    }) {
                     return Some(removed);
                 }
                 if hunk.new_count == 0 {
@@ -7399,6 +7396,26 @@ mod tests {
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Enter);
         assert!(app.should_quit && app.explicit_quit);
+    }
+
+    #[test]
+    fn wrapped_finish_summary_stops_above_the_buttons() {
+        let (_tmp, mut app) = sample_app(40);
+        app.linked_agent_label = Some("Antigravity · session".into());
+        app.state.threads[0].status = ThreadStatus::Resolved;
+        let mut second = app.state.threads[0].clone();
+        second.id = ThreadId::from_index(2);
+        app.state.threads.push(second);
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+
+        for height in [16, 22] {
+            let screen = render_to_string(&app, 40, height);
+            let buttons = screen.lines().find(|row| row.contains("Enter  Close review")).unwrap();
+            assert_eq!(buttons.trim(), "Enter  Close review    y copy summary", "{screen}");
+            if height == 22 {
+                assert!(screen.lines().take_while(|row| *row != buttons).any(|row| row.contains("yourself to be sure.")), "{screen}");
+            }
+        }
     }
 
     #[test]
@@ -12741,10 +12758,12 @@ EOF\n",
             );
         };
         run(&["init", "-b", "main"]);
-        std::fs::write(root.join("lib.rs"), "fn gone() {\n    1;\n}\n\nfn next_fn() {\n    2;\n}\n").unwrap();
+        let keep = "fn keep() {\n    0;\n}\n\n";
+        let next = "fn next_fn() {\n    2;\n}\n";
+        std::fs::write(root.join("lib.rs"), format!("{keep}/// Docs.\nfn gone() {{\n    1;\n}}\n\n{next}")).unwrap();
         run(&["add", "lib.rs"]);
         run(&["commit", "-m", "init"]);
-        std::fs::write(root.join("lib.rs"), "fn next_fn() {\n    2;\n}\n").unwrap();
+        std::fs::write(root.join("lib.rs"), format!("{keep}{next}")).unwrap();
 
         let repo = crate::vcs::detect_repo(root).unwrap();
         let state_dir = tempfile::tempdir().unwrap();

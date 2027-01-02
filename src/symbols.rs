@@ -155,12 +155,6 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
 
 /// The kind of entry that stands for changed lines outside every symbol, such as imports.
 pub const LOOSE_KIND: &str = "lines";
-const LOOSE_ID_PREFIX: &str = "(lines)";
-
-/// Reports whether `id` identifies a synthetic loose-change entry rather than a parsed symbol.
-pub fn is_loose_id(id: &str) -> bool {
-    id.split('#').next() == Some(LOOSE_ID_PREFIX)
-}
 
 /// Adds one entry per hunk for its changed lines that no symbol covers, so every change is listed
 /// and counts toward progress.
@@ -178,6 +172,10 @@ fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<S
                 || (replaced && s.start_line == next_new)
         })
     };
+    // Parsed names can contain punctuation too. Keep their IDs and skip any they already use.
+    let mut loose_ids = (1..)
+        .map(|n| if n == 1 { "(lines)".to_owned() } else { format!("(lines)#{n}") })
+        .filter(|id| !symbols.iter().any(|s| s.id == *id));
     let mut loose = Vec::new();
     for hunk in hunks {
         let (mut added, mut deleted) = (Vec::new(), Vec::new());
@@ -219,13 +217,9 @@ fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<S
             hasher.update(text.as_bytes());
             hasher.update(b"\n");
         }
-        let id = match loose.len() {
-            0 => LOOSE_ID_PREFIX.to_string(),
-            n => format!("{LOOSE_ID_PREFIX}#{}", n + 1),
-        };
         let signature: String = name.chars().take(120).collect();
         let node = SymbolNode {
-            id,
+            id: loose_ids.next().unwrap(),
             kind: LOOSE_KIND.into(),
             name: signature.clone(),
             signature,
@@ -1251,10 +1245,32 @@ mod tests {
         let loose = symbols.iter().find(|s| s.kind == LOOSE_KIND).unwrap();
         let func = symbols.iter().find(|s| s.kind == "fn").unwrap();
         assert_ne!(loose.id, func.id);
-        assert!(is_loose_id(&loose.id));
-        assert!(!is_loose_id(&func.id));
         assert_eq!(loose.name, "use std::fs;");
         assert_eq!((loose.added, loose.deleted), (1, 1));
+    }
+
+    #[test]
+    fn loose_changes_skip_ids_used_by_markdown_headings() {
+        let patch = concat!(
+            "diff --git a/README.md b/README.md\n",
+            "--- a/README.md\n",
+            "+++ b/README.md\n",
+            "@@ -1,5 +1,5 @@\n",
+            "-old preface\n",
+            "+new preface\n",
+            " # (lines)\n",
+            "-old body\n",
+            "+new body\n",
+            " # (lines)#2\n",
+            " tail\n",
+        );
+        let hunks = crate::vcs::parse_unified_diff(patch).remove(0).hunks;
+        let src = "new preface\n# (lines)\nnew body\n# (lines)#2\ntail\n";
+        let symbols = extract_symbols("README.md", src, &hunks);
+        let headings: Vec<_> = symbols.iter().filter(|s| s.kind == "h1").map(|s| s.id.as_str()).collect();
+        assert_eq!(headings, ["(lines)", "(lines)#2"]);
+        let loose = symbols.iter().find(|s| s.kind == LOOSE_KIND).unwrap();
+        assert!(!headings.contains(&loose.id.as_str()));
     }
 
     #[test]

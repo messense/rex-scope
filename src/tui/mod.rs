@@ -7667,7 +7667,11 @@ impl App {
     ) -> Option<(ThreadAnchor, Option<DiffLineKind>)> {
         let (mut anchor, kind) = self.anchor_at_cursor(prefer_left_in_split)?;
         // Loose changes are numbered by position, so their ID cannot find them again.
-        anchor.symbol_path.take_if(|id| crate::symbols::is_loose_id(id));
+        anchor.symbol_path.take_if(|id| {
+            self.active_file().is_some_and(|file| {
+                file.symbols.iter().any(|symbol| symbol.id == *id && symbol.kind == LOOSE_KIND)
+            })
+        });
         Some((anchor, kind))
     }
 

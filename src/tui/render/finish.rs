@@ -61,15 +61,19 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let replies = app.state.threads.iter().flat_map(|tr| &tr.replies);
     let replied = replies.filter(|r| r.author == ReplyAuthor::Agent).count();
-    let name_w = agent.width().max(3) + 2;
+    let width = usize::from(area.width);
+    let name_w = (agent.width().max(3) + 2).min(width.saturating_sub(11));
     let mut person = |icon: &str, name: &str, color, what: String| {
         let style = Style::default().fg(color);
+        let name = truncate_ellipsis(name, name_w.saturating_sub(2));
         let padded = format!("{name}{}", " ".repeat(name_w.saturating_sub(name.width())));
+        let mut rows = wrap_display_text(&what, width.saturating_sub(icon.width() + 1 + name_w), width).into_iter();
         lines.push(Line::from(vec![
             Span::styled(format!("{icon} "), style),
             Span::styled(padded, style.add_modifier(Modifier::BOLD)),
-            Span::styled(what, Style::default().fg(t.text)),
+            Span::styled(rows.next().unwrap_or_default(), Style::default().fg(t.text)),
         ]));
+        lines.extend(rows.map(|row| Line::styled(row, Style::default().fg(t.text))));
     };
     let asked = app.state.threads.len();
     let resolved = app.state.threads.iter().filter(|tr| tr.status == ThreadStatus::Resolved).count();
@@ -108,8 +112,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let body_h = area.height.saturating_sub(1);
     let body = Rect { height: body_h, ..area };
-    let y = area.y + (lines.len() as u16).min(body_h);
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+    let y = area.y + lines.len().min(usize::from(body_h)) as u16;
+    frame.render_widget(Paragraph::new(lines), body);
     let row = Rect { y, height: 1, ..area }.intersection(area);
     let buttons = [
         (" Enter  Close review ", KeyCode::Enter, button_style(t, t.accent)),
