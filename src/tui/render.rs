@@ -979,8 +979,8 @@ fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16
         }
         if app.brief_expanded {
             let max_h = (area.height * 55 / 100).max(6).min(area.height.saturating_sub(5));
-            let inner_w = area.width.saturating_sub(2).max(16) as usize;
-            let content_rows = build_expanded_brief_lines(&app.theme, brief, inner_w).0.len();
+            let inner_w = area.width.saturating_sub(2).max(12) as usize;
+            let content_rows = build_expanded_brief_lines(app, brief, inner_w).0.len();
             ((content_rows + 2) as u16).clamp(5, max_h.max(5))
         } else {
             3
@@ -1001,8 +1001,159 @@ fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16
     }
 }
 
+/// Parsed Markdown image reference `![alt](target)` (with optional `"title"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MarkdownImageRef<'a> {
+    pub(crate) alt: &'a str,
+    pub(crate) target: &'a str,
+    pub(crate) end: usize,
+}
+
+pub(crate) fn is_http_url(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+pub(crate) fn is_remote_or_external_image_target(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("data:")
+}
+
+/// Parses `![alt](target)` or `![alt](target "title")` starting at byte index `start`.
+pub(crate) fn parse_markdown_image_at(text: &str, start: usize) -> Option<MarkdownImageRef<'_>> {
+    let bytes = text.as_bytes();
+    if start + 4 >= bytes.len() || bytes[start] != b'!' || bytes[start + 1] != b'[' {
+        return None;
+    }
+
+    // Scan alt text up to unescaped `](` on the same line.
+    let mut i = start + 2;
+    let mut bracket_depth = 0usize;
+    let mut alt_end = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' => return None,
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                        alt_end = Some(i);
+                        break;
+                    }
+                    return None;
+                }
+                bracket_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let alt_end = alt_end?;
+    let alt = &text[start + 2..alt_end];
+
+    let mut pos = alt_end + 2;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+
+    // Parse destination: either `<...>` or bare destination with balanced parentheses.
+    let (target_start, target_end) = if bytes[pos] == b'<' {
+        pos += 1;
+        let t_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'>' && !matches!(bytes[pos], b'\n' | b'\r') {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'>' {
+            return None;
+        }
+        let t_end = pos;
+        pos += 1;
+        (t_start, t_end)
+    } else {
+        let t_start = pos;
+        let mut paren_depth = 0usize;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'\n' | b'\r' | b' ' | b'\t' => break,
+                b'(' => paren_depth += 1,
+                b')' => {
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        (t_start, pos)
+    };
+
+    let target = text[target_start..target_end].trim();
+    if target.is_empty() {
+        return None;
+    }
+
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+
+    // Optional quoted title (`"..."` or `'...'`).
+    if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+        let quote = bytes[pos];
+        pos += 1;
+        while pos < bytes.len() && bytes[pos] != quote {
+            if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                pos += 2;
+                continue;
+            }
+            if matches!(bytes[pos], b'\n' | b'\r') {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != quote {
+            return None;
+        }
+        pos += 1;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+    }
+
+    if pos >= bytes.len() || bytes[pos] != b')' {
+        return None;
+    }
+
+    Some(MarkdownImageRef {
+        alt,
+        target,
+        end: pos + 1,
+    })
+}
+
+/// Parses a standalone Markdown image line (`![alt](target)` with optional `"title"`).
+pub(crate) fn parse_standalone_markdown_image(trimmed_line: &str) -> Option<MarkdownImageRef<'_>> {
+    let img = parse_markdown_image_at(trimmed_line, 0)?;
+    if trimmed_line[img.end..].trim().is_empty() {
+        Some(img)
+    } else {
+        None
+    }
+}
+
 /// Parses inline Markdown constructs (`**bold**`, `__bold__`, `*italic*`, `` `code` ``,
-/// `[label](url)`) into styled Ratatui spans without leaving raw syntax delimiters.
+/// `![alt](target)`, `[label](url)`) into styled Ratatui spans without leaving raw syntax delimiters.
 pub(crate) fn parse_inline_markdown(
     text: &str,
     base: Style,
@@ -1021,8 +1172,11 @@ pub(crate) fn parse_inline_markdown(
     };
 
     while i < len {
-        // Escaped punctuation (`\*`, `` \` ``, `\[`)
-        if bytes[i] == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'*' | b'_' | b'`' | b'[' | b']' | b'\\') {
+        // Escaped punctuation (`\*`, `` \` ``, `\[`, `\!`)
+        if bytes[i] == b'\\'
+            && i + 1 < len
+            && matches!(bytes[i + 1], b'*' | b'_' | b'`' | b'[' | b']' | b'\\' | b'!')
+        {
             plain.push(bytes[i + 1] as char);
             i += 2;
             continue;
@@ -1043,6 +1197,40 @@ pub(crate) fn parse_inline_markdown(
             );
             out.push(Span::styled(code.to_string(), code_style));
             i += end_rel + 2;
+            continue;
+        }
+
+        // Markdown image: ![alt](target) — parsed before [label](url) so `!` never leaks.
+        if bytes[i] == b'!'
+            && let Some(img) = parse_markdown_image_at(text, i)
+        {
+            flush_plain(&mut plain, &mut out, base);
+            let alt = img.alt.trim();
+            if is_http_url(img.target) {
+                let badge = if alt.is_empty() {
+                    "[Image]".to_string()
+                } else {
+                    format!("[Image: {alt}]")
+                };
+                out.push(Span::styled(
+                    badge,
+                    Style::default()
+                        .fg(t.accent)
+                        .add_modifier(Modifier::UNDERLINED),
+                ));
+                out.push(Span::styled(
+                    format!(" ({})", img.target),
+                    Style::default().fg(t.text_dim),
+                ));
+            } else {
+                let badge = if alt.is_empty() {
+                    format!("[Image: {}]", img.target)
+                } else {
+                    format!("[Image: {alt} ({})]", img.target)
+                };
+                out.push(Span::styled(badge, Style::default().fg(t.accent)));
+            }
+            i = img.end;
             continue;
         }
 
@@ -1210,6 +1398,16 @@ fn wrap_styled_spans(
     lines.into_iter().map(Line::from).collect()
 }
 
+/// Optional repository and Kitty context enabling inline local images and ```` ```svg ````
+/// raster previews inside Markdown preview and Walkthrough Briefs.
+pub(super) struct MarkdownRenderContext<'a> {
+    pub(super) app: &'a App,
+    pub(super) base_doc_path: Option<&'a str>,
+    pub(super) max_image_rows: u16,
+    pub(super) allow_kitty_graphics: bool,
+    pub(super) allow_svg_fences: bool,
+}
+
 /// Renders multi-line Markdown (headings, bold/italic, inline code, links, lists, blockquotes,
 /// and syntax-highlighted fenced code blocks) wrapped cleanly to `total_w`.
 pub(crate) fn render_markdown_block(
@@ -1226,11 +1424,116 @@ pub(super) fn markdown_rows<'a>(
     total_w: usize,
     t: &Theme,
     base_style: Style,
+    begin_line: impl FnMut(usize),
+) -> Vec<Line<'static>> {
+    markdown_rows_with_context(source, total_w, t, base_style, None, begin_line)
+}
+
+fn image_display_label<'a>(alt: &'a str, fallback_path: &'a str) -> &'a str {
+    let trimmed = alt.trim();
+    if !trimmed.is_empty() {
+        return trimmed;
+    }
+    std::path::Path::new(fallback_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_path)
+}
+
+fn render_standalone_local_image(
+    ctx: &MarkdownRenderContext<'_>,
+    img: MarkdownImageRef<'_>,
+    total_w: usize,
+    t: &Theme,
+    out: &mut Vec<Line<'static>>,
+) {
+    let max_cols = (total_w as u16).saturating_sub(4).max(1);
+    let max_rows = ctx.max_image_rows.max(1);
+    let resolved = ctx.app.resolve_markdown_image(
+        ctx.base_doc_path,
+        img.target,
+        max_cols,
+        max_rows,
+        ctx.allow_kitty_graphics,
+    );
+    match resolved {
+        super::ResolvedMarkdownImage::OutsideRepo => {
+            let label = image_display_label(img.alt, img.target);
+            let text = truncate_ellipsis(
+                &format!(" ▪ [Image: {label} (path outside repository)]"),
+                total_w,
+            );
+            out.push(Line::from(Span::styled(
+                text,
+                Style::default().fg(t.changed_fg),
+            )));
+        }
+        super::ResolvedMarkdownImage::Unavailable => {
+            let label = image_display_label(img.alt, img.target);
+            let text = truncate_ellipsis(
+                &format!(" ▪ [Image: {label} ({} · unavailable)]", img.target),
+                total_w,
+            );
+            out.push(Line::from(Span::styled(
+                text,
+                Style::default().fg(t.text_muted),
+            )));
+        }
+        super::ResolvedMarkdownImage::Loaded {
+            rel_path,
+            dims,
+            byte_len,
+            placement,
+        } => {
+            let label = image_display_label(img.alt, &rel_path);
+            if let Some(placement) = placement {
+                let caption = truncate_ellipsis(
+                    &format!(
+                        " ▪ Image: {label} ({}×{})",
+                        placement.source_width, placement.source_height
+                    ),
+                    total_w,
+                );
+                out.push(Line::from(Span::styled(
+                    caption,
+                    Style::default().fg(t.text_dim),
+                )));
+                for line in placement.placeholder_lines() {
+                    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                    spans.push(Span::raw("  "));
+                    spans.extend(line.spans);
+                    out.push(Line::from(spans));
+                }
+            } else {
+                let size_str = crate::kitty::format_byte_size(byte_len);
+                let fallback = match dims {
+                    Some((w, h)) => {
+                        format!(" ▪ [Image: {label} ({rel_path} · {w}×{h} · {size_str})]")
+                    }
+                    None => format!(" ▪ [Image: {label} ({rel_path} · {size_str})]"),
+                };
+                out.push(Line::from(Span::styled(
+                    truncate_ellipsis(&fallback, total_w),
+                    Style::default().fg(t.text_dim),
+                )));
+            }
+        }
+    }
+}
+
+pub(super) fn markdown_rows_with_context<'a>(
+    source: impl Iterator<Item = &'a str>,
+    total_w: usize,
+    t: &Theme,
+    base_style: Style,
+    ctx: Option<&MarkdownRenderContext<'_>>,
     mut begin_line: impl FnMut(usize),
 ) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_fence = false;
     let mut fence_path = String::new();
+    let mut svg_fence_buf: Option<String> = None;
 
     for raw_line in source {
         begin_line(out.len());
@@ -1242,6 +1545,16 @@ pub(super) fn markdown_rows<'a>(
                 in_fence = true;
                 let fence_lang = after_fence.trim();
                 fence_path = crate::languages::fence_path(fence_lang);
+                if fence_lang.eq_ignore_ascii_case("svg")
+                    && ctx.is_some_and(|c| {
+                        c.allow_svg_fences
+                            && c.allow_kitty_graphics
+                            && c.app.kitty.is_supported()
+                            && crate::kitty::svg_preview_compiled()
+                    })
+                {
+                    svg_fence_buf = Some(String::new());
+                }
                 let header = if fence_lang.is_empty() {
                     "  ┌ code".to_string()
                 } else {
@@ -1257,11 +1570,43 @@ pub(super) fn markdown_rows<'a>(
                     "  └",
                     Style::default().fg(t.text_muted),
                 )));
+                if let (Some(svg_src), Some(c)) = (svg_fence_buf.take(), ctx) {
+                    let max_cols = (total_w as u16).saturating_sub(4).max(1);
+                    let max_rows = c.max_image_rows.max(1);
+                    if let Some(placement) =
+                        c.app
+                            .prepare_markdown_svg_fence(&svg_src, max_cols, max_rows)
+                    {
+                        let caption = truncate_ellipsis(
+                            &format!(
+                                "  ▪ SVG preview ({}×{})",
+                                placement.source_width, placement.source_height
+                            ),
+                            total_w,
+                        );
+                        out.push(Line::from(Span::styled(
+                            caption,
+                            Style::default().fg(t.text_dim),
+                        )));
+                        for line in placement.placeholder_lines() {
+                            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                            spans.push(Span::raw("  "));
+                            spans.extend(line.spans);
+                            out.push(Line::from(spans));
+                        }
+                    }
+                }
             }
             continue;
         }
 
         if in_fence {
+            if let Some(buf) = &mut svg_fence_buf {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(line);
+            }
             let code_bg = opt_bg(t.surface_bg);
             let code_budget = total_w.saturating_sub(5).max(10);
             for wrapped_code in wrap_display_text(line, code_budget, code_budget) {
@@ -1278,6 +1623,15 @@ pub(super) fn markdown_rows<'a>(
 
         if trimmed.is_empty() {
             out.push(Line::raw(""));
+            continue;
+        }
+
+        // Standalone repo-local image: `![alt](rel/path)` (excluding http/https/mailto/data).
+        if let Some(c) = ctx
+            && let Some(img) = parse_standalone_markdown_image(trimmed)
+            && !is_remote_or_external_image_target(img.target)
+        {
+            render_standalone_local_image(c, img, total_w, t, &mut out);
             continue;
         }
 
@@ -1386,11 +1740,26 @@ pub(super) fn markdown_rows<'a>(
 /// Builds all wrapped lines for an expanded Brief along with `(start_row, end_row_exclusive, step_idx)`
 /// spans so clickable step hitboxes align cleanly even when steps wrap or scroll.
 fn build_expanded_brief_lines(
-    t: &Theme,
+    app: &App,
     brief: &ReviewBrief,
     inner_w: usize,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
-    let mut lines = render_markdown_block(&brief.summary, inner_w, t, Style::default().fg(t.text));
+    let t = &app.theme;
+    let md_ctx = MarkdownRenderContext {
+        app,
+        base_doc_path: None,
+        max_image_rows: 8,
+        allow_kitty_graphics: app.kitty.is_supported(),
+        allow_svg_fences: true,
+    };
+    let mut lines = markdown_rows_with_context(
+        brief.summary.lines(),
+        inner_w,
+        t,
+        Style::default().fg(t.text),
+        Some(&md_ctx),
+        |_| {},
+    );
     let mut step_ranges: Vec<(usize, usize, usize)> = Vec::new();
     let section_gap = |lines: &mut Vec<Line<'static>>| {
         if inner_w >= 80 && lines.last().is_some_and(|line| line.width() > 0) {
@@ -1480,7 +1849,7 @@ pub(super) fn step_scroll(app: &App, step: usize) -> usize {
     let Some(brief) = app.state.brief.as_ref() else { return 0 };
     let Some(area) = app.hit_map.borrow().brief_area else { return 0 };
     let width = usize::from(area.width.saturating_sub(2)).max(12);
-    build_expanded_brief_lines(&app.theme, brief, width).1.get(step)
+    build_expanded_brief_lines(app, brief, width).1.get(step)
         .map_or(0, |(start, _, _)| start.saturating_sub(1))
 }
 
@@ -1575,7 +1944,7 @@ fn draw_brief_banner(
         return;
     }
 
-    let (mut all_lines, step_ranges) = build_expanded_brief_lines(t, brief, inner_w.max(12));
+    let (mut all_lines, step_ranges) = build_expanded_brief_lines(app, brief, inner_w.max(12));
     if let Some((start, end, _)) = app.guidance.step.and_then(|idx| step_ranges.get(idx)) {
         for line in &mut all_lines[*start..*end] {
             line.style = if t.uses_no_color() {
@@ -1676,7 +2045,9 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
         ),
         (ViewMode::FullFileDiff, Some(file), _) => {
             if let Some(meta) = app.active_binary_image_meta() {
-                if meta.transient {
+                if meta.format == crate::kitty::ImageFormat::Svg {
+                    format!(" SVG Preview · {} · m/Esc XML diff · Tab mode ", file.path)
+                } else if meta.transient {
                     format!(" Image · {} ({}) ", file.path, meta.format.label())
                 } else {
                     format!(" Image Diff · {} ({}) ", file.path, meta.format.label())
@@ -2689,7 +3060,11 @@ fn build_binary_image_card(
     }
 
     let kitty_enabled = app.kitty.is_supported()
-        && cfg!(feature = "kitty-images")
+        && if meta.format == crate::kitty::ImageFormat::Svg {
+            crate::kitty::svg_preview_compiled()
+        } else {
+            cfg!(feature = "kitty-images")
+        }
         && meta.load_error.is_none();
     let header_len = lines.len();
     let mut rendered_visual = false;
@@ -2846,7 +3221,13 @@ fn build_binary_image_card(
     }
 
     if rendered_visual {
-        let hint = if meta.has_both() {
+        let hint = if meta.format == crate::kitty::ImageFormat::Svg {
+            if meta.has_both() {
+                "m/Esc XML diff · Tab mode · o Rex viewer · c/gf comment · Space reviewed"
+            } else {
+                "m/Esc XML diff · o Rex viewer · c/gf comment · Space reviewed"
+            }
+        } else if meta.has_both() {
             "m cycle view · o Rex viewer · c/gf comment · Space reviewed"
         } else {
             "o Rex viewer · c/gf comment · Space reviewed"
@@ -2902,7 +3283,19 @@ fn draw_binary_image_view(
     focused: bool,
 ) {
     let t = &app.theme;
-    let rows = app.diff_rows();
+    let rows = if meta.format == crate::kitty::ImageFormat::Svg {
+        let all_rows = app.diff_rows();
+        let mut filtered = Vec::with_capacity(1);
+        filtered.push(DiffRow::EmptyNotice(String::new()));
+        for row in all_rows {
+            if row.thread_id().is_some() {
+                filtered.push(row);
+            }
+        }
+        filtered
+    } else {
+        app.diff_rows()
+    };
     let cursor = app.diff_cursor.min(rows.len().saturating_sub(1));
     let mut layout = InlineLayout::new(app, area);
     let visible_height = layout.visible_rows();
@@ -11670,5 +12063,460 @@ EOF\n",
             kitty_pos < alt_pos,
             "Kitty delete must precede LeaveAlternateScreen: {teardown_str:?}"
         );
+    }
+
+    #[test]
+    fn parse_inline_markdown_handles_remote_local_and_pr_images_without_bang() {
+        let theme = Theme::ansi_fallback();
+        let base = Style::default().fg(theme.text);
+
+        let remote_spans = parse_inline_markdown(
+            r#"Before ![demo shot](https://example.com/demo.png "Caption") and ![](https://example.com/empty.png)"#,
+            base,
+            &theme,
+        );
+        let remote_text: String = remote_spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(
+            remote_text,
+            "Before [Image: demo shot] (https://example.com/demo.png) and [Image] (https://example.com/empty.png)"
+        );
+        assert!(!remote_text.contains("!demo"), "{remote_text}");
+
+        let local_spans = parse_inline_markdown(
+            "Inline ![icon](assets/icon.png) and ![](assets/logo.png) end",
+            base,
+            &theme,
+        );
+        let local_text: String = local_spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(
+            local_text,
+            "Inline [Image: icon (assets/icon.png)] and [Image: assets/logo.png] end"
+        );
+        assert!(!local_text.contains("!icon"), "{local_text}");
+
+        // PR overlay renders remote images cleanly as clickable badges with zero external fetches.
+        use crate::forge::{Comment, PullRequest};
+        use crate::tui::pr::Panel;
+        let (_tmp, mut app) = sample_app_with_source_file(100);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pr = Panel::receiving(Default::default(), rx);
+        app.overlay = Overlay::PullRequest;
+        tx.send(Ok(PullRequest {
+            allow_local_jumps: true,
+            number: 99,
+            title: "Visual update".into(),
+            url: "https://github.com/example/repo/pull/99".into(),
+            author: "alice".into(),
+            source: "ui".into(),
+            target: "main".into(),
+            state: "OPEN".into(),
+            body: "![screenshot](https://user-images.example/shot.png)".into(),
+            checks: vec![],
+            discussion: vec![Comment {
+                author: "bob".into(),
+                body: "![](https://user-images.example/comment.png)".into(),
+                review_state: None,
+                location: None,
+            }],
+            warnings: vec![],
+        }))
+        .unwrap();
+        assert!(app.poll_pr());
+        let rendered = render_to_string(&app, 100, 24);
+        assert!(rendered.contains("[Image: screenshot]"), "{rendered}");
+        assert!(rendered.contains("[Image]"), "{rendered}");
+        assert!(!rendered.contains("!screenshot"), "{rendered}");
+    }
+
+    #[test]
+    fn markdown_preview_and_brief_render_local_images_preserve_line_numbers_and_reject_traversal() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+        fs::create_dir_all(root.join("assets")).unwrap();
+
+        #[cfg(feature = "kitty-images")]
+        let png_v1 = encode_test_png(120, 80, [40, 140, 220, 255], None);
+        #[cfg(not(feature = "kitty-images"))]
+        let png_v1 = stub_png_header(120, 80, 32);
+        fs::write(root.join("assets/review-demo.png"), &png_v1).unwrap();
+
+        let md_v1 = [
+            "# Intro",
+            "![demo](assets/review-demo.png)",
+            "![escape](../../outside.png)",
+            "## Heading Below Image",
+            "Body line five",
+            "",
+        ]
+        .join("\n");
+        fs::write(root.join("README.md"), &md_v1).unwrap();
+        git_commit_all(root, "commit v1");
+        let commit_v1 = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Second commit + uncommitted edits, plus an out-of-repo symlink test.
+        #[cfg(feature = "kitty-images")]
+        let png_v2 = encode_test_png(240, 120, [220, 80, 40, 255], None);
+        #[cfg(not(feature = "kitty-images"))]
+        let png_v2 = stub_png_header(240, 120, 64);
+        fs::write(root.join("assets/review-demo.png"), &png_v2).unwrap();
+
+        let outside_tmp = TempDir::new().unwrap();
+        let outside_file = outside_tmp.path().join("secret.png");
+        fs::write(&outside_file, &png_v2).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_file, root.join("assets/symlink-escape.png")).unwrap();
+
+        let md_v2 = [
+            "# Intro",
+            "![demo](assets/review-demo.png)",
+            "![escape](../../outside.png)",
+            #[cfg(unix)]
+            "![sym](assets/symlink-escape.png)",
+            #[cfg(not(unix))]
+            "![escape2](/etc/passwd)",
+            "## Heading Below Image",
+            "Body line six",
+            "",
+        ]
+        .join("\n");
+        fs::write(root.join("README.md"), &md_v2).unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let mut state =
+            Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        state.brief = Some(ReviewBrief {
+            summary: "Walkthrough summary\n\n![brief demo](assets/review-demo.png)".into(),
+            steps: vec![],
+            risks: vec![],
+            checks_run: vec![],
+            annotations: vec![],
+            updated_at: 0,
+        });
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 110, &LaunchOptions::default());
+
+        let md_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "README.md")
+            .unwrap();
+        app.select_file_by_idx(md_idx);
+
+        // 1. Non-Kitty fallback renders single-row metadata fallback and rejects traversal + symlink.
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let non_kitty = render_to_string(&app, 110, 32);
+        assert!(
+            non_kitty.contains("▪ [Image: demo (assets/review-demo.png · 240×120"),
+            "expected metadata fallback:\n{non_kitty}"
+        );
+        assert!(
+            non_kitty.contains("path outside repository"),
+            "expected path traversal / symlink rejection:\n{non_kitty}"
+        );
+        assert!(!non_kitty.contains(crate::kitty::PLACEHOLDER_CHAR));
+
+        // 2. NO_COLOR=1 fallback also omits placeholders and keeps metadata readable.
+        app.theme = Theme::no_color();
+        app.kitty.set_supported(false);
+        let no_color = render_to_string(&app, 110, 32);
+        assert!(no_color.contains("▪ [Image: demo (assets/review-demo.png · 240×120"));
+        assert!(!no_color.contains(crate::kitty::PLACEHOLDER_CHAR));
+
+        // 3. Kitty mode renders U+10EEEE rows and preserves exact source line number below image.
+        app.theme = Theme::ansi_fallback();
+        app.kitty = crate::kitty::KittySession::new(
+            true,
+            crate::kitty::CellPixelSize::new(8, 16).unwrap(),
+        );
+        let kitty_md = render_to_string(&app, 110, 36);
+        #[cfg(feature = "kitty-images")]
+        {
+            assert!(
+                kitty_md.contains(crate::kitty::PLACEHOLDER_CHAR),
+                "expected U+10EEEE in Markdown preview:\n{kitty_md}"
+            );
+            assert!(
+                kitty_md.contains("▪ Image: demo (240×120)"),
+                "expected caption in Markdown preview:\n{kitty_md}"
+            );
+            let _ = app.kitty.take_pending_writes();
+            // Redrawing after scroll must not re-transmit cached image bytes.
+            let _ = render_to_string(&app, 110, 36);
+            assert!(app.kitty.take_pending_writes().is_empty());
+        }
+        #[cfg(not(feature = "kitty-images"))]
+        {
+            assert!(
+                kitty_md.contains("▪ [Image: demo (assets/review-demo.png · 240×120"),
+                "expected metadata fallback without kitty-images:\n{kitty_md}"
+            );
+        }
+
+        // Step down until the title shows line 5 (`## Heading Below Image`) and press `c`.
+        for _ in 0..40 {
+            let screen = render_to_string(&app, 110, 36);
+            if screen.contains("Markdown · README.md:5 ·") {
+                break;
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        let at_heading = render_to_string(&app, 110, 36);
+        assert!(
+            at_heading.contains("Markdown · README.md:5 ·"),
+            "failed to reach line 5 below image:\n{at_heading}"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        let composer = app
+            .composer
+            .as_ref()
+            .expect("composer opened on heading below image");
+        match &composer.mode {
+            ComposerMode::NewThread { anchor, .. } => {
+                assert_eq!(anchor.start_line, 5);
+                assert_eq!(anchor.snippet, "## Heading Below Image");
+            }
+            other => panic!("expected NewThread anchor, got {other:?}"),
+        }
+        // Cancel composer and close Markdown preview (`Esc`), verifying evict_all runs.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let _ = app.kitty.take_pending_writes();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.kitty.cached_slot_count(), 0);
+        let close_wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
+        assert!(
+            close_wire.contains("\x1b_Ga=d,d=a,q=2;\x1b\\"),
+            "closing preview must evict Kitty slots: {close_wire:?}"
+        );
+
+        // 4. Expanded Brief (`b`) renders standalone local image inline and evicts on collapse.
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(app.brief_expanded);
+        let brief_screen = render_to_string(&app, 110, 36);
+        #[cfg(feature = "kitty-images")]
+        {
+            assert!(
+                brief_screen.contains(crate::kitty::PLACEHOLDER_CHAR),
+                "expected inline Kitty image in expanded Brief:\n{brief_screen}"
+            );
+            assert!(
+                brief_screen.contains("▪ Image: brief demo (240×120)"),
+                "expected Brief image caption:\n{brief_screen}"
+            );
+        }
+        #[cfg(not(feature = "kitty-images"))]
+        {
+            assert!(
+                brief_screen.contains("▪ [Image: brief demo (assets/review-demo.png · 240×120"),
+                "expected Brief metadata fallback:\n{brief_screen}"
+            );
+        }
+        let _ = app.kitty.take_pending_writes();
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(!app.brief_expanded);
+        assert_eq!(app.kitty.cached_slot_count(), 0);
+        let collapse_wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
+        assert!(
+            collapse_wire.contains("\x1b_Ga=d,d=a,q=2;\x1b\\"),
+            "collapsing Brief must evict Kitty slots: {collapse_wire:?}"
+        );
+
+        // 5. Historical Commit scope reads the pinned commit's 120×80 PNG blob, not worktree 240×120.
+        let repo_hist = vcs::detect_repo(root).unwrap();
+        let store_hist = Store::with_root(root.join(".state-hist"));
+        let state_hist = Store::fresh(
+            root.to_str().unwrap(),
+            repo_hist.vcs,
+            DiffScope::Commit,
+            Some(commit_v1.clone()),
+        );
+        let diffs_hist =
+            vcs::load_diffs(&repo_hist, state_hist.scope, None, Some(&commit_v1)).unwrap();
+        let mut hist_app = App::new(
+            repo_hist,
+            store_hist,
+            state_hist,
+            diffs_hist,
+            None,
+            110,
+            &LaunchOptions::default(),
+        );
+        let hist_md_idx = hist_app
+            .diffs
+            .iter()
+            .position(|d| d.path == "README.md")
+            .unwrap();
+        hist_app.select_file_by_idx(hist_md_idx);
+        hist_app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let hist_screen = render_to_string(&hist_app, 110, 32);
+        assert!(
+            hist_screen.contains("120×80"),
+            "historical commit scope must load commit v1 120×80 blob, got:\n{hist_screen}"
+        );
+        assert!(
+            !hist_screen.contains("240×120"),
+            "historical commit scope leaked worktree 240×120 blob:\n{hist_screen}"
+        );
+    }
+
+    #[test]
+    fn svg_diff_visual_preview_toggle_and_markdown_svg_fence() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+        let svg_v1 = r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="80"><rect width="160" height="80" fill="#224488"/></svg>
+"##;
+        let svg_v2 = r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="80"><rect width="160" height="80" fill="#228844"/><circle cx="80" cy="40" r="24" fill="#ffffff"/></svg>
+"##;
+        fs::write(root.join("icon.svg"), svg_v1).unwrap();
+        fs::write(root.join("guide.md"), "# Guide\n").unwrap();
+        git_commit_all(root, "initial svg");
+
+        fs::write(root.join("icon.svg"), svg_v2).unwrap();
+        let md_with_svg = [
+            "# Guide",
+            "```svg",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60">"##,
+            r##"  <rect width="120" height="60" fill="#cc5500"/>"##,
+            "</svg>",
+            "```",
+            "## After SVG Fence",
+            "",
+        ]
+        .join("\n");
+        fs::write(root.join("guide.md"), &md_with_svg).unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 120, &LaunchOptions::default());
+        app.kitty = crate::kitty::KittySession::new(
+            true,
+            crate::kitty::CellPixelSize::new(8, 16).unwrap(),
+        );
+
+        let svg_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "icon.svg")
+            .unwrap();
+        app.select_file_by_idx(svg_idx);
+
+        // .svg defaults to XML text diff, not visual preview.
+        let xml_view = render_to_string(&app, 120, 32);
+        assert!(xml_view.contains("<svg"), "default .svg should show XML diff:\n{xml_view}");
+        assert!(!app.svg_preview_active);
+
+        // Press `m` on .svg.
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+
+        #[cfg(not(feature = "svg-preview"))]
+        {
+            assert!(!app.svg_preview_active);
+            assert!(
+                app.status_message
+                    .as_deref()
+                    .is_some_and(|s| s.contains("--features svg-preview")),
+                "expected helpful feature hint, got: {:?}",
+                app.status_message
+            );
+        }
+
+        #[cfg(feature = "svg-preview")]
+        {
+            assert!(app.svg_preview_active);
+            let compare_view = render_to_string(&app, 120, 32);
+            assert!(
+                compare_view.contains("m/Esc XML diff · Tab mode"),
+                "missing SVG preview header hint:\n{compare_view}"
+            );
+            assert!(
+                compare_view.contains(crate::kitty::PLACEHOLDER_CHAR),
+                "expected U+10EEEE SVG Compare cards:\n{compare_view}"
+            );
+            let _ = app.kitty.take_pending_writes();
+
+            // Tab cycles to Pixel Diff.
+            app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            assert_eq!(
+                app.image_diff_mode,
+                crate::tui::ImageDiffViewMode::PixelDiff
+            );
+            let pdiff_view = render_to_string(&app, 120, 32);
+            assert!(
+                pdiff_view.contains("Pixel diff:"),
+                "expected SVG pixel diff summary:\n{pdiff_view}"
+            );
+            assert!(
+                pdiff_view.contains(crate::kitty::PLACEHOLDER_CHAR),
+                "expected U+10EEEE SVG pixel diff:\n{pdiff_view}"
+            );
+            let _ = app.kitty.take_pending_writes();
+
+            // Esc returns to XML diff and evicts Kitty slots.
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(!app.svg_preview_active);
+            assert_eq!(app.kitty.cached_slot_count(), 0);
+            let back_to_xml = render_to_string(&app, 120, 32);
+            assert!(back_to_xml.contains("<svg"), "expected XML diff after Esc:\n{back_to_xml}");
+
+            // Re-enter with `m`, exit with `m`.
+            app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+            assert!(app.svg_preview_active);
+            app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+            assert!(!app.svg_preview_active);
+
+            // Markdown ```svg fence renders U+10EEEE preview and keeps line 7 exact for `c`.
+            let md_idx = app
+                .diffs
+                .iter()
+                .position(|d| d.path == "guide.md")
+                .unwrap();
+            app.select_file_by_idx(md_idx);
+            app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+            let fence_view = render_to_string(&app, 120, 36);
+            assert!(
+                fence_view.contains("▪ SVG preview (120×60)"),
+                "expected SVG fence preview caption:\n{fence_view}"
+            );
+            assert!(
+                fence_view.contains(crate::kitty::PLACEHOLDER_CHAR),
+                "expected U+10EEEE for ```svg fence:\n{fence_view}"
+            );
+
+            for _ in 0..40 {
+                let s = render_to_string(&app, 120, 36);
+                if s.contains("Markdown · guide.md:7 ·") {
+                    break;
+                }
+                app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+            }
+            let at_after = render_to_string(&app, 120, 36);
+            assert!(
+                at_after.contains("Markdown · guide.md:7 ·"),
+                "failed to land on line 7 after ```svg fence:\n{at_after}"
+            );
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+            let composer = app.composer.as_ref().expect("composer below svg fence");
+            match &composer.mode {
+                ComposerMode::NewThread { anchor, .. } => {
+                    assert_eq!(anchor.start_line, 7);
+                    assert_eq!(anchor.snippet, "## After SVG Fence");
+                }
+                other => panic!("expected NewThread anchor, got {other:?}"),
+            }
+        }
     }
 }

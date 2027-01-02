@@ -539,12 +539,19 @@ struct BinaryImageCacheKey {
     status: FileStatus,
     file_sha: String,
     transient: bool,
+    svg_preview: bool,
 }
 
 #[derive(Debug, Clone)]
 struct CachedPixelDiff {
     target_max_px: (u32, u32),
     result: std::result::Result<crate::kitty::PixelDiffSummary, String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSvgRaster {
+    target_max_px: (u32, u32),
+    result: std::result::Result<crate::kitty::PreparedPng, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -558,6 +565,8 @@ struct ActiveBinaryImage {
     new_dims: Option<(u32, u32)>,
     load_error: Option<String>,
     pixel_diff: Option<CachedPixelDiff>,
+    old_svg_png: Option<CachedSvgRaster>,
+    new_svg_png: Option<CachedSvgRaster>,
 }
 
 impl ActiveBinaryImage {
@@ -578,6 +587,142 @@ impl ActiveBinaryImage {
 struct BinaryImageCacheEntry {
     key: BinaryImageCacheKey,
     image: Option<ActiveBinaryImage>,
+}
+
+const MAX_MARKDOWN_IMAGE_CACHE_ENTRIES: usize = 24;
+const MAX_MARKDOWN_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_MARKDOWN_IMAGE_FILE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_SVG_FENCE_CACHE_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MarkdownImageCacheKey {
+    scope: DiffScope,
+    active_ref: Option<String>,
+    rel_path: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMarkdownImage {
+    bytes: Option<Vec<u8>>,
+    format: Option<crate::kitty::ImageFormat>,
+    dims: Option<(u32, u32)>,
+    byte_len: usize,
+    load_error: Option<String>,
+    svg_raster: Option<CachedSvgRaster>,
+    last_used: u64,
+}
+
+type SvgFenceCacheKey = ([u8; 32], (u32, u32));
+type SvgFenceCacheEntry = (std::result::Result<crate::kitty::PreparedPng, String>, u64);
+
+#[derive(Default)]
+struct MarkdownImageCache {
+    entries: HashMap<MarkdownImageCacheKey, CachedMarkdownImage>,
+    total_bytes: usize,
+    svg_fences: HashMap<SvgFenceCacheKey, SvgFenceCacheEntry>,
+    access_clock: u64,
+}
+
+impl MarkdownImageCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.svg_fences.clear();
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.access_clock = self.access_clock.wrapping_add(1);
+        self.access_clock
+    }
+
+    fn evict_entries_if_needed(&mut self, protect: &MarkdownImageCacheKey) {
+        while self.entries.len() > MAX_MARKDOWN_IMAGE_CACHE_ENTRIES
+            || (self.total_bytes > MAX_MARKDOWN_IMAGE_CACHE_BYTES && self.entries.len() > 1)
+        {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != protect)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(removed.bytes.as_ref().map_or(0, Vec::len));
+            }
+        }
+    }
+
+    fn evict_svg_fences_if_needed(&mut self, protect: ([u8; 32], (u32, u32))) {
+        while self.svg_fences.len() > MAX_SVG_FENCE_CACHE_ENTRIES {
+            let victim = self
+                .svg_fences
+                .iter()
+                .filter(|(k, _)| **k != protect)
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k);
+            let Some(victim_key) = victim else {
+                break;
+            };
+            self.svg_fences.remove(&victim_key);
+        }
+    }
+}
+
+pub(crate) enum ResolvedMarkdownImage {
+    OutsideRepo,
+    Unavailable,
+    Loaded {
+        rel_path: String,
+        dims: Option<(u32, u32)>,
+        byte_len: usize,
+        placement: Option<crate::kitty::PreparedPlacement>,
+    },
+}
+
+/// Lexically normalizes a repo-relative target against `base_dir`, rejecting absolute paths,
+/// Windows drive prefixes, and any `..` traversal escaping above repository root.
+pub(crate) fn normalize_repo_rel_path(base_dir: &str, target: &str) -> Option<String> {
+    use std::path::{Component, Path};
+
+    let clean = target.split(['#', '?']).next().unwrap_or("").trim();
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.starts_with('\\')
+        || clean.contains('\0')
+    {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(base_dir).components() {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_str()?.to_owned()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    for comp in Path::new(clean).components() {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_str()?.to_owned()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn is_pinned_revision_scope(scope: DiffScope) -> bool {
+    matches!(scope, DiffScope::LastCommit | DiffScope::Commit)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -787,7 +932,9 @@ pub struct App {
     pub kitty: crate::kitty::KittySession,
     csi16t_cell_px: Option<crate::kitty::CellPixelSize>,
     pub image_diff_mode: ImageDiffViewMode,
+    pub svg_preview_active: bool,
     active_image_cache: RefCell<Option<BinaryImageCacheEntry>>,
+    markdown_image_cache: RefCell<MarkdownImageCache>,
     pub raw_mode_active: bool,
     pub lsp: LspManager,
     pr: pr::Panel,
@@ -914,7 +1061,9 @@ impl App {
             kitty: crate::kitty::KittySession::disabled(),
             csi16t_cell_px: None,
             image_diff_mode: ImageDiffViewMode::Compare,
+            svg_preview_active: false,
             active_image_cache: RefCell::new(None),
+            markdown_image_cache: RefCell::new(MarkdownImageCache::default()),
             raw_mode_active: false,
             lsp: LspManager::new(),
             pr: pr::Panel::default(),
@@ -1260,9 +1409,50 @@ impl App {
         self.kitty.set_cell_pixel_size(px);
     }
 
+    pub(crate) fn is_active_file_svg(&self) -> bool {
+        self.active_file().is_some_and(|f| {
+            crate::kitty::ImageFormat::from_extension(&f.path) == Some(crate::kitty::ImageFormat::Svg)
+        })
+    }
+
+    pub(crate) fn toggle_svg_preview(&mut self) {
+        if !self.is_active_file_svg() {
+            return;
+        }
+        if !crate::kitty::svg_preview_compiled() {
+            self.show_status(
+                "SVG preview requires building with --features svg-preview.".into(),
+            );
+            return;
+        }
+        if self.svg_preview_active {
+            self.exit_svg_preview();
+        } else {
+            self.svg_preview_active = true;
+            self.view_mode = ViewMode::FullFileDiff;
+            self.focus = Focus::Main;
+            self.image_diff_mode = ImageDiffViewMode::Compare;
+            self.active_image_cache.borrow_mut().take();
+            self.clear_selection();
+        }
+    }
+
+    pub(crate) fn exit_svg_preview(&mut self) {
+        if !self.svg_preview_active {
+            return;
+        }
+        self.svg_preview_active = false;
+        self.active_image_cache.borrow_mut().take();
+        self.kitty.evict_all();
+    }
+
     fn active_binary_cache_key(&self) -> Option<(&FileDiff, BinaryImageCacheKey)> {
         let file = self.active_file()?;
-        if !file.binary {
+        let is_svg_preview = self.svg_preview_active
+            && crate::kitty::svg_preview_compiled()
+            && crate::kitty::ImageFormat::from_extension(&file.path)
+                == Some(crate::kitty::ImageFormat::Svg);
+        if !file.binary && !is_svg_preview {
             return None;
         }
         let key = BinaryImageCacheKey {
@@ -1272,6 +1462,7 @@ impl App {
             status: file.status,
             file_sha: file.file_sha.clone(),
             transient: self.transient_paths.contains(&file.path),
+            svg_preview: is_svg_preview,
         };
         Some((file, key))
     }
@@ -1326,25 +1517,29 @@ impl App {
             })
             .or_else(|| crate::kitty::ImageFormat::from_extension(&file.path));
 
-        let image = format.filter(|f| f.is_raster()).map(|format| {
-            let old_dims = old_bytes
-                .as_deref()
-                .and_then(crate::kitty::probe_image_dimensions);
-            let new_dims = new_bytes
-                .as_deref()
-                .and_then(crate::kitty::probe_image_dimensions);
-            ActiveBinaryImage {
-                format,
-                status: file.status,
-                transient: key.transient,
-                old_bytes,
-                new_bytes,
-                old_dims,
-                new_dims,
-                load_error,
-                pixel_diff: None,
-            }
-        });
+        let image = format
+            .filter(|f| f.is_raster() || (key.svg_preview && *f == crate::kitty::ImageFormat::Svg))
+            .map(|format| {
+                let old_dims = old_bytes
+                    .as_deref()
+                    .and_then(crate::kitty::probe_image_dimensions);
+                let new_dims = new_bytes
+                    .as_deref()
+                    .and_then(crate::kitty::probe_image_dimensions);
+                ActiveBinaryImage {
+                    format,
+                    status: file.status,
+                    transient: key.transient,
+                    old_bytes,
+                    new_bytes,
+                    old_dims,
+                    new_dims,
+                    load_error,
+                    pixel_diff: None,
+                    old_svg_png: None,
+                    new_svg_png: None,
+                }
+            });
 
         let has_image = image.is_some();
         *self.active_image_cache.borrow_mut() = Some(BinaryImageCacheEntry { key, image });
@@ -1361,6 +1556,25 @@ impl App {
             .and_then(|entry| entry.image.as_ref().map(ActiveBinaryImage::meta))
     }
 
+    fn ensure_svg_side_rasterized(
+        slot: &mut Option<CachedSvgRaster>,
+        svg_bytes: &[u8],
+        target_max_px: (u32, u32),
+    ) -> std::result::Result<crate::kitty::PreparedPng, String> {
+        let needs_raster = slot
+            .as_ref()
+            .is_none_or(|c| c.target_max_px != target_max_px);
+        if needs_raster {
+            let result = crate::kitty::rasterize_svg_to_png(svg_bytes, target_max_px)
+                .map_err(|e| e.to_string());
+            *slot = Some(CachedSvgRaster {
+                target_max_px,
+                result,
+            });
+        }
+        slot.as_ref().expect("just rasterized").result.clone()
+    }
+
     pub(crate) fn prepare_active_image_side(
         &self,
         after: bool,
@@ -1370,10 +1584,43 @@ impl App {
         if !self.ensure_active_image_loaded() {
             return Ok(None);
         }
-        let guard = self.active_image_cache.borrow();
-        let Some(img) = guard.as_ref().and_then(|e| e.image.as_ref()) else {
+        let cell_px = self.kitty.cell_pixel_size();
+        let mut guard = self.active_image_cache.borrow_mut();
+        let Some(img) = guard.as_mut().and_then(|e| e.image.as_mut()) else {
             return Ok(None);
         };
+        if img.format == crate::kitty::ImageFormat::Svg {
+            let target_max_px = (
+                u32::from(max_cols.max(1)) * u32::from(cell_px.width_px.max(1)),
+                u32::from(max_rows.max(1)) * u32::from(cell_px.height_px.max(1)),
+            );
+            let prepared = if after {
+                let Some(bytes) = img.new_bytes.as_deref() else {
+                    return Ok(None);
+                };
+                Self::ensure_svg_side_rasterized(&mut img.new_svg_png, bytes, target_max_px)?
+            } else {
+                let Some(bytes) = img.old_bytes.as_deref() else {
+                    return Ok(None);
+                };
+                Self::ensure_svg_side_rasterized(&mut img.old_svg_png, bytes, target_max_px)?
+            };
+            let (cols, rows) = crate::kitty::fit_image_cells(
+                prepared.encoded_width,
+                prepared.encoded_height,
+                max_cols,
+                max_rows,
+                cell_px,
+            );
+            return Ok(self.kitty.prepare_preencoded_png(
+                &prepared.png_bytes,
+                prepared.source_width,
+                prepared.source_height,
+                cols,
+                rows,
+            ));
+        }
+
         let bytes = if after {
             img.new_bytes.as_deref()
         } else {
@@ -1405,19 +1652,36 @@ impl App {
         let Some(img) = guard.as_mut().and_then(|e| e.image.as_mut()) else {
             return Ok(None);
         };
-        let (Some(old_bytes), Some(new_bytes)) =
-            (img.old_bytes.as_deref(), img.new_bytes.as_deref())
-        else {
+        if img.old_bytes.is_none() || img.new_bytes.is_none() {
             return Ok(None);
-        };
+        }
 
         let needs_compute = img
             .pixel_diff
             .as_ref()
             .is_none_or(|c| c.target_max_px != target_max_px);
         if needs_compute {
-            let result = crate::kitty::build_pixel_diff_png(old_bytes, new_bytes, target_max_px)
-                .map_err(|e| e.to_string());
+            let result = if img.format == crate::kitty::ImageFormat::Svg {
+                let old_svg = img.old_bytes.as_deref().unwrap();
+                let new_svg = img.new_bytes.as_deref().unwrap();
+                match (
+                    Self::ensure_svg_side_rasterized(&mut img.old_svg_png, old_svg, target_max_px),
+                    Self::ensure_svg_side_rasterized(&mut img.new_svg_png, new_svg, target_max_px),
+                ) {
+                    (Ok(old_p), Ok(new_p)) => crate::kitty::build_pixel_diff_png(
+                        &old_p.png_bytes,
+                        &new_p.png_bytes,
+                        target_max_px,
+                    )
+                    .map_err(|e| e.to_string()),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            } else {
+                let old_bytes = img.old_bytes.as_deref().unwrap();
+                let new_bytes = img.new_bytes.as_deref().unwrap();
+                crate::kitty::build_pixel_diff_png(old_bytes, new_bytes, target_max_px)
+                    .map_err(|e| e.to_string())
+            };
             img.pixel_diff = Some(CachedPixelDiff {
                 target_max_px,
                 result,
@@ -1441,6 +1705,236 @@ impl App {
             return Ok(None);
         };
         Ok(Some((placement, summary.changed_pixels, summary.total_pixels)))
+    }
+
+    /// Reads a repo-local Markdown image safely (rejecting symlink escapes on live scopes)
+    /// with per-`(scope, active_ref, rel_path)` caching on `App`.
+    pub(crate) fn resolve_markdown_image(
+        &self,
+        base_doc_path: Option<&str>,
+        target: &str,
+        max_cols: u16,
+        max_rows: u16,
+        allow_kitty: bool,
+    ) -> ResolvedMarkdownImage {
+        let base_dir = base_doc_path
+            .and_then(|p| std::path::Path::new(p).parent())
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
+        let Some(primary) = normalize_repo_rel_path(base_dir, target) else {
+            return ResolvedMarkdownImage::OutsideRepo;
+        };
+
+        let mut candidates = vec![primary.clone()];
+        let clean = target.split(['#', '?']).next().unwrap_or("").trim();
+        if !base_dir.is_empty()
+            && !clean.starts_with('.')
+            && let Some(root_rel) = normalize_repo_rel_path("", clean)
+            && root_rel != primary
+        {
+            candidates.push(root_rel);
+        }
+
+        let active_ref = self.state.active_ref().map(str::to_owned);
+        let pinned = is_pinned_revision_scope(self.state.scope);
+
+        for rel_path in candidates {
+            let key = MarkdownImageCacheKey {
+                scope: self.state.scope,
+                active_ref: active_ref.clone(),
+                rel_path: rel_path.clone(),
+            };
+
+            let cached_exists = self.markdown_image_cache.borrow().entries.contains_key(&key);
+            if !cached_exists {
+                if !pinned {
+                    let abs = self.repo.root.join(&rel_path);
+                    if abs.symlink_metadata().is_ok() {
+                        let Ok(canon_root) = self.repo.root.canonicalize() else {
+                            return ResolvedMarkdownImage::OutsideRepo;
+                        };
+                        let Ok(canon_target) = abs.canonicalize() else {
+                            continue;
+                        };
+                        if !canon_target.starts_with(&canon_root) {
+                            return ResolvedMarkdownImage::OutsideRepo;
+                        }
+                        if !canon_target.is_file() {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+
+                let read_res = vcs::read_review_file_bytes(&self.repo, &self.state, &rel_path);
+                let mut cache = self.markdown_image_cache.borrow_mut();
+                let tick = cache.tick();
+                match read_res {
+                    Ok(bytes) if bytes.len() <= MAX_MARKDOWN_IMAGE_FILE_BYTES => {
+                        let byte_len = bytes.len();
+                        let format = crate::kitty::detect_image_format(&rel_path, &bytes);
+                        let dims = crate::kitty::probe_image_dimensions(&bytes);
+                        cache.total_bytes += byte_len;
+                        cache.entries.insert(
+                            key.clone(),
+                            CachedMarkdownImage {
+                                bytes: Some(bytes),
+                                format,
+                                dims,
+                                byte_len,
+                                load_error: None,
+                                svg_raster: None,
+                                last_used: tick,
+                            },
+                        );
+                        cache.evict_entries_if_needed(&key);
+                    }
+                    Ok(bytes) => {
+                        cache.entries.insert(
+                            key.clone(),
+                            CachedMarkdownImage {
+                                bytes: None,
+                                format: crate::kitty::ImageFormat::from_extension(&rel_path),
+                                dims: None,
+                                byte_len: bytes.len(),
+                                load_error: Some("image exceeds 24 MiB limit".to_string()),
+                                svg_raster: None,
+                                last_used: tick,
+                            },
+                        );
+                        cache.evict_entries_if_needed(&key);
+                    }
+                    Err(_) => {
+                        continue;
+                    }
+                }
+            }
+
+            let cell_px = self.kitty.cell_pixel_size();
+            let mut cache = self.markdown_image_cache.borrow_mut();
+            let tick = cache.tick();
+            let Some(entry) = cache.entries.get_mut(&key) else {
+                continue;
+            };
+            entry.last_used = tick;
+
+            if entry.load_error.is_some() {
+                return ResolvedMarkdownImage::Unavailable;
+            }
+
+            let dims = entry.dims;
+            let byte_len = entry.byte_len;
+            let format = entry.format;
+            let mut placement = None;
+
+            if allow_kitty
+                && self.kitty.is_supported()
+                && max_cols > 0
+                && max_rows > 0
+                && let Some(bytes) = entry.bytes.as_deref()
+            {
+                if format.is_some_and(crate::kitty::ImageFormat::is_raster)
+                    && cfg!(feature = "kitty-images")
+                {
+                    if let Ok(p) = self.kitty.prepare_image(bytes, max_cols, max_rows) {
+                        placement = p;
+                    }
+                } else if format == Some(crate::kitty::ImageFormat::Svg)
+                    && crate::kitty::svg_preview_compiled()
+                {
+                    let target_max_px = (
+                        u32::from(max_cols) * u32::from(cell_px.width_px.max(1)),
+                        u32::from(max_rows) * u32::from(cell_px.height_px.max(1)),
+                    );
+                    if let Ok(prepared) = Self::ensure_svg_side_rasterized(
+                        &mut entry.svg_raster,
+                        bytes,
+                        target_max_px,
+                    ) {
+                        let (cols, rows) = crate::kitty::fit_image_cells(
+                            prepared.encoded_width,
+                            prepared.encoded_height,
+                            max_cols,
+                            max_rows,
+                            cell_px,
+                        );
+                        placement = self.kitty.prepare_preencoded_png(
+                            &prepared.png_bytes,
+                            prepared.source_width,
+                            prepared.source_height,
+                            cols,
+                            rows,
+                        );
+                    }
+                }
+            }
+
+            return ResolvedMarkdownImage::Loaded {
+                rel_path,
+                dims: placement
+                    .map(|p| (p.source_width, p.source_height))
+                    .or(dims),
+                byte_len,
+                placement,
+            };
+        }
+
+        ResolvedMarkdownImage::Unavailable
+    }
+
+    /// Rasterizes and stages an inline ```` ```svg ```` fenced block for Markdown preview when
+    /// `svg-preview` is compiled and Kitty graphics is supported.
+    pub(crate) fn prepare_markdown_svg_fence(
+        &self,
+        svg_source: &str,
+        max_cols: u16,
+        max_rows: u16,
+    ) -> Option<crate::kitty::PreparedPlacement> {
+        if !crate::kitty::svg_preview_compiled()
+            || !self.kitty.is_supported()
+            || max_cols == 0
+            || max_rows == 0
+        {
+            return None;
+        }
+        let cell_px = self.kitty.cell_pixel_size();
+        let target_max_px = (
+            u32::from(max_cols) * u32::from(cell_px.width_px.max(1)),
+            u32::from(max_rows) * u32::from(cell_px.height_px.max(1)),
+        );
+        let key = (crate::kitty::hash_bytes(svg_source.as_bytes()), target_max_px);
+
+        let prepared = {
+            let mut cache = self.markdown_image_cache.borrow_mut();
+            let tick = cache.tick();
+            if let Some((res, ts)) = cache.svg_fences.get_mut(&key) {
+                *ts = tick;
+                res.clone().ok()?
+            } else {
+                let res = crate::kitty::rasterize_svg_to_png(svg_source.as_bytes(), target_max_px)
+                    .map_err(|e| e.to_string());
+                let ok_val = res.clone().ok();
+                cache.svg_fences.insert(key, (res, tick));
+                cache.evict_svg_fences_if_needed(key);
+                ok_val?
+            }
+        };
+
+        let (cols, rows) = crate::kitty::fit_image_cells(
+            prepared.encoded_width,
+            prepared.encoded_height,
+            max_cols,
+            max_rows,
+            cell_px,
+        );
+        self.kitty.prepare_preencoded_png(
+            &prepared.png_bytes,
+            prepared.source_width,
+            prepared.source_height,
+            cols,
+            rows,
+        )
     }
 
     pub fn set_image_diff_mode(&mut self, mode: ImageDiffViewMode) {
@@ -3016,12 +3510,31 @@ impl App {
             return;
         }
 
+        if self.preview.is_none() && self.svg_preview_active && self.is_active_file_svg() {
+            match key.code {
+                KeyCode::Char('m') | KeyCode::Esc if key.modifiers.is_empty() => {
+                    self.exit_svg_preview();
+                    return;
+                }
+                KeyCode::Tab if key.modifiers.is_empty() => {
+                    self.cycle_image_diff_mode();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if self.preview.is_none()
             && key.code == KeyCode::Char('m')
             && key.modifiers.is_empty()
-            && self.cycle_image_diff_mode()
         {
-            return;
+            if self.is_active_file_svg() {
+                self.toggle_svg_preview();
+                return;
+            }
+            if self.cycle_image_diff_mode() {
+                return;
+            }
         }
 
         if self.markdown_key(key) {
@@ -3246,8 +3759,12 @@ impl App {
             }
             KeyCode::Char('b') => {
                 if self.state.brief.is_some() {
+                    let was_expanded = self.brief_expanded;
                     self.brief_expanded = !self.brief_expanded;
                     self.brief_scroll = 0;
+                    if was_expanded {
+                        self.kitty.evict_all();
+                    }
                 } else {
                     self.show_status(
                         "No agent brief attached yet (`rex-scope brief --summary ...`).".into(),
@@ -3278,6 +3795,7 @@ impl App {
                 self.clamp_diff_cursor();
             }
             KeyCode::Char('1') => {
+                self.exit_svg_preview();
                 self.clear_selection();
                 if self.active_file().is_some_and(|f| !f.symbols.is_empty()) {
                     self.view_mode = ViewMode::SymbolTree;
@@ -3288,6 +3806,7 @@ impl App {
                 }
             }
             KeyCode::Char('2') => {
+                self.exit_svg_preview();
                 self.clear_selection();
                 if self.active_symbol().is_some() {
                     self.view_mode = ViewMode::SymbolDiff;
@@ -3735,8 +4254,12 @@ impl App {
             }
             ClickTarget::ToggleBrief => {
                 if self.state.brief.is_some() {
+                    let was_expanded = self.brief_expanded;
                     self.brief_expanded = !self.brief_expanded;
                     self.brief_scroll = 0;
+                    if was_expanded {
+                        self.kitty.evict_all();
+                    }
                 }
             }
             ClickTarget::JumpBriefStep(idx) => {
@@ -4463,6 +4986,7 @@ impl App {
         if self.kitty.cached_slot_count() > 0 {
             self.kitty.evict_all();
         }
+        self.svg_preview_active = false;
         self.active_image_cache.borrow_mut().take();
         self.image_diff_mode = ImageDiffViewMode::Compare;
 
@@ -4511,6 +5035,7 @@ impl App {
         if self.kitty.cached_slot_count() > 0 {
             self.kitty.evict_all();
         }
+        self.svg_preview_active = false;
         self.active_image_cache.borrow_mut().take();
         self.image_diff_mode = ImageDiffViewMode::Compare;
         self.transient_paths.insert(rel_path.to_string());
@@ -4537,6 +5062,7 @@ impl App {
             status: FileStatus::Modified,
             file_sha,
             transient: true,
+            svg_preview: false,
         };
         let image = raster_fmt.map(|format| {
             let new_bytes = (!bytes.is_empty()).then_some(bytes);
@@ -4553,6 +5079,8 @@ impl App {
                 new_dims,
                 load_error: None,
                 pixel_diff: None,
+                old_svg_png: None,
+                new_svg_png: None,
             }
         });
         *self.active_image_cache.borrow_mut() = Some(BinaryImageCacheEntry { key, image });
@@ -6431,6 +6959,7 @@ impl App {
         if self.kitty.cached_slot_count() > 0 {
             self.kitty.evict_all();
         }
+        self.svg_preview_active = false;
         self.active_image_cache.borrow_mut().take();
         self.image_diff_mode = ImageDiffViewMode::Compare;
         self.active_file_idx = file_idx;
@@ -7617,6 +8146,7 @@ impl App {
         self.file_lines_cache.clear();
         self.file_highlights_cache.clear();
         self.active_image_cache.borrow_mut().take();
+        self.markdown_image_cache.borrow_mut().clear();
         self.transient_paths.clear();
 
         // Preserve any open unchanged repo files across background refreshes.
@@ -7734,6 +8264,9 @@ impl App {
             )
         });
         let same_active_file_content = prev_file_sig.is_some() && prev_file_sig == new_file_sig;
+        if !same_active_file_content || !self.is_active_file_svg() {
+            self.svg_preview_active = false;
+        }
         if !same_active_file_content && self.kitty.cached_slot_count() > 0 {
             self.kitty.evict_all();
         }

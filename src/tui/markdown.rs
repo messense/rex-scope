@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthChar;
 #[derive(Default)]
 struct Layout {
     width: u16,
+    kitty_state: (bool, crate::kitty::CellPixelSize, u64),
     lines: Vec<Line<'static>>,
     // Each entry is the first visual row for the corresponding source line.
     starts: Vec<usize>,
@@ -124,19 +125,33 @@ impl Preview {
         let mut inline = render::InlineLayout::new(app, body);
         layout.area = area;
         layout.body = Rect { height: inline.visible_rows() as u16, ..body };
-        if layout.width != body.width {
+        let kitty_state = (
+            app.kitty.is_supported(),
+            app.kitty.cell_pixel_size(),
+            app.kitty.generation(),
+        );
+        if layout.width != body.width || layout.kitty_state != kitty_state || layout.starts.is_empty() {
             let line = if layout.starts.is_empty() {
                 self.initial_line
             } else {
                 layout.line_number()
             };
             layout.width = body.width;
+            layout.kitty_state = kitty_state;
             layout.starts.clear();
-            layout.lines = render::markdown_rows(
+            let md_ctx = render::MarkdownRenderContext {
+                app,
+                base_doc_path: Some(&self.path),
+                max_image_rows: 14,
+                allow_kitty_graphics: app.kitty.is_supported(),
+                allow_svg_fences: true,
+            };
+            layout.lines = render::markdown_rows_with_context(
                 source.iter().map(String::as_str),
                 body.width as usize,
                 t,
                 Style::default().fg(t.text),
+                Some(&md_ctx),
                 |row| layout.starts.push(row),
             );
             layout.selected = layout
@@ -219,6 +234,12 @@ impl App {
         self.show_status("Markdown · m source · c comment · click link to open".into());
     }
 
+    fn close_markdown_preview(&mut self) {
+        if self.preview.take().is_some() {
+            self.kitty.evict_all();
+        }
+    }
+
     fn visit_url(&mut self, url: &str) {
         if let Err(e) = crate::editor::open_url(url) {
             self.show_status(format!("Cannot open link: {e}"));
@@ -270,7 +291,7 @@ impl App {
             }
             _ => {
                 let line = preview.source();
-                self.preview = None;
+                self.close_markdown_preview();
                 self.open_in_full_file_at(line);
                 return matches!(key.code, KeyCode::Char('m') | KeyCode::Esc);
             }
@@ -288,7 +309,7 @@ impl App {
                 return true;
             }
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                self.preview = None;
+                self.close_markdown_preview();
             }
             return false;
         }
@@ -344,6 +365,48 @@ mod tests {
         assert_eq!(
             layout.links.last().unwrap().2.as_ref(),
             "https://two.example"
+        );
+    }
+
+    #[test]
+    fn remote_image_badges_are_indexed_as_clickable_links_without_leading_bang() {
+        let source = [
+            r#"![Arch diagram](https://example.com/arch.png "Title") and ![](https://example.com/raw.png)"#
+                .to_owned(),
+        ];
+        let mut layout = Layout::default();
+        layout.lines = render::markdown_rows(
+            source.iter().map(String::as_str),
+            120,
+            &Theme::ansi_fallback(),
+            Style::default(),
+            |row| layout.starts.push(row),
+        );
+        layout.index_links(&source);
+
+        let rendered: String = layout
+            .lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(rendered.contains("[Image: Arch diagram] (https://example.com/arch.png)"), "{rendered}");
+        assert!(rendered.contains("[Image] (https://example.com/raw.png)"), "{rendered}");
+        assert!(!rendered.contains("!Arch"), "leading ! leaked: {rendered}");
+        assert!(!rendered.contains("!["), "raw image syntax leaked: {rendered}");
+
+        let arch_link = layout
+            .links
+            .iter()
+            .find(|(_, _, url)| url.as_ref() == "https://example.com/arch.png")
+            .expect("arch image link indexed");
+        // Click region starts on the `[Image: Arch diagram]` badge itself (column 1 after left pad).
+        assert!(arch_link.1.contains(&1), "badge should be clickable: {:?}", arch_link.1);
+        assert!(
+            layout
+                .links
+                .iter()
+                .any(|(_, _, url)| url.as_ref() == "https://example.com/raw.png"),
+            "empty-alt image link should be indexed"
         );
     }
 }

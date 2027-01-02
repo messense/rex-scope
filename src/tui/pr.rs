@@ -41,12 +41,36 @@ struct Page {
     cursor: usize,
     lines: Vec<Line<'static>>,
     links: Vec<(Range<usize>, Location)>,
+    urls: Vec<(usize, String)>,
     notice: Option<String>,
+}
+
+fn extract_first_http_url(line: &Line<'_>) -> Option<String> {
+    let mut text = String::new();
+    for span in &line.spans {
+        text.push_str(span.content.as_ref());
+    }
+    for (pos, _) in text.match_indices("http") {
+        let rest = &text[pos..];
+        if !(rest.starts_with("https://") || rest.starts_with("http://")) {
+            continue;
+        }
+        let url = rest
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, ')' | '>' | '"' | '\x60'))
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(['.', ',', ';']);
+        if !url.is_empty() {
+            return Some(url.to_string());
+        }
+    }
+    None
 }
 
 impl Page {
     fn layout(&mut self, width: u16, theme: &Theme) {
         self.links.clear();
+        self.urls.clear();
         self.lines.clear();
         let width = usize::from(Popup::new(Rect::new(0, 0, width, 0), 112).capacity().width);
         let label = Style::default()
@@ -135,7 +159,12 @@ impl Page {
             }
             lines.push(Line::raw(""));
         }
-        self.cursor = self.cursor.min(lines.len().saturating_sub(1));
+        for (row, line) in self.lines.iter().enumerate() {
+            if let Some(url) = extract_first_http_url(line) {
+                self.urls.push((row, url));
+            }
+        }
+        self.cursor = self.cursor.min(self.lines.len().saturating_sub(1));
     }
 
     fn location(&self, row: usize) -> Option<&Location> {
@@ -143,6 +172,13 @@ impl Page {
             .iter()
             .find(|(rows, _)| rows.contains(&row))
             .map(|(_, loc)| loc)
+    }
+
+    fn url_at(&self, row: usize) -> Option<&str> {
+        self.urls
+            .iter()
+            .find(|(r, _)| *r == row)
+            .map(|(_, url)| url.as_str())
     }
 }
 
@@ -231,6 +267,7 @@ impl App {
             cursor: 0,
             lines: Vec::new(),
             links: Vec::new(),
+            urls: Vec::new(),
             notice: None,
         }));
         self.pr.resize(self.last_width, &self.theme);
@@ -314,6 +351,11 @@ impl App {
             return;
         };
         let Some(loc) = page.location(row).cloned() else {
+            if let Some(url) = page.url_at(row).map(str::to_owned)
+                && let Err(e) = crate::editor::open_url(&url)
+            {
+                page.notice = Some(format!("Cannot open link: {e}"));
+            }
             return;
         };
         if page.data.as_ref().is_ok_and(|pr| !pr.allow_local_jumps) {
@@ -460,7 +502,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let start = render::compute_scroll(page.cursor, page.lines.len(), height);
     for (i, line) in page.lines.iter().enumerate().skip(start).take(height) {
         let row = Rect::new(inner.x, inner.y + (i - start) as u16, inner.width, 1);
-        if page.location(i).is_some() && app.pr.lookup.is_none() {
+        if (page.location(i).is_some() || page.url_at(i).is_some()) && app.pr.lookup.is_none() {
             map.push(row, ClickTarget::OverlayItem(i));
         }
         let mut paragraph = Paragraph::new(line.clone());

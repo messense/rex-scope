@@ -327,8 +327,8 @@ pub fn format_dimensions(dims: Option<(u32, u32)>) -> String {
     }
 }
 
-/// Lightweight pure-Rust header dimension parser supporting PNG, GIF, WebP, BMP, ICO, and JPEG
-/// without requiring the optional `image` crate.
+/// Lightweight pure-Rust header dimension parser supporting PNG, GIF, WebP, BMP, ICO, JPEG,
+/// and SVG without requiring the optional `image` crate.
 pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     match ImageFormat::from_magic_bytes(bytes)? {
         ImageFormat::Png => probe_png_dimensions(bytes),
@@ -337,7 +337,101 @@ pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         ImageFormat::Bmp => probe_bmp_dimensions(bytes),
         ImageFormat::Ico => probe_ico_dimensions(bytes),
         ImageFormat::Jpeg => probe_jpeg_dimensions(bytes),
-        ImageFormat::Svg => None,
+        ImageFormat::Svg => probe_svg_dimensions(bytes),
+    }
+}
+
+/// Returns whether the optional `svg-preview` (`resvg`) Cargo feature is compiled in.
+pub const fn svg_preview_compiled() -> bool {
+    cfg!(feature = "svg-preview")
+}
+
+/// Extracts natural `(width, height)` pixel dimensions for an SVG document.
+pub fn probe_svg_dimensions(svg_bytes: &[u8]) -> Option<(u32, u32)> {
+    #[cfg(feature = "svg-preview")]
+    {
+        let opts = resvg::usvg::Options::default();
+        if let Ok(tree) = resvg::usvg::Tree::from_data(svg_bytes, &opts) {
+            let size = tree.size();
+            let w = size.width().round().clamp(1.0, 16384.0) as u32;
+            let h = size.height().round().clamp(1.0, 16384.0) as u32;
+            return non_zero_dims(w, h);
+        }
+    }
+    probe_svg_dimensions_header(svg_bytes)
+}
+
+fn probe_svg_dimensions_header(svg_bytes: &[u8]) -> Option<(u32, u32)> {
+    let prefix_len = svg_bytes.len().min(4096);
+    let text = std::str::from_utf8(&svg_bytes[..prefix_len]).ok()?;
+    let lower = text.to_ascii_lowercase();
+    let svg_start = lower.find("<svg")?;
+    let tag_end_rel = text[svg_start..].find('>')?;
+    let tag = &text[svg_start..svg_start + tag_end_rel];
+
+    let width = extract_svg_attr(tag, "width").and_then(parse_svg_length);
+    let height = extract_svg_attr(tag, "height").and_then(parse_svg_length);
+    if let (Some(w), Some(h)) = (width, height) {
+        return non_zero_dims(w, h);
+    }
+
+    if let Some(vb) = extract_svg_attr(tag, "viewBox") {
+        let nums: Vec<f64> = vb
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+            let w = nums[2].round().clamp(1.0, 16384.0) as u32;
+            let h = nums[3].round().clamp(1.0, 16384.0) as u32;
+            return non_zero_dims(w, h);
+        }
+    }
+    None
+}
+
+fn extract_svg_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = name.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(&needle) {
+        let start = offset + pos;
+        let prev_ok = start == 0
+            || tag.as_bytes()[start - 1].is_ascii_whitespace()
+            || tag.as_bytes()[start - 1] == b'<';
+        let after = start + needle.len();
+        if prev_ok && after < tag.len() {
+            let rest = tag[after..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                let quote = after_eq.as_bytes().first().copied()?;
+                if quote == b'"' || quote == b'\'' {
+                    let content = &after_eq[1..];
+                    if let Some(end) = content.find(quote as char) {
+                        return Some(content[..end].trim());
+                    }
+                }
+            }
+        }
+        offset = after;
+    }
+    None
+}
+
+fn parse_svg_length(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.ends_with('%') {
+        return None;
+    }
+    let num_str = trimmed
+        .strip_suffix("px")
+        .unwrap_or(trimmed)
+        .trim();
+    let val: f64 = num_str.parse().ok()?;
+    if val.is_finite() && val > 0.0 {
+        Some(val.round().clamp(1.0, 16384.0) as u32)
+    } else {
+        None
     }
 }
 
@@ -785,6 +879,75 @@ pub fn build_pixel_diff_png(
     bail!("kitty-images Cargo feature is disabled; cannot build pixel diff")
 }
 
+/// Rasterizes an SVG document into a PNG scaled uniformly to fit within `target_max_px`
+/// (clamped safely to `1..=2048` px per side) while preserving aspect ratio.
+#[cfg(feature = "svg-preview")]
+pub fn rasterize_svg_to_png(
+    svg_bytes: &[u8],
+    target_max_px: (u32, u32),
+) -> Result<PreparedPng> {
+    use std::sync::{Arc, OnceLock};
+
+    static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    let fontdb = FONTDB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    });
+
+    let options = resvg::usvg::Options {
+        fontdb: Arc::clone(fontdb),
+        ..resvg::usvg::Options::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &options)
+        .map_err(|e| anyhow::anyhow!("failed to parse SVG: {e}"))?;
+    let size = tree.size();
+    let nat_w = f64::from(size.width());
+    let nat_h = f64::from(size.height());
+    if !nat_w.is_finite() || !nat_h.is_finite() || nat_w <= 0.0 || nat_h <= 0.0 {
+        bail!("SVG has invalid or zero dimensions");
+    }
+
+    let source_width = nat_w.round().clamp(1.0, 16384.0) as u32;
+    let source_height = nat_h.round().clamp(1.0, 16384.0) as u32;
+
+    let max_w = target_max_px.0.clamp(1, 2048);
+    let max_h = target_max_px.1.clamp(1, 2048);
+    let scale = (f64::from(max_w) / nat_w).min(f64::from(max_h) / nat_h);
+
+    let pix_w = (nat_w * scale).round().clamp(1.0, 2048.0) as u32;
+    let pix_h = (nat_h * scale).round().clamp(1.0, 2048.0) as u32;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pix_w, pix_h)
+        .ok_or_else(|| anyhow::anyhow!("failed to allocate {pix_w}×{pix_h} SVG pixmap"))?;
+    let transform = resvg::tiny_skia::Transform::from_scale(
+        pix_w as f32 / size.width(),
+        pix_h as f32 / size.height(),
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    let png_bytes = pixmap
+        .encode_png()
+        .map_err(|e| anyhow::anyhow!("failed to encode rasterized SVG PNG: {e}"))?;
+
+    Ok(PreparedPng {
+        png_bytes,
+        source_width,
+        source_height,
+        encoded_width: pix_w,
+        encoded_height: pix_h,
+    })
+}
+
+/// Stub SVG rasterizer when the optional `svg-preview` Cargo feature is disabled.
+#[cfg(not(feature = "svg-preview"))]
+pub fn rasterize_svg_to_png(
+    _svg_bytes: &[u8],
+    _target_max_px: (u32, u32),
+) -> Result<PreparedPng> {
+    bail!("svg-preview feature is not enabled")
+}
+
 /// Computes the SHA-256 content key for caching Kitty image placements.
 pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -828,6 +991,7 @@ struct CacheEntry {
 struct KittyInner {
     supported: bool,
     cell_px: CellPixelSize,
+    generation: u64,
     next_id: u32,
     max_slots: usize,
     max_cache_bytes: usize,
@@ -923,6 +1087,7 @@ impl KittySession {
                 supported,
                 cell_px: CellPixelSize::new(cell_px.width_px, cell_px.height_px)
                     .unwrap_or(CellPixelSize::DEFAULT),
+                generation: 0,
                 next_id: ImageSlotId::MIN_ID,
                 max_slots: max_slots.max(1),
                 max_cache_bytes: max_cache_bytes.max(1),
@@ -942,8 +1107,17 @@ impl KittySession {
         self.inner.borrow().supported
     }
 
+    /// Monotonic counter incremented when Kitty support, cell pixel metrics, or all placements
+    /// are invalidated so cached layouts know when to re-stage placeholders.
+    pub fn generation(&self) -> u64 {
+        self.inner.borrow().generation
+    }
+
     pub fn set_supported(&self, supported: bool) {
         let mut inner = self.inner.borrow_mut();
+        if inner.supported == supported {
+            return;
+        }
         if inner.supported && !supported {
             encode_delete_all(&mut inner.pending_writes);
             for entry in inner.entries.values_mut() {
@@ -951,6 +1125,7 @@ impl KittySession {
             }
         }
         inner.supported = supported;
+        inner.generation = inner.generation.wrapping_add(1);
     }
 
     pub fn cell_pixel_size(&self) -> CellPixelSize {
@@ -966,6 +1141,7 @@ impl KittySession {
             return;
         }
         inner.cell_px = valid;
+        inner.generation = inner.generation.wrapping_add(1);
         let had_uploaded = inner.entries.values().any(|e| e.uploaded);
         inner.entries.clear();
         inner.total_cached_bytes = 0;
@@ -1195,6 +1371,7 @@ impl KittySession {
         let should_clear = inner.supported || inner.entries.values().any(|e| e.uploaded);
         inner.entries.clear();
         inner.total_cached_bytes = 0;
+        inner.generation = inner.generation.wrapping_add(1);
         if should_clear {
             encode_delete_all(&mut inner.pending_writes);
         }
@@ -1207,6 +1384,7 @@ impl KittySession {
         let had_uploaded = inner.entries.values().any(|e| e.uploaded);
         let should_clear = inner.supported || had_uploaded;
         inner.pending_writes.clear();
+        inner.generation = inner.generation.wrapping_add(1);
         for entry in inner.entries.values_mut() {
             entry.uploaded = false;
         }
@@ -1635,5 +1813,34 @@ mod tests {
         assert_eq!(format_pixel_count(1_234_567), "1,234,567");
         assert_eq!(format_dimensions(Some((800, 600))), "800×600");
         assert_eq!(format_dimensions(None), "unknown px");
+    }
+
+    #[test]
+    fn svg_dimension_probing_and_rasterization() {
+        let svg_wh = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#3366cc"/></svg>"##;
+        let svg_vb = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 160"><circle cx="80" cy="80" r="60" fill="#cc3366"/></svg>"##;
+
+        assert_eq!(probe_image_dimensions(svg_wh), Some((200, 100)));
+        assert_eq!(probe_image_dimensions(svg_vb), Some((320, 160)));
+
+        #[cfg(feature = "svg-preview")]
+        {
+            assert!(svg_preview_compiled());
+            let prepared = rasterize_svg_to_png(svg_wh, (400, 400)).expect("rasterize svg");
+            assert_eq!((prepared.source_width, prepared.source_height), (200, 100));
+            assert_eq!((prepared.encoded_width, prepared.encoded_height), (400, 200));
+            assert_eq!(
+                probe_image_dimensions(&prepared.png_bytes),
+                Some((400, 200))
+            );
+            assert!(rasterize_svg_to_png(b"not valid xml <<>", (200, 200)).is_err());
+        }
+
+        #[cfg(not(feature = "svg-preview"))]
+        {
+            assert!(!svg_preview_compiled());
+            let err = rasterize_svg_to_png(svg_wh, (400, 400)).unwrap_err();
+            assert!(err.to_string().contains("svg-preview"));
+        }
     }
 }
