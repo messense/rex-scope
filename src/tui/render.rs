@@ -10466,6 +10466,46 @@ esac
             "unexpected status when queueing behind pasted prompt: {:?}",
             app.status_message
         );
+
+        // 5. Stable Rex rejects `send --submit`, so the prompt is pasted and then submitted.
+        let current_rex = fs::read_to_string(&app.rex.as_ref().unwrap().rex_bin).unwrap();
+        let stable_rex = current_rex.replacen(
+            "case \"$1\" in\n",
+            "if [ \"$1 $2\" = 'send --submit' ]; then echo 'Error: unknown flag: --submit' >&2; exit 2; fi\n\
+             case \"$1\" in\n",
+            1,
+        );
+        assert_ne!(stable_rex, current_rex);
+        let empty_composer = "────────────────────\n> \n────────────────────\n";
+        let send_now = |app: &mut App, body: &str| {
+            fs::write(&composer_file, empty_composer).unwrap();
+            fs::write(&log_file, "").unwrap();
+            app.batch = Default::default();
+            app.state.threads.clear();
+            add_draft(app, 16, body);
+            app.open_preview();
+            app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+            let calls = fs::read_to_string(&log_file).unwrap();
+            let count = |call: &str| calls.lines().filter(|l| *l == call).count();
+            assert_eq!(app.state.threads[0].status, ThreadStatus::Sent);
+            assert_eq!(count("send -b block:agent-1"), 1, "{calls}");
+            count("send-key -b block:agent-1 enter")
+        };
+        let rex_bin = app.rex.as_ref().unwrap().rex_bin.clone();
+        fs::write(&rex_bin, &stable_rex).unwrap();
+        // Longer than a pipe buffer, which Rex never reads before it exits.
+        let long = "x".repeat(200_000);
+        assert_eq!(send_now(&mut app, &long), 1);
+        assert!(app.pending_paste_submit.is_none());
+        assert!(app.status_message.as_ref().unwrap().contains("Sent & submitted 1"));
+
+        // Enter is never pressed on an input box that does not show the prompt.
+        let hidden = stable_rex.replacen("body=$(cat)", "cat > /dev/null; body='something else'", 1);
+        assert_ne!(hidden, stable_rex);
+        fs::write(&rex_bin, hidden).unwrap();
+        assert_eq!(send_now(&mut app, "Check this"), 0);
+        assert!(app.pending_paste_submit.is_some());
+        assert!(app.status_message.as_ref().unwrap().contains("Shift+S to submit"));
     }
 
     #[cfg(unix)]

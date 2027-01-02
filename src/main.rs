@@ -1084,12 +1084,18 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                         let refs: Vec<&ReviewThread> = claimed.iter().collect();
                         let prompt =
                             agent::build_dispatch_prompt(&claimed_state, &refs, DispatchMode::Auto);
-                        if let Err(err) = rex_client.send_to_block(&block_id, &prompt, true) {
-                            let _ = store.mutate(state.id.as_str(), |st| {
-                                store::restore_claimed_threads_to_queued(st, &claimed);
-                                Ok(())
-                            });
-                            return Err(err);
+                        match rex_client.send_to_block(&block_id, &prompt, true) {
+                            Ok(rex::Delivery::Submitted) => {}
+                            Ok(rex::Delivery::Pasted) => write_stdout_line(&format!(
+                                "Could not confirm the pasted prompt in {block_id}. Press Enter there to submit it."
+                            ))?,
+                            Err(err) => {
+                                let _ = store.mutate(state.id.as_str(), |st| {
+                                    store::restore_claimed_threads_to_queued(st, &claimed);
+                                    Ok(())
+                                });
+                                return Err(err);
+                            }
                         }
                         total_flushed += claimed.len();
                     }

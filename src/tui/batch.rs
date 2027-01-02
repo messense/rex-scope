@@ -1,4 +1,5 @@
 use super::*;
+use crate::rex::Delivery;
 
 #[derive(Default)]
 pub(super) struct Batch {
@@ -402,10 +403,13 @@ impl App {
             return Err(e);
         }
         let count = ids.len();
+        let mut submitted = false;
         if !queue {
             let refs = originals.iter().collect::<Vec<_>>();
             let prompt = agent::build_dispatch_prompt(&self.state, &refs, DispatchMode::Auto);
-            if let Err(error) = rex.send_to_block(&block, &prompt, submit) {
+            let delivery = rex.send_to_block(&block, &prompt, submit);
+            submitted = matches!(delivery, Ok(Delivery::Submitted));
+            if let Err(error) = delivery {
                 let claimed_round = self.state.round;
                 self.state.round = round;
                 self.state.snapshots.truncate(snapshot_count);
@@ -431,7 +435,7 @@ impl App {
                 })?;
                 return Err(error);
             }
-            self.pending_paste_submit = (!submit).then(|| PendingPasteSubmit {
+            self.pending_paste_submit = (!submitted).then(|| PendingPasteSubmit {
                 block_id: block.clone(),
                 thread_ids: ids.clone(),
                 review_id: self.state.id.to_string(),
@@ -458,8 +462,12 @@ impl App {
                 "Queued {count} for {} when idle",
                 if submit { "submission" } else { "paste only" }
             ));
-        } else if submit {
+        } else if submitted {
             self.show_status(format!("Sent & submitted {count} thread(s) to agent ({block})."));
+        } else if submit {
+            self.show_warning(format!(
+                "Pasted {count} thread(s), but could not confirm the prompt · Shift+S to submit"
+            ));
         } else {
             self.show_status(format!(
                 "Pasted {count} thread(s) to agent ({block}) · Shift+S to submit"

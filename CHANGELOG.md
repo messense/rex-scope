@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Send directly to an agent on stable Rex, which has no `rex send --submit` yet. Scope pastes the prompt, waits until the agent shows it, then presses Enter.
 - Refuse to apply a suggestion when its lines changed after you wrote it. Save suggestions that have no comment, keep the editor open when it is empty, and make `Ctrl+C` cancel a comment before it quits.
 - Scroll with `PageUp`, `PageDown`, `Ctrl+U`, `Ctrl+D`, `Home` and `End`. Clicking a line no longer moves the view, and each file reopens where you left it. Unbound `Ctrl` and `Alt` combinations no longer act as the plain letter.
 - Edit comments, notes, searches and filters with a movable cursor, word movement and line deletion. `Ctrl+J` inserts a newline in every terminal, and `Shift+Enter` and `Ctrl+Enter` now work in Rex and other terminals with the Kitty keyboard protocol.

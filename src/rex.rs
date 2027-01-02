@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::process::{Command, Stdio};
 
 const KNOWN_AGENTS: &[&str] = &[
@@ -401,6 +402,17 @@ struct TerminalTitleResponse {
     title: Option<String>,
 }
 
+const PASTE_CHECKS: usize = 20;
+const PASTE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const PASTE_SETTLE: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Submitted,
+    /// The prompt is in the block's input box, and Enter was not pressed.
+    Pasted,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PastedPromptCheck {
     MatchesPastedPrompt,
@@ -441,11 +453,12 @@ impl RexClient {
             .spawn()
             .with_context(|| format!("failed to spawn {}", self.rex_bin.display()))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(stdin_bytes)
-                .context("failed to write stdin to rex")?;
-        }
+        // Rex can reject its arguments and exit before it reads a long prompt. Its own error
+        // explains that better than the broken pipe does.
+        let written = match child.stdin.take() {
+            Some(mut stdin) => stdin.write_all(stdin_bytes),
+            None => Ok(()),
+        };
 
         let output = child
             .wait_with_output()
@@ -461,6 +474,7 @@ impl RexClient {
             );
         }
 
+        written.context("failed to write stdin to rex")?;
         String::from_utf8(output.stdout).context("rex stdout was not valid UTF-8")
     }
 
@@ -537,14 +551,35 @@ impl RexClient {
         Ok(classify_program_status(&resp.records))
     }
 
-    pub fn send_to_block(&self, block_id: &str, text: &str, submit: bool) -> Result<()> {
-        let args: Vec<&str> = if submit {
-            vec!["send", "--submit", "-b", block_id]
-        } else {
-            vec!["send", "-b", block_id]
-        };
-        self.run_rex_with_stdin(&args, text.as_bytes())?;
-        Ok(())
+    /// Delivers a review prompt. An error means that nothing reached the block.
+    pub fn send_to_block(&self, block_id: &str, text: &str, submit: bool) -> Result<Delivery> {
+        if submit {
+            let args = ["send", "--submit", "-b", block_id];
+            match self.run_rex_with_stdin(&args, text.as_bytes()) {
+                Ok(_) => return Ok(Delivery::Submitted),
+                // Rex Server before 1.0.2 cannot paste and press Enter in one step.
+                Err(err) if err.to_string().contains("unknown flag: --submit") => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.run_rex_with_stdin(&["send", "-b", block_id], text.as_bytes())?;
+        if submit && self.submit_when_pasted(block_id) {
+            return Ok(Delivery::Submitted);
+        }
+        Ok(Delivery::Pasted)
+    }
+
+    /// Presses Enter once the block shows the prompt that was just pasted.
+    fn submit_when_pasted(&self, block_id: &str) -> bool {
+        let shown = (0..PASTE_CHECKS).any(|_| {
+            std::thread::sleep(PASTE_CHECK_INTERVAL);
+            self.inspect_pasted_prompt(block_id, "", &[]) == PastedPromptCheck::MatchesPastedPrompt
+        });
+        if shown {
+            // Agents can read an Enter right after a burst of input as part of the paste.
+            std::thread::sleep(PASTE_SETTLE);
+        }
+        shown && self.submit_block_input(block_id).is_ok()
     }
 
     pub fn submit_block_input(&self, block_id: &str) -> Result<()> {
