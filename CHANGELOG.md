@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 - Redesign the TUI with fewer backgrounds and more space. Threads show who speaks with 🧑 and 🤖, a name, and a colored bar. Rules and blank rows separate the brief, hunks, and files, and only code changes, threads, and popups keep a fill.
 - Say whose turn it is in the header, such as `Codex replied, 2 to check`, next to a progress bar. Click it to open what it names.
@@ -9,7 +9,9 @@
 - Show a finish screen once everything is reviewed, with open threads, checks the agent reported, and a summary to copy. `Enter` closes the review, and other keys go on with it.
 - Send the selected drafts with `Enter` in Preview. `l` shows the details that `Enter` used to show, and `s` still only pastes.
 - List changed lines outside every symbol, such as imports, in the Symbols view and count them toward progress. Rust constants, statics, and macros are symbols now.
-- Name each hunk after the symbol it changes instead of the one Git finds above it.
+- Name each hunk after the symbol it changes (including removed symbols for pure deletions) instead of the one Git finds above it, and omit repeated symbol names on consecutive visible hunks of the same symbol.
+- Fix adjacent-hunk filtering so old-file lines from a shifted neighbor hunk do not leak into the previous symbol.
+- Indent nested symbols under their parent in the Symbols view, tighten `+added −deleted` stat column spacing, and right-align footer status updates so action hints stay anchored on the left.
 - Show the keys for the current row with `?`, and all shortcuts with a second `?`.
 - Wrap code between words, and up to a width of 100 columns by default.
 - Follow Rex when it switches between light and dark.
@@ -19,6 +21,7 @@
 - Tell Rex when the agent replied or needs a decision, instead of showing the review as working until every thread is resolved.
 - Start the Last Turn scope when the linked agent starts working, so it no longer merges turns since the last send. Run `rex-scope install` again to update the Rex plugin and watcher for resume, Toggle, Quick Open, and Last Turn.
 - Remove the `[c:Comment] [x:Explain]` buttons on the selected line. Click the line number to comment, or right-click for an explanation.
+- Gate `MAX_PIXEL_DIFF_PIXELS` behind `kitty-images` so `--no-default-features` builds cleanly without warnings.
 
 ## 1.1.3
 
