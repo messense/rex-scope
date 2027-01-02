@@ -112,6 +112,18 @@ enum Commands {
         #[command(subcommand)]
         command: ConfigCommands,
     },
+    /// Diagnose Rex integration, agent skill, gh auth, LSP, Mermaid, and config
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List waiting agent replies, drafts, and open PR reviews for the Rex Review Inbox block
+    Inbox {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -481,8 +493,15 @@ struct InstallArgs {
 
 #[derive(Debug, Subcommand)]
 enum SkillCommands {
-    /// Install the rex-scope agent skill SKILL.md
+    /// Install the thin rex-scope agent skill SKILL.md
     Setup {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Print the full current rex-scope agent workflow guide
+    Show,
+    /// Check whether the installed SKILL.md matches this binary
+    Status {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
@@ -1595,7 +1614,149 @@ fn cmd_skill(cmd: SkillCommands) -> Result<()> {
             ))?;
             Ok(())
         }
+        SkillCommands::Show => {
+            write_stdout(install::AGENT_SKILL)?;
+            Ok(())
+        }
+        SkillCommands::Status { dir } => {
+            let target_dir = match dir {
+                Some(p) => p,
+                None => default_skill_dir()?,
+            };
+            match install::skill_status(&target_dir) {
+                install::InstallStatus::Current => write_stdout_line("current")?,
+                install::InstallStatus::Outdated(msg) => {
+                    write_stdout_line(&format!("outdated: {msg}"))?;
+                }
+                install::InstallStatus::Missing(msg) => {
+                    write_stdout_line(&format!("missing: {msg}"))?;
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+fn cmd_doctor(as_json: bool) -> Result<()> {
+    let skill_dir = default_skill_dir().ok();
+    let report = rex_scope::doctor::run_doctor(None, skill_dir.as_deref());
+    if as_json {
+        write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
+    } else {
+        write_stdout(&rex_scope::doctor::format_report(&report))?;
+    }
+    Ok(())
+}
+
+fn cmd_inbox(cwd: Option<PathBuf>, as_json: bool) -> Result<()> {
+    let store = Store::new()?;
+    let mut reviews = store.list_all()?;
+    if let Some(dir) = cwd.as_deref()
+        && let Ok(canon) = std::fs::canonicalize(dir)
+    {
+        let root_str = canon.to_string_lossy().to_string();
+        let matching: Vec<_> = reviews
+            .iter()
+            .filter(|r| r.repo_root == root_str || root_str.starts_with(&format!("{}/", r.repo_root)))
+            .cloned()
+            .collect();
+        if !matching.is_empty() {
+            reviews = matching;
+        }
+    }
+
+    let mut answered = Vec::new();
+    let mut waiting_agent = Vec::new();
+    let mut drafts = Vec::new();
+    let mut pull_requests = Vec::new();
+    let mut watch = Vec::new();
+
+    for rev in reviews
+        .into_iter()
+        .filter(|r| r.status == rex_scope::model::ReviewStatus::Active)
+    {
+        let repo_name = Path::new(&rev.repo_root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&rev.repo_root)
+            .to_owned();
+        let path = store.review_file_path(&rev.repo_root, rev.id.as_str());
+        if path.exists() {
+            watch.push(path.display().to_string());
+        }
+        if let Some(pr) = &rev.pr_scope {
+            let pr_drafts = rev
+                .threads
+                .iter()
+                .filter(|t| t.status.is_pending_send() || t.is_host_draft())
+                .count();
+            let pr_open = rev
+                .threads
+                .iter()
+                .filter(|t| t.status != ThreadStatus::Resolved)
+                .count();
+            pull_requests.push(serde_json::json!({
+                "review_id": rev.id.as_str(),
+                "repo_root": rev.repo_root,
+                "repo_name": repo_name,
+                "number": pr.number,
+                "title": pr.title,
+                "url": pr.url,
+                "drafts": pr_drafts,
+                "open": pr_open,
+            }));
+        }
+        for tr in &rev.threads {
+            if tr.status == ThreadStatus::Resolved {
+                continue;
+            }
+            let summary: String = tr
+                .body
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect();
+            let entry = serde_json::json!({
+                "review_id": rev.id.as_str(),
+                "thread_id": tr.id.as_str(),
+                "repo_root": rev.repo_root,
+                "repo_name": repo_name,
+                "file": tr.anchor.file,
+                "location": tr.anchor.location(),
+                "status": tr.status.label(),
+                "summary": summary,
+            });
+            if tr.status.is_waiting_on_human() {
+                answered.push(entry);
+            } else if tr.status.is_pending_send() {
+                drafts.push(entry);
+            } else {
+                waiting_agent.push(entry);
+            }
+        }
+    }
+
+    let payload = serde_json::json!({
+        "answered": answered,
+        "pull_requests": pull_requests,
+        "waiting_agent": waiting_agent,
+        "drafts": drafts,
+        "watch": watch,
+    });
+    if as_json {
+        write_stdout_line(&serde_json::to_string(&payload)?)?;
+    } else {
+        write_stdout_line(&format!(
+            "Inbox: {} answered, {} PR reviews, {} with agent, {} drafts",
+            payload["answered"].as_array().map_or(0, Vec::len),
+            payload["pull_requests"].as_array().map_or(0, Vec::len),
+            payload["waiting_agent"].as_array().map_or(0, Vec::len),
+            payload["drafts"].as_array().map_or(0, Vec::len),
+        ))?;
+    }
+    Ok(())
 }
 
 fn cmd_config(cmd: ConfigCommands) -> Result<()> {
@@ -1733,6 +1894,8 @@ fn run() -> Result<()> {
         }),
         Some(Commands::Propose(args)) => cmd_propose(args),
         Some(Commands::Config { command }) => cmd_config(command),
+        Some(Commands::Doctor { json }) => cmd_doctor(json),
+        Some(Commands::Inbox { cwd, json }) => cmd_inbox(cwd, json),
     }
 }
 
@@ -1937,6 +2100,26 @@ mod tests {
         let skill =
             Cli::try_parse_from(["rex-scope", "skill", "setup", "--dir", "/tmp/skills"]).unwrap();
         assert!(matches!(skill.command, Some(Commands::Skill { .. })));
+        let skill_show = Cli::try_parse_from(["rex-scope", "skill", "show"]).unwrap();
+        assert!(matches!(
+            skill_show.command,
+            Some(Commands::Skill { command: SkillCommands::Show })
+        ));
+        let skill_status = Cli::try_parse_from(["rex-scope", "skill", "status"]).unwrap();
+        assert!(matches!(
+            skill_status.command,
+            Some(Commands::Skill { command: SkillCommands::Status { .. } })
+        ));
+        let doctor = Cli::try_parse_from(["rex-scope", "doctor", "--json"]).unwrap();
+        assert!(matches!(
+            doctor.command,
+            Some(Commands::Doctor { json: true })
+        ));
+        let inbox = Cli::try_parse_from(["rex-scope", "inbox", "--json"]).unwrap();
+        assert!(matches!(
+            inbox.command,
+            Some(Commands::Inbox { json: true, .. })
+        ));
 
         let rex_block = Cli::try_parse_from(["rex-scope", "rex-block", "--no-resume"]).unwrap();
         assert!(matches!(
@@ -1999,6 +2182,9 @@ mod tests {
                 added: 3,
                 deleted: 1,
                 span_hash: "h".into(),
+                declaration_changed: false,
+                is_test: false,
+                body_range: None,
             }],
         }];
         let repo_files = vec!["Cargo.toml".to_string(), "src/auth.rs".to_string()];

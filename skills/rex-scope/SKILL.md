@@ -100,7 +100,7 @@ rex-scope note add --review "$id" --file src/main.rs --symbol main --kind ration
 rex-scope note import --review "$id" notes.json
 ```
 
-Batch input is a JSON array of objects with `file`, `message` and optional `kind` (`rationale`, `trade-off`, `risk`, `verification`). Target one `symbol`, a one-based `hunk`, or a `line` with optional `end_line` within one hunk. Use the new side except for deletion-only hunks. A symbol whose `change` is `removed` reports old-file line numbers, so target it by `symbol`. Omit the target for a whole-file note. Leave dismissals and review marks to the reviewer.
+Batch input is a JSON array of objects with `file`, `message`, optional `kind` (`rationale`, `trade-off`, `risk`, `verification`), and optional `evidence` (`ran`, `traced`, `suspected`). Target one `symbol`, a one-based `hunk`, or a `line` with optional `end_line` within one hunk. Use the new side except for deletion-only hunks. A symbol whose `change` is `removed` reports old-file line numbers, so target it by `symbol`. Omit the target for a whole-file note. Leave dismissals and review marks to the reviewer.
 
 ## 7. Review a Markdown plan interactively
 

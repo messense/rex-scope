@@ -20,6 +20,7 @@ pub(super) enum Command {
     Collapse,
     Expand,
     SwitchPane,
+    SwitchPanePrev,
     Leave,
 
     NextFile,
@@ -43,6 +44,9 @@ pub(super) enum Command {
     FoldFile,
     ExpandGap,
     ToggleContext,
+    CycleSkim,
+    CycleSkimPrev,
+    ToggleStepLens,
     ToggleWrap,
     ResetLayout,
     PanLeft,
@@ -85,6 +89,7 @@ pub(super) enum Command {
     NextNote,
     PreviousNote,
     AskNote,
+    PromoteNote,
     DismissNote,
 
     QuickOpen,
@@ -102,6 +107,7 @@ pub(super) enum Command {
     PickBranch,
     PickCommit,
     CycleScope,
+    CycleScopePrev,
     Checkouts,
     PullRequest,
     Rounds,
@@ -133,6 +139,7 @@ impl Command {
             Self::Collapse => "collapse",
             Self::Expand => "expand",
             Self::SwitchPane => "switch_pane",
+            Self::SwitchPanePrev => "switch_pane_prev",
             Self::Leave => "leave",
 
             Self::NextFile => "next_file",
@@ -156,6 +163,9 @@ impl Command {
             Self::FoldFile => "fold_file",
             Self::ExpandGap => "expand_gap",
             Self::ToggleContext => "toggle_context",
+            Self::CycleSkim => "cycle_skim",
+            Self::CycleSkimPrev => "cycle_skim_prev",
+            Self::ToggleStepLens => "toggle_step_lens",
             Self::ToggleWrap => "toggle_wrap",
             Self::ResetLayout => "reset_layout",
             Self::PanLeft => "pan_left",
@@ -198,6 +208,7 @@ impl Command {
             Self::NextNote => "next_note",
             Self::PreviousNote => "previous_note",
             Self::AskNote => "ask_note",
+            Self::PromoteNote => "promote_note",
             Self::DismissNote => "dismiss_note",
 
             Self::QuickOpen => "quick_open",
@@ -215,6 +226,7 @@ impl Command {
             Self::PickBranch => "pick_branch",
             Self::PickCommit => "pick_commit",
             Self::CycleScope => "cycle_scope",
+            Self::CycleScopePrev => "cycle_scope_prev",
             Self::Checkouts => "checkouts",
             Self::PullRequest => "pull_request",
             Self::Rounds => "rounds",
@@ -334,7 +346,8 @@ pub(super) const BINDINGS: &[Binding] = {
         bind(Move, Activate, &["Enter"], "Open, or expand and collapse"),
         bind(Move, Collapse, &["h", "Left", "Backspace", "Delete"], "Collapse, expand, or switch pane"),
         bind(Move, Expand, &["l", "Right"], "Collapse, expand, or switch pane"),
-        bind(Move, SwitchPane, &["Tab"], "Switch pane, or view when the rail is hidden"),
+        bind(Move, SwitchPane, &["Tab"], "Switch pane, or cycle view when the rail is hidden"),
+        bind(Move, SwitchPanePrev, &["Shift+Tab"], "Switch pane, or cycle view when the rail is hidden"),
         bind(Move, Leave, &["Esc"], "Clear the selection or go back"),
         bind(Files, PreviousFile, &["["], "Previous or next file"),
         bind(Files, NextFile, &["]"], "Previous or next file"),
@@ -356,6 +369,9 @@ pub(super) const BINDINGS: &[Binding] = {
         bind(Diff, GoToLine, &[":"], "Go to line"),
         bind(Diff, ExpandGap, &["e"], "Reveal 10 more context lines"),
         bind(Diff, ToggleContext, &["E"], "Show or hide all context"),
+        bind(Diff, CycleSkim, &["gs"], "Skim inline tests or new bodies"),
+        bind(Diff, CycleSkimPrev, &["gS"], "Skim inline tests or new bodies"),
+        bind(Diff, ToggleStepLens, &["gl"], "Focus only the active Brief step"),
         bind(Diff, FoldFile, &["Z"], "Fold or unfold the file"),
         bind(Diff, ToggleLayout, &["|"], "Unified or split"),
         bind(Diff, Preview, &["m"], "Markdown preview or image view"),
@@ -397,6 +413,7 @@ pub(super) const BINDINGS: &[Binding] = {
         bind(Guidance, NextNote, &["gn"], "Next or previous agent note"),
         bind(Guidance, PreviousNote, &["gN"], "Next or previous agent note"),
         bind(Guidance, AskNote, &["gq"], "Ask about the agent note"),
+        bind(Guidance, PromoteNote, &["gp"], "Promote agent note to a fix thread"),
         bind(Guidance, DismissNote, &["gx"], "Dismiss the agent note"),
         bind(Search, QuickOpen, &["Ctrl+P", "Ctrl+O"], "Open any file or symbol"),
         bind(Search, SearchChanges, &["/"], "Search changed files"),
@@ -409,7 +426,8 @@ pub(super) const BINDINGS: &[Binding] = {
         bind(Search, JumpBack, &["gb", "Ctrl+T", "Alt+Left", "Alt+B"], "Jump back or forward"),
         bind(Search, JumpForward, &["gF", "Alt+Right", "Alt+F"], "Jump back or forward"),
         bind(Scope, ScopeMenu, &["v"], "Choose what to review"),
-        bind(Scope, CycleScope, &["Shift+Tab"], "Next scope"),
+        bind(Scope, CycleScope, &["gv"], "Next or previous scope"),
+        bind(Scope, CycleScopePrev, &["gV"], "Next or previous scope"),
         bind(Scope, PickBranch, &["B"], "Compare with a branch"),
         bind(Scope, PickCommit, &["C"], "Review a commit or a range"),
         bind(Scope, Rounds, &["gR"], "Changes since a request"),
@@ -433,7 +451,7 @@ pub(super) const OTHER_KEYS: &[(&str, &[(&str, &str)])] = &[
             ("Enter", "Save the draft"),
             ("Ctrl+Enter Ctrl+S", "Send now"),
             ("Shift+Enter Ctrl+J", "New line"),
-            ("Tab", "Change the intent"),
+            ("Tab Shift+Tab", "Change the intent"),
             ("Alt+Left Alt+Right", "Move by word"),
             ("Ctrl+A Ctrl+E", "Start or end of line"),
             ("Ctrl+W Ctrl+U Ctrl+K", "Delete word, to start, to end"),
@@ -755,8 +773,68 @@ impl App {
                 self.expand_gap_at_cursor(10);
             }
             Command::ToggleContext => {
-                self.expand_all_context = !self.expand_all_context;
+                self.folds.expand_all_context = !self.folds.expand_all_context;
                 self.clamp_diff_cursor();
+            }
+            Command::CycleSkim | Command::CycleSkimPrev => {
+                let level = if matches!(command, Command::CycleSkim) {
+                    self.folds.cycle_skim_level()
+                } else {
+                    self.folds.cycle_skim_level_prev()
+                };
+                if level != SkimLevel::Everything && self.view_mode == ViewMode::SymbolTree {
+                    self.view_mode = ViewMode::FullFileDiff;
+                    self.focus = Focus::Main;
+                }
+                self.clamp_diff_cursor();
+                self.show_status(format!("Skim: {}.", level.label()));
+            }
+            Command::ToggleStepLens => {
+                let Some(steps_len) = self
+                    .state
+                    .brief
+                    .as_ref()
+                    .map(|b| b.steps.len())
+                    .filter(|&n| n > 0)
+                else {
+                    self.show_status("No walkthrough steps in this review.".into());
+                    return;
+                };
+                let on = self.folds.toggle_step_lens();
+                if on {
+                    if self.guidance.step.is_none() {
+                        let active_path = self.active_file().map(|f| f.path.as_str());
+                        let step_idx = self
+                            .state
+                            .brief
+                            .as_ref()
+                            .and_then(|b| {
+                                active_path.and_then(|p| {
+                                    b.steps.iter().position(|s| s.file == p)
+                                })
+                            })
+                            .unwrap_or(0)
+                            .min(steps_len - 1);
+                        self.guidance.step = Some(step_idx);
+                    }
+                    if self.view_mode == ViewMode::SymbolTree {
+                        self.view_mode = ViewMode::FullFileDiff;
+                        self.focus = Focus::Main;
+                    }
+                    if let Some(target_line) = self
+                        .active_file()
+                        .and_then(|f| self.active_step_symbol_for(f))
+                        .map(|s| s.start_line)
+                    {
+                        self.open_in_full_file_at(target_line);
+                    }
+                }
+                self.clamp_diff_cursor();
+                self.show_status(if on {
+                    "Brief step lens on (code outside active step folded).".into()
+                } else {
+                    "Brief step lens off.".into()
+                });
             }
             Command::SymbolTree => {
                 self.exit_svg_preview();
@@ -790,7 +868,8 @@ impl App {
                 self.clear_selection();
                 self.handle_open_in_file();
             }
-            Command::SwitchPane => {
+            Command::SwitchPane | Command::SwitchPanePrev => {
+                let forward = matches!(command, Command::SwitchPane);
                 self.clear_selection();
                 if self.is_rail_visible(self.last_width) {
                     self.focus = match self.focus {
@@ -798,12 +877,13 @@ impl App {
                         Focus::Main => Focus::FileRail,
                     };
                 } else {
-                    self.toggle_narrow_view();
+                    self.step_view_mode(forward);
                 }
             }
-            Command::CycleScope => {
+            Command::CycleScope | Command::CycleScopePrev => {
+                let forward = matches!(command, Command::CycleScope);
                 self.clear_selection();
-                self.cycle_scope();
+                self.cycle_scope_dir(forward);
             }
             Command::PreviousFile => {
                 self.clear_selection();
@@ -952,8 +1032,9 @@ impl App {
             }
             Command::NextNote => self.step_note(true),
             Command::PreviousNote => self.step_note(false),
-            Command::AskNote => self.act_on_note(true),
-            Command::DismissNote => self.act_on_note(false),
+            Command::AskNote => self.act_on_note(guidance::NoteAction::Ask),
+            Command::PromoteNote => self.act_on_note(guidance::NoteAction::Promote),
+            Command::DismissNote => self.act_on_note(guidance::NoteAction::Dismiss),
             Command::NextStep => self.step_walkthrough(true),
             Command::PreviousStep => self.step_walkthrough(false),
             Command::FilterPaths => self.edit_path_filter(),
@@ -982,7 +1063,10 @@ mod tests {
         assert!(!seen.contains("g"));
         let press = |code, modifiers| lookup(KeyEvent::new(code, modifiers), false);
         assert_eq!(press(KeyCode::Char('D'), KeyModifiers::SHIFT), Some(Command::ExternalDiff));
-        assert_eq!(press(KeyCode::BackTab, KeyModifiers::SHIFT), Some(Command::CycleScope));
+        assert_eq!(press(KeyCode::BackTab, KeyModifiers::SHIFT), Some(Command::SwitchPanePrev));
+        assert_eq!(lookup(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), true), Some(Command::CycleScope));
+        assert_eq!(lookup(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT), true), Some(Command::CycleScopePrev));
+        assert_eq!(lookup(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT), true), Some(Command::CycleSkimPrev));
         assert_eq!(press(KeyCode::Down, KeyModifiers::SHIFT), Some(Command::ExtendDown));
         assert_eq!(press(KeyCode::PageDown, KeyModifiers::SHIFT), Some(Command::PageDown));
         assert_eq!(press(KeyCode::Char('d'), KeyModifiers::CONTROL), Some(Command::HalfPageDown));

@@ -102,7 +102,12 @@ struct RawSymbol {
 ///
 /// Symbols that the hunks deleted come back as `Removed`, next to the code that follows them.
 pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<SymbolNode> {
-    let Some(mut symbols) = parse_symbols(path, content) else {
+    let lang = detect_lang(path);
+    let Some(ParsedFile {
+        mut symbols,
+        import_ranges: new_imports,
+    }) = parse_symbols(path, content)
+    else {
         return Vec::new();
     };
     let current = symbols.len();
@@ -116,8 +121,11 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
         .then(|| OldFile::restore(content, hunks))
         .flatten();
     let mut insert_at = Vec::new();
+    let mut old_imports: Option<Vec<(u32, u32)>> = None;
     if let Some(old) = &old {
-        for sym in old.removed_symbols(path, &symbols, &changes) {
+        let (removed_syms, parsed_old_imports) = old.removed_symbols(path, &symbols, &changes);
+        old_imports = parsed_old_imports;
+        for sym in removed_syms {
             insert_at.push(old.lines[sym.start_line as usize - 1].next_new);
             symbols.push(sym);
         }
@@ -129,16 +137,25 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
 
     let removed = symbols.split_off(current);
     let lines: Vec<&str> = content.lines().collect();
-    let nodes = build_nodes(symbols, &lines, |sym| {
+    let nodes = build_nodes(path, lang, symbols, &lines, |sym, body_range| {
         let (added, deleted) = changes.overlap(sym.start_line, sym.end_line);
-        (changes.classify(sym, added, deleted), added, deleted)
+        let change = changes.classify(sym, added, deleted);
+        let decl_changed =
+            is_declaration_changed(lang, sym, change, body_range, &lines, &changes);
+        (change, added, deleted, decl_changed)
     });
     let Some(old) = old.filter(|_| !removed.is_empty()) else {
-        return with_loose_changes(nodes, if pure_deletion_diff { &[] } else { hunks });
+        return with_loose_changes(
+            lang,
+            nodes,
+            if pure_deletion_diff { &[] } else { hunks },
+            &new_imports,
+            old_imports.as_deref(),
+        );
     };
     let old_lines: Vec<&str> = old.lines.iter().map(|l| l.text).collect();
-    let removed = build_nodes(removed, &old_lines, |sym| {
-        (SymbolChange::Removed, 0, old.deleted_in(sym))
+    let removed = build_nodes(path, lang, removed, &old_lines, |sym, _| {
+        (SymbolChange::Removed, 0, old.deleted_in(sym), false)
     });
 
     let mut removed = insert_at.into_iter().zip(removed).peekable();
@@ -150,19 +167,181 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
         out.push(node);
     }
     out.extend(removed.map(|(_, gone)| gone));
-    with_loose_changes(out, hunks)
+    with_loose_changes(lang, out, hunks, &new_imports, old_imports.as_deref())
 }
 
-/// The kind of entry that stands for changed lines outside every symbol, such as imports.
-pub const LOOSE_KIND: &str = "lines";
+/// The kind of entry that stands for changed top-level code outside every symbol.
+pub const LOOSE_KIND: &str = "top-level";
 
-/// Adds one entry per hunk for its changed lines that no symbol covers, so every change is listed
-/// and counts toward progress.
-fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<SymbolNode> {
+fn is_comment_line(lang: Option<LangKind>, trimmed: &str) -> bool {
+    match lang {
+        Some(LangKind::Markdown | LangKind::Json) | None => false,
+        Some(LangKind::Lua) => trimmed.starts_with("--"),
+        Some(LangKind::Python | LangKind::Ruby | LangKind::Bash | LangKind::Toml | LangKind::Yaml) => {
+            trimmed.starts_with('#')
+        }
+        Some(LangKind::Hcl) => {
+            trimmed.starts_with('#')
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with('*')
+                || trimmed.starts_with("*/")
+        }
+        Some(
+            LangKind::Rust
+            | LangKind::TypeScript
+            | LangKind::Tsx
+            | LangKind::JavaScript
+            | LangKind::Go
+            | LangKind::C
+            | LangKind::Cpp
+            | LangKind::Cuda
+            | LangKind::Java
+            | LangKind::CSharp
+            | LangKind::Swift
+            | LangKind::Kotlin
+            | LangKind::Php
+            | LangKind::Zig,
+        ) => {
+            trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with('*')
+                || trimmed.starts_with("*/")
+        }
+    }
+}
+
+fn is_attachable_line_comment(lang: LangKind, trimmed: &str) -> bool {
+    match lang {
+        LangKind::Rust | LangKind::Zig => {
+            trimmed.starts_with("//") && !trimmed.starts_with("//!")
+        }
+        LangKind::Lua => trimmed.starts_with("--"),
+        LangKind::Python | LangKind::Ruby | LangKind::Bash => {
+            trimmed.starts_with('#') && !trimmed.starts_with("#!")
+        }
+        LangKind::TypeScript
+        | LangKind::Tsx
+        | LangKind::JavaScript
+        | LangKind::Go
+        | LangKind::C
+        | LangKind::Cpp
+        | LangKind::Cuda
+        | LangKind::Java
+        | LangKind::CSharp
+        | LangKind::Swift
+        | LangKind::Kotlin
+        | LangKind::Php => trimmed.starts_with("//"),
+        LangKind::Markdown | LangKind::Hcl | LangKind::Toml | LangKind::Yaml | LangKind::Json => {
+            false
+        }
+    }
+}
+
+fn supports_c_block_comments(lang: LangKind) -> bool {
+    matches!(
+        lang,
+        LangKind::Rust
+            | LangKind::TypeScript
+            | LangKind::Tsx
+            | LangKind::JavaScript
+            | LangKind::Go
+            | LangKind::C
+            | LangKind::Cpp
+            | LangKind::Cuda
+            | LangKind::Java
+            | LangKind::CSharp
+            | LangKind::Swift
+            | LangKind::Kotlin
+            | LangKind::Php
+    )
+}
+
+fn is_import_line_heuristic(lang: Option<LangKind>, trimmed: &str) -> bool {
+    match lang {
+        Some(LangKind::Rust) => {
+            trimmed.starts_with("use ")
+                || trimmed.starts_with("pub use ")
+                || trimmed.starts_with("pub(") && trimmed.contains(") use ")
+                || trimmed.starts_with("extern crate ")
+        }
+        Some(LangKind::TypeScript | LangKind::Tsx | LangKind::JavaScript) => {
+            trimmed.starts_with("import ") || trimmed.starts_with("import{")
+        }
+        Some(LangKind::Python) => {
+            trimmed.starts_with("import ") || trimmed.starts_with("from ")
+        }
+        Some(LangKind::Go | LangKind::Java | LangKind::Swift | LangKind::Kotlin) => {
+            trimmed.starts_with("import ")
+        }
+        Some(LangKind::C | LangKind::Cpp | LangKind::Cuda) => {
+            trimmed.starts_with("#include ") || trimmed.starts_with("#include<")
+        }
+        Some(LangKind::CSharp) => {
+            trimmed.starts_with("using ") || trimmed.starts_with("global using ")
+        }
+        Some(LangKind::Php) => trimmed.starts_with("use "),
+        Some(LangKind::Ruby) => {
+            trimmed.starts_with("require ")
+                || trimmed.starts_with("require(")
+                || trimmed.starts_with("require_relative ")
+                || trimmed.starts_with("require_relative(")
+        }
+        _ => false,
+    }
+}
+
+fn first_non_comment_line(lang: Option<LangKind>, lines: &[&str], start: u32, end: u32) -> u32 {
+    let end_idx = (end.saturating_sub(1) as usize).min(lines.len().saturating_sub(1));
+    let start_idx = (start.saturating_sub(1) as usize).min(end_idx);
+    for (idx, line) in lines.iter().enumerate().take(end_idx + 1).skip(start_idx) {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !is_comment_line(lang, trimmed) {
+            return idx as u32 + 1;
+        }
+    }
+    start
+}
+
+fn trim_leading_comment_blocks(lang: Option<LangKind>, seg: &mut Vec<(u32, &str)>) {
+    while let Some(blank_pos) = seg.iter().position(|(_, t)| t.is_empty()) {
+        if blank_pos > 0
+            && seg[..blank_pos]
+                .iter()
+                .all(|(_, t)| t.is_empty() || is_comment_line(lang, t))
+        {
+            seg.drain(..=blank_pos);
+            while seg.first().is_some_and(|(_, t)| t.is_empty()) {
+                seg.remove(0);
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Adds one entry per contiguous run of changed top-level code outside every symbol and import
+/// block (split at covered symbol/import boundaries so whole-file hunks never span symbols).
+fn with_loose_changes(
+    lang: Option<LangKind>,
+    mut symbols: Vec<SymbolNode>,
+    hunks: &[DiffHunk],
+    new_imports: &[(u32, u32)],
+    old_imports: Option<&[(u32, u32)]>,
+) -> Vec<SymbolNode> {
     let covers = |removed: bool, line: u32| {
         symbols
             .iter()
             .any(|s| s.is_removed() == removed && (s.start_line..=s.end_line).contains(&line))
+    };
+    let is_import = |removed: bool, line: u32, trimmed: &str| {
+        if !removed {
+            new_imports.iter().any(|&(s, e)| (s..=e).contains(&line))
+        } else if let Some(ranges) = old_imports {
+            ranges.iter().any(|&(s, e)| (s..=e).contains(&line))
+        } else {
+            is_import_line_heuristic(lang, trimmed)
+        }
     };
     // Same rule as `HunkIndex::overlap`: a deletion right before a symbol is part of it only if
     // the next added line replaces the symbol's first line.
@@ -174,46 +353,62 @@ fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<S
     };
     // Parsed names can contain punctuation too. Keep their IDs and skip any they already use.
     let mut loose_ids = (1..)
-        .map(|n| if n == 1 { "(lines)".to_owned() } else { format!("(lines)#{n}") })
+        .map(|n| {
+            if n == 1 {
+                "(top-level)".to_owned()
+            } else {
+                format!("(top-level)#{n}")
+            }
+        })
         .filter(|id| !symbols.iter().any(|s| s.id == *id));
     let mut loose = Vec::new();
-    for hunk in hunks {
-        let (mut added, mut deleted) = (Vec::new(), Vec::new());
-        let mut next_new = hunk.new_start;
-        for (i, line) in hunk.lines.iter().enumerate() {
-            let text = line.text.trim();
-            match (line.kind, line.old_line, line.new_line) {
-                (DiffLineKind::Add, _, Some(new)) if !covers(false, new) => added.push((new, text)),
-                (DiffLineKind::Delete, Some(old), _) => {
-                    let replaced = hunk.lines[i..]
-                        .iter()
-                        .find(|l| l.kind != DiffLineKind::Delete)
-                        .is_some_and(|l| l.kind == DiffLineKind::Add);
-                    if !covers(true, old) && !owns_deletion(next_new, replaced) {
-                        deleted.push((old, text));
-                    }
-                }
-                _ => {}
-            }
-            if let Some(new) = line.new_line {
-                next_new = new + 1;
-            }
+
+    let mut flush_segment = |hunk_new_start: u32,
+                             added: &mut Vec<(u32, &str)>,
+                             deleted: &mut Vec<(u32, &str)>| {
+        if added.is_empty() && deleted.is_empty() {
+            return;
         }
+        // Trim leading and trailing blank lines unless blank additions are the only replacement
+        // for deleted non-blank lines.
+        let keep_blank_replacement = deleted.iter().any(|(_, t)| !t.is_empty())
+            && added.iter().all(|(_, t)| t.is_empty());
+        if !keep_blank_replacement {
+            while added.first().is_some_and(|(_, t)| t.is_empty()) {
+                added.remove(0);
+            }
+            while added.last().is_some_and(|(_, t)| t.is_empty()) {
+                added.pop();
+            }
+            while deleted.first().is_some_and(|(_, t)| t.is_empty()) {
+                deleted.remove(0);
+            }
+            while deleted.last().is_some_and(|(_, t)| t.is_empty()) {
+                deleted.pop();
+            }
+            trim_leading_comment_blocks(lang, added);
+            trim_leading_comment_blocks(lang, deleted);
+        }
+
+        let shown = if added.is_empty() { &*deleted } else { &*added };
+        let Some((_, name)) = shown
+            .iter()
+            .chain(deleted.iter())
+            .find(|(_, text)| !text.is_empty() && !is_comment_line(lang, text))
+        else {
+            // Pure blank or comment-only loose blocks do not warrant a symbol row.
+            added.clear();
+            deleted.clear();
+            return;
+        };
+
         let change = match (added.is_empty(), deleted.is_empty()) {
             (false, true) => SymbolChange::Added,
             (true, _) => SymbolChange::Removed,
             (false, false) => SymbolChange::Changed,
         };
-        let shown = if added.is_empty() { &deleted } else { &added };
-        let Some((_, name)) = shown
-            .iter()
-            .chain(deleted.iter())
-            .find(|(_, text)| !text.is_empty())
-        else {
-            continue;
-        };
         let mut hasher = Sha256::new();
-        for (_, text) in deleted.iter().chain(&added) {
+        for (_, text) in deleted.iter().chain(added.iter()) {
             hasher.update(text.as_bytes());
             hasher.update(b"\n");
         }
@@ -230,8 +425,55 @@ fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<S
             added: added.len(),
             deleted: deleted.len(),
             span_hash: hex::encode(hasher.finalize()),
+            declaration_changed: false,
+            is_test: false,
+            body_range: None,
         };
-        loose.push((added.first().map_or(hunk.new_start, |(line, _)| *line), node));
+        let insert_at = added.first().map_or(hunk_new_start, |(line, _)| *line);
+        loose.push((insert_at, node));
+        added.clear();
+        deleted.clear();
+    };
+
+    for hunk in hunks {
+        let (mut added, mut deleted) = (Vec::new(), Vec::new());
+        let mut next_new = hunk.new_start;
+        for (i, line) in hunk.lines.iter().enumerate() {
+            let text = line.text.trim();
+            match (line.kind, line.old_line, line.new_line) {
+                (DiffLineKind::Add, _, Some(new)) => {
+                    if covers(false, new) || is_import(false, new, text) {
+                        flush_segment(next_new, &mut added, &mut deleted);
+                    } else {
+                        added.push((new, text));
+                    }
+                }
+                (DiffLineKind::Delete, Some(old), _) => {
+                    let replaced = hunk.lines[i..]
+                        .iter()
+                        .find(|l| l.kind != DiffLineKind::Delete)
+                        .is_some_and(|l| l.kind == DiffLineKind::Add);
+                    if covers(true, old)
+                        || owns_deletion(next_new, replaced)
+                        || is_import(true, old, text)
+                    {
+                        flush_segment(next_new, &mut added, &mut deleted);
+                    } else {
+                        deleted.push((old, text));
+                    }
+                }
+                (DiffLineKind::Context, _, Some(new))
+                    if covers(false, new) || is_import(false, new, text) =>
+                {
+                    flush_segment(next_new, &mut added, &mut deleted);
+                }
+                _ => {}
+            }
+            if let Some(new) = line.new_line {
+                next_new = new + 1;
+            }
+        }
+        flush_segment(hunk.new_start, &mut added, &mut deleted);
     }
     for (at, node) in loose {
         let place = symbols
@@ -243,8 +485,14 @@ fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<S
     symbols
 }
 
-/// Parses `content` into symbols whose IDs can still repeat, or returns `None` when it is not parsable.
-fn parse_symbols(path: &str, content: &str) -> Option<Vec<RawSymbol>> {
+struct ParsedFile {
+    symbols: Vec<RawSymbol>,
+    import_ranges: Vec<(u32, u32)>,
+}
+
+/// Parses `content` into symbols (whose IDs can still repeat) plus top-level import line ranges,
+/// or returns `None` when it is not parsable.
+fn parse_symbols(path: &str, content: &str) -> Option<ParsedFile> {
     if content.len() > crate::highlight::MAX_HIGHLIGHT_FILE_BYTES
         || Path::new(path)
             .file_name()
@@ -263,7 +511,10 @@ fn parse_symbols(path: &str, content: &str) -> Option<Vec<RawSymbol>> {
         return None;
     }
     Some(match lang_kind {
-        LangKind::Markdown => extract_markdown_symbols(&lines),
+        LangKind::Markdown => ParsedFile {
+            symbols: extract_markdown_symbols(&lines),
+            import_ranges: Vec::new(),
+        },
         other => {
             let language = ts_language(other)?;
             let mut parser = Parser::new();
@@ -271,24 +522,330 @@ fn parse_symbols(path: &str, content: &str) -> Option<Vec<RawSymbol>> {
                 return None;
             }
             let tree = parser.parse(content, None)?;
-            let mut out = Vec::new();
-            collect_ts_symbols(other, tree.root_node(), content.as_bytes(), &lines, None, 0, &mut out);
-            out
+            let mut symbols = Vec::new();
+            collect_ts_symbols(
+                other,
+                tree.root_node(),
+                content.as_bytes(),
+                &lines,
+                None,
+                0,
+                &mut symbols,
+            );
+            let mut import_ranges = Vec::new();
+            collect_import_ranges(other, tree.root_node(), content.as_bytes(), &mut import_ranges);
+            attach_leading_comments(other, &lines, &import_ranges, &mut symbols);
+            ParsedFile {
+                symbols,
+                import_ranges,
+            }
         }
     })
 }
 
+fn attach_leading_comments(
+    lang: LangKind,
+    lines: &[&str],
+    import_ranges: &[(u32, u32)],
+    symbols: &mut [RawSymbol],
+) {
+    if matches!(
+        lang,
+        LangKind::Markdown | LangKind::Hcl | LangKind::Toml | LangKind::Yaml | LangKind::Json
+    ) {
+        return;
+    }
+    for idx in 0..symbols.len() {
+        let sym_start = symbols[idx].start_line;
+        let sym_end = symbols[idx].end_line;
+        if sym_start <= 1 {
+            continue;
+        }
+        let mut floor = 1u32;
+        for prev in &symbols[..idx] {
+            if prev.end_line < sym_start {
+                floor = floor.max(prev.end_line + 1);
+            } else if prev.start_line < sym_start && prev.end_line >= sym_end {
+                floor = floor.max(prev.start_line + 1);
+            }
+        }
+        for &(_, imp_end) in import_ranges {
+            if imp_end < sym_start {
+                floor = floor.max(imp_end + 1);
+            }
+        }
+        let mut cur = sym_start - 1;
+        let mut new_start = sym_start;
+        while cur >= floor {
+            let trimmed = lines
+                .get(cur.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or("")
+                .trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if is_attachable_line_comment(lang, trimmed) {
+                new_start = cur;
+                cur = cur.saturating_sub(1);
+                continue;
+            }
+            if supports_c_block_comments(lang) && trimmed.ends_with("*/") {
+                if let Some(open_pos) = trimmed.find("/*") {
+                    if trimmed[open_pos..].starts_with("/*!") {
+                        break;
+                    }
+                    new_start = cur;
+                    cur = cur.saturating_sub(1);
+                    continue;
+                }
+                let mut open = cur.saturating_sub(1);
+                let mut found_open = None;
+                while open >= floor {
+                    let t = lines
+                        .get(open.saturating_sub(1) as usize)
+                        .copied()
+                        .unwrap_or("")
+                        .trim();
+                    if let Some(pos) = t.find("/*") {
+                        if !t[pos..].starts_with("/*!") && !t[pos + 2..].contains("*/") {
+                            found_open = Some(open);
+                        }
+                        break;
+                    }
+                    if t.contains("*/") {
+                        break;
+                    }
+                    open = open.saturating_sub(1);
+                }
+                if let Some(open_line) = found_open {
+                    new_start = open_line;
+                    cur = open_line.saturating_sub(1);
+                    continue;
+                }
+            }
+            break;
+        }
+        symbols[idx].start_line = new_start;
+    }
+}
+
+fn collect_import_ranges(
+    lang: LangKind,
+    node: Node<'_>,
+    src: &[u8],
+    out: &mut Vec<(u32, u32)>,
+) {
+    let mut cursor = node.walk();
+    let mut pending_attr_start: Option<u32> = None;
+    for child in node.children(&mut cursor) {
+        let start = child.start_position().row as u32 + 1;
+        let end = child.end_position().row as u32 + 1;
+        match (lang, child.kind()) {
+            (LangKind::Rust, "attribute_item") => {
+                pending_attr_start.get_or_insert(start);
+            }
+            (LangKind::Rust, "line_comment" | "block_comment") => {}
+            (LangKind::Rust, "use_declaration" | "extern_crate_declaration") => {
+                out.push((pending_attr_start.take().unwrap_or(start), end));
+            }
+            (LangKind::Rust, _) => {
+                pending_attr_start = None;
+            }
+            (
+                LangKind::TypeScript | LangKind::Tsx | LangKind::JavaScript,
+                "import_statement" | "import_alias",
+            ) => out.push((start, end)),
+            (
+                LangKind::Python,
+                "import_statement" | "import_from_statement" | "future_import_statement",
+            ) => out.push((start, end)),
+            (LangKind::Go, "import_declaration") => out.push((start, end)),
+            (LangKind::C | LangKind::Cpp | LangKind::Cuda, "preproc_include") => {
+                out.push((start, end));
+            }
+            (
+                LangKind::C | LangKind::Cpp | LangKind::Cuda,
+                "preproc_if"
+                | "preproc_ifdef"
+                | "preproc_else"
+                | "preproc_elif"
+                | "linkage_specification",
+            ) => collect_import_ranges(lang, child, src, out),
+            (LangKind::Java | LangKind::Swift, "import_declaration") => out.push((start, end)),
+            (LangKind::CSharp, "using_directive") => out.push((start, end)),
+            (
+                LangKind::CSharp,
+                "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list",
+            ) => collect_import_ranges(lang, child, src, out),
+            (LangKind::Kotlin, "import_header") => out.push((start, end)),
+            (LangKind::Kotlin, "import_list") => collect_import_ranges(lang, child, src, out),
+            (LangKind::Php, "namespace_use_declaration") => out.push((start, end)),
+            (LangKind::Php, "program" | "namespace_definition" | "compound_statement") => {
+                collect_import_ranges(lang, child, src, out);
+            }
+            (LangKind::Ruby, "call") => {
+                if child
+                    .child_by_field_name("method")
+                    .is_some_and(|m| {
+                        matches!(node_text(m, src), "require" | "require_relative" | "autoload")
+                    })
+                {
+                    out.push((start, end));
+                }
+            }
+            (LangKind::Lua, "variable_declaration" | "assignment_statement") => {
+                let text = node_text(child, src);
+                if text.contains("require(") || text.contains("require \"") || text.contains("require '") {
+                    out.push((start, end));
+                }
+            }
+            (LangKind::Zig, "variable_declaration")
+                if node_text(child, src).contains("@import(") =>
+            {
+                out.push((start, end));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_function_like(kind: &str) -> bool {
+    matches!(
+        kind,
+        "fn" | "function" | "method" | "constructor" | "def" | "func" | "test" | "macro"
+    )
+}
+
+fn is_contract_type_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "struct" | "enum" | "trait" | "interface" | "type" | "typedef" | "protocol" | "record" | "union"
+    )
+}
+
+fn compute_body_range(lang: Option<LangKind>, sym: &RawSymbol, lines: &[&str]) -> Option<(u32, u32)> {
+    if !is_function_like(&sym.kind) || sym.end_line < sym.start_line.saturating_add(2) {
+        return None;
+    }
+    let start_idx = sym.start_line.saturating_sub(1) as usize;
+    let end_idx = (sym.end_line.saturating_sub(1) as usize).min(lines.len().saturating_sub(1));
+    if start_idx >= end_idx {
+        return None;
+    }
+    let is_python = lang == Some(LangKind::Python);
+    let is_ruby_or_lua = matches!(lang, Some(LangKind::Ruby | LangKind::Lua | LangKind::Bash));
+    let mut header_idx = None;
+    for (idx, line) in lines.iter().enumerate().take(end_idx).skip(start_idx) {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("#[")
+            || trimmed.starts_with('@')
+            || is_comment_line(lang, trimmed)
+        {
+            continue;
+        }
+        if (is_python && trimmed.ends_with(':')) || is_ruby_or_lua || trimmed.contains('{') {
+            header_idx = Some(idx);
+            break;
+        }
+    }
+    let header = header_idx?;
+    let body_start = header as u32 + 2; // 1-based line after header
+    let last_trimmed = lines.get(end_idx).copied().unwrap_or("").trim();
+    let end_is_closer = matches!(last_trimmed, "}" | "};" | "}," | "end" | "fi");
+    let body_end = if end_is_closer {
+        sym.end_line.saturating_sub(1)
+    } else {
+        sym.end_line
+    };
+    (body_end >= body_start).then_some((body_start, body_end))
+}
+
+fn is_declaration_changed(
+    lang: Option<LangKind>,
+    sym: &RawSymbol,
+    change: SymbolChange,
+    body_range: Option<(u32, u32)>,
+    lines: &[&str],
+    changes: &HunkIndex,
+) -> bool {
+    if change != SymbolChange::Changed {
+        return false;
+    }
+    if is_contract_type_kind(&sym.kind) {
+        return true;
+    }
+    let decl_start = first_non_comment_line(lang, lines, sym.start_line, sym.end_line);
+    let decl_end = body_range
+        .map(|(body_start, _)| body_start.saturating_sub(1).max(decl_start))
+        .unwrap_or(decl_start);
+    let (added, deleted) = changes.overlap(decl_start, decl_end);
+    added > 0 || deleted > 0
+}
+
+fn is_inline_test_symbol(path: &str, lang: Option<LangKind>, sym: &RawSymbol, lines: &[&str]) -> bool {
+    let decl_start = first_non_comment_line(lang, lines, sym.start_line, sym.end_line);
+    let start_idx = decl_start.saturating_sub(1) as usize;
+    let check_end = (start_idx + 4).min(lines.len());
+    let head = &lines[start_idx..check_end];
+    if sym.kind == "test" {
+        return true;
+    }
+    match lang {
+        Some(LangKind::Rust) => head.iter().any(|l| {
+            let t = l.trim();
+            t.starts_with("#[test")
+                || t.starts_with("#[cfg(test")
+                || t.contains("::test]")
+                || t.contains("::test(")
+                || t.starts_with("#[rstest")
+                || t.starts_with("#[test_case")
+        }),
+        Some(LangKind::Python) => {
+            sym.name.starts_with("test_") || (sym.kind == "class" && sym.name.starts_with("Test"))
+        }
+        Some(LangKind::Go) => {
+            path.ends_with("_test.go")
+                && (sym.name.starts_with("Test")
+                    || sym.name.starts_with("Benchmark")
+                    || sym.name.starts_with("Fuzz"))
+        }
+        Some(LangKind::Java | LangKind::Kotlin | LangKind::Swift) => head
+            .iter()
+            .any(|l| l.trim().starts_with("@Test") || l.trim().starts_with("@ParameterizedTest")),
+        Some(LangKind::CSharp) => head.iter().any(|l| {
+            let t = l.trim();
+            t.starts_with("[Fact") || t.starts_with("[Theory") || t.starts_with("[Test")
+        }),
+        _ => false,
+    }
+}
+
 fn build_nodes(
+    path: &str,
+    lang: Option<LangKind>,
     symbols: Vec<RawSymbol>,
     lines: &[&str],
-    change_of: impl Fn(&RawSymbol) -> (SymbolChange, usize, usize),
+    change_of: impl Fn(&RawSymbol, Option<(u32, u32)>) -> (SymbolChange, usize, usize, bool),
 ) -> Vec<SymbolNode> {
     // Adjacent keys in compact JSON often share a single long line.
     let mut previous_hash: Option<(u32, String)> = None;
+    let mut test_ancestor_end: Option<(usize, u32)> = None;
     symbols
         .into_iter()
         .map(|sym| {
-            let (change, added, deleted) = change_of(&sym);
+            if let Some((depth, end)) = test_ancestor_end
+                && (sym.depth <= depth || sym.start_line > end)
+            {
+                test_ancestor_end = None;
+            }
+            let body_range = compute_body_range(lang, &sym, lines);
+            let is_test = test_ancestor_end.is_some() || is_inline_test_symbol(path, lang, &sym, lines);
+            if is_test && test_ancestor_end.is_none() && matches!(sym.kind.as_str(), "mod" | "module" | "class") {
+                test_ancestor_end = Some((sym.depth, sym.end_line));
+            }
+            let (change, added, deleted, declaration_changed) = change_of(&sym, body_range);
             let span_hash = match &previous_hash {
                 Some((row, hash)) if *row == sym.start_line && *row == sym.end_line => hash.clone(),
                 _ => {
@@ -311,6 +868,9 @@ fn build_nodes(
                 added,
                 deleted,
                 span_hash,
+                declaration_changed,
+                is_test,
+                body_range,
             }
         })
         .collect()
@@ -433,13 +993,14 @@ impl<'a> OldFile<'a> {
         }
     }
 
-    /// Old symbols whose deletion no symbol in `current` accounts for.
+    /// Old symbols whose deletion no symbol in `current` accounts for, plus the old file's
+    /// parsed import ranges (if parsable).
     fn removed_symbols(
         &self,
         path: &str,
         current: &[RawSymbol],
         changes: &HunkIndex,
-    ) -> Vec<RawSymbol> {
+    ) -> (Vec<RawSymbol>, Option<Vec<(u32, u32)>>) {
         let total_bytes: usize = self
             .lines
             .iter()
@@ -447,7 +1008,7 @@ impl<'a> OldFile<'a> {
             .sum::<usize>()
             .saturating_add(self.lines.len().saturating_sub(1));
         if total_bytes > crate::highlight::MAX_HIGHLIGHT_FILE_BYTES {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let mut text = String::with_capacity(total_bytes);
         for (i, line) in self.lines.iter().enumerate() {
@@ -456,7 +1017,13 @@ impl<'a> OldFile<'a> {
             }
             text.push_str(line.text);
         }
-        let mut old = parse_symbols(path, &text).unwrap_or_default();
+        let Some(ParsedFile {
+            symbols: mut old,
+            import_ranges: old_imports,
+        }) = parse_symbols(path, &text)
+        else {
+            return (Vec::new(), None);
+        };
         let first_line = |sym: &RawSymbol| self.span(sym).first().and_then(|l| l.new);
 
         // Symbols whose first line survived are still there. IDs can repeat, so pair those first.
@@ -526,7 +1093,7 @@ impl<'a> OldFile<'a> {
             let survived = self.alnum_survived_prefix[end] - self.alnum_survived_prefix[body_start];
             survived * 2 <= total
         });
-        old
+        (old, Some(old_imports))
     }
 }
 
@@ -641,12 +1208,33 @@ fn node_text<'a>(node: Node<'a>, src: &'a [u8]) -> &'a str {
 }
 
 fn line_signature(lines: &[&str], start_line: u32) -> String {
-    let raw = lines
-        .get(start_line.saturating_sub(1) as usize)
-        .copied()
-        .unwrap_or("")
+    let idx = start_line.saturating_sub(1) as usize;
+    let first = lines.get(idx).copied().unwrap_or("").trim();
+    let mut joined = first.to_string();
+    // Collapse short multi-line headers like `pub fn ask(\n self,\n ...)` so the symbol
+    // list does not terminate abruptly at an open parenthesis.
+    if joined.ends_with('(') {
+        for next in lines.iter().skip(idx + 1).take(6) {
+            let part = next.trim();
+            if part.is_empty() {
+                break;
+            }
+            if !joined.ends_with('(') && !part.starts_with(')') {
+                joined.push(' ');
+            }
+            joined.push_str(part);
+            if part.contains(')') || part.contains('{') || part.ends_with(';') || joined.len() >= 140 {
+                break;
+            }
+        }
+        // Clean trailing comma before `)`: `(a, b,)` -> `(a, b)`
+        joined = joined.replace(", )", ")").replace(",)", ")");
+    }
+    let sig = joined
+        .trim_end_matches('{')
+        .trim()
+        .trim_end_matches('=')
         .trim();
-    let sig = raw.trim_end_matches('{').trim();
     if sig.chars().count() > 120 {
         sig.chars().take(120).collect()
     } else {
@@ -1191,17 +1779,18 @@ mod tests {
     }
 
     #[test]
-    fn changes_outside_every_symbol_are_listed_once_per_hunk() {
+    fn imports_are_hidden_and_non_import_top_level_changes_are_listed() {
         let patch = "diff --git a/a.rs b/a.rs
 --- a/a.rs
 +++ b/a.rs
-@@ -1,3 +1,4 @@
+@@ -1,4 +1,6 @@
 -use std::fs;
 +use std::env;
 +use std::path::Path;
++#![allow(dead_code)]
  
  fn kept() {}
-@@ -8,3 +9,4 @@
+@@ -9,3 +11,4 @@
  fn changed() {
 -    old();
 +    new();
@@ -1209,31 +1798,31 @@ mod tests {
 +
 ";
         let hunks = crate::vcs::parse_unified_diff(patch).remove(0).hunks;
-        let src = "use std::env;\nuse std::path::Path;\n\nfn kept() {}\n\n\n\n\nfn changed() {\n    new();\n}\n\n";
+        let src = "use std::env;\nuse std::path::Path;\n#![allow(dead_code)]\n\nfn kept() {}\n\n\n\n\nfn changed() {\n    new();\n}\n\n";
         let symbols = extract_symbols("a.rs", src, &hunks);
         let listed: Vec<_> = symbols
             .iter()
-            .map(|s| (s.name.as_str(), s.start_line, s.end_line, s.added, s.deleted))
+            .map(|s| (s.kind.as_str(), s.name.as_str(), s.start_line, s.end_line, s.added, s.deleted))
             .collect();
-        // The added blank line at the end is not worth an entry.
+        // Imports and trailing blank lines are omitted; non-import top-level code is labeled `top-level`.
         assert_eq!(
             listed,
             [
-                ("use std::env;", 1, 2, 2, 1),
-                ("kept", 4, 4, 0, 0),
-                ("changed", 9, 11, 1, 1),
+                ("top-level", "#![allow(dead_code)]", 3, 3, 1, 0),
+                ("fn", "kept", 5, 5, 0, 0),
+                ("fn", "changed", 10, 12, 1, 1),
             ]
         );
     }
 
     #[test]
-    fn loose_changes_do_not_collide_with_lines_symbol_and_keep_blank_replacements() {
+    fn loose_changes_do_not_collide_with_symbol_and_keep_blank_replacements() {
         let patch = concat!(
             "diff --git a/a.rs b/a.rs\n",
             "--- a/a.rs\n",
             "+++ b/a.rs\n",
             "@@ -1,4 +1,4 @@\n",
-            "-use std::fs;\n",
+            "-#![allow(dead_code)]\n",
             "+\n",
             " \n",
             "-pub fn lines() -> usize { 1 }\n",
@@ -1245,7 +1834,7 @@ mod tests {
         let loose = symbols.iter().find(|s| s.kind == LOOSE_KIND).unwrap();
         let func = symbols.iter().find(|s| s.kind == "fn").unwrap();
         assert_ne!(loose.id, func.id);
-        assert_eq!(loose.name, "use std::fs;");
+        assert_eq!(loose.name, "#![allow(dead_code)]");
         assert_eq!((loose.added, loose.deleted), (1, 1));
     }
 
@@ -1258,19 +1847,125 @@ mod tests {
             "@@ -1,5 +1,5 @@\n",
             "-old preface\n",
             "+new preface\n",
-            " # (lines)\n",
+            " # (top-level)\n",
             "-old body\n",
             "+new body\n",
-            " # (lines)#2\n",
+            " # (top-level)#2\n",
             " tail\n",
         );
         let hunks = crate::vcs::parse_unified_diff(patch).remove(0).hunks;
-        let src = "new preface\n# (lines)\nnew body\n# (lines)#2\ntail\n";
+        let src = "new preface\n# (top-level)\nnew body\n# (top-level)#2\ntail\n";
         let symbols = extract_symbols("README.md", src, &hunks);
         let headings: Vec<_> = symbols.iter().filter(|s| s.kind == "h1").map(|s| s.id.as_str()).collect();
-        assert_eq!(headings, ["(lines)", "(lines)#2"]);
+        assert_eq!(headings, ["(top-level)", "(top-level)#2"]);
         let loose = symbols.iter().find(|s| s.kind == LOOSE_KIND).unwrap();
         assert!(!headings.contains(&loose.id.as_str()));
+    }
+
+    #[test]
+    fn whole_file_hunk_hides_imports_attaches_doc_comments_and_keeps_top_level_code() {
+        let src = "\
+//! Module doc comment
+// Extra comment
+
+use std::fmt;
+use std::io::{
+    Read,
+    Write,
+};
+
+#![allow(dead_code)]
+
+/// Docs for a.
+fn a() -> usize {
+    1
+}
+
+/// Docs for b.
+fn b() -> usize {
+    2
+}
+
+compile_error!(\"demo\");
+";
+        let lines: Vec<DiffLine> = src
+            .lines()
+            .enumerate()
+            .map(|(i, text)| DiffLine {
+                kind: DiffLineKind::Add,
+                old_line: None,
+                new_line: Some(i as u32 + 1),
+                text: text.into(),
+            })
+            .collect();
+        let hunk = DiffHunk {
+            header: "@@ -0,0 +1,22 @@".into(),
+            old_start: 0,
+            old_count: 0,
+            new_start: 1,
+            new_count: lines.len() as u32,
+            hash: "h".into(),
+            lines,
+        };
+        let symbols = extract_symbols("src/demo.rs", src, &[hunk]);
+        let summary: Vec<_> = symbols
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str(), s.start_line, s.end_line))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("top-level", "#![allow(dead_code)]", 10, 10),
+                ("fn", "a", 12, 15),
+                ("fn", "b", 17, 20),
+                ("top-level", "compile_error!(\"demo\");", 22, 22),
+            ]
+        );
+    }
+
+    #[test]
+    fn editing_only_doc_comment_marks_symbol_changed_without_declaration_change() {
+        let patch = concat!(
+            "diff --git a/a.rs b/a.rs\n",
+            "--- a/a.rs\n",
+            "+++ b/a.rs\n",
+            "@@ -1,4 +1,4 @@\n",
+            "-/// Old docs.\n",
+            "+/// New docs.\n",
+            " pub fn run() -> usize {\n",
+            "     1\n",
+            " }\n",
+        );
+        let hunks = crate::vcs::parse_unified_diff(patch).remove(0).hunks;
+        let src = "/// New docs.\npub fn run() -> usize {\n    1\n}\n";
+        let symbols = extract_symbols("a.rs", src, &hunks);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "run");
+        assert_eq!(symbols[0].start_line, 1);
+        assert_eq!(symbols[0].change, SymbolChange::Changed);
+        assert!(!symbols[0].declaration_changed);
+    }
+
+    #[test]
+    fn multiline_import_edit_does_not_create_top_level_symbol() {
+        let patch = concat!(
+            "diff --git a/a.rs b/a.rs\n",
+            "--- a/a.rs\n",
+            "+++ b/a.rs\n",
+            "@@ -1,6 +1,7 @@\n",
+            " use std::{\n",
+            "     fmt,\n",
+            "+    io,\n",
+            " };\n",
+            " \n",
+            " fn kept() {}\n",
+        );
+        let hunks = crate::vcs::parse_unified_diff(patch).remove(0).hunks;
+        let src = "use std::{\n    fmt,\n    io,\n};\n\nfn kept() {}\n";
+        let symbols = extract_symbols("a.rs", src, &hunks);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "kept");
+        assert_eq!(symbols[0].change, SymbolChange::Unchanged);
     }
 
     #[test]

@@ -98,6 +98,48 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
             format!("{agent} reported it. Run it yourself to be sure."),
         ));
     }
+    if let Some(brief) = app.state.brief.as_ref() {
+        let cov = crate::brief_coverage::compute_brief_coverage(&app.diffs, brief);
+        if !cov.uncovered.is_empty() {
+            let names: Vec<&str> = cov
+                .uncovered
+                .iter()
+                .take(3)
+                .map(|f| f.path.as_str())
+                .collect();
+            let more = cov.uncovered.len().saturating_sub(3);
+            let detail = if more > 0 {
+                format!("{} (+{more} more)", names.join(", "))
+            } else {
+                names.join(", ")
+            };
+            notes.push((
+                format!(
+                    "Not in brief: {}",
+                    plural(cov.uncovered.len(), "file")
+                ),
+                detail,
+            ));
+        }
+    }
+    let signals = crate::guardrails::scan_guardrails(&app.diffs);
+    if !signals.is_empty() {
+        let top: Vec<String> = signals
+            .iter()
+            .take(3)
+            .map(|s| format!("{} ({})", s.kind.label(), s.file))
+            .collect();
+        let more = signals.len().saturating_sub(3);
+        let detail = if more > 0 {
+            format!("{} (+{more} more)", top.join(", "))
+        } else {
+            top.join(", ")
+        };
+        notes.push((
+            format!("Review signals: {}", plural(signals.len(), "item")),
+            detail,
+        ));
+    }
     let note_w = usize::from(area.width).saturating_sub(3).max(8);
     for (what, how) in notes {
         for (i, part) in wrap_display_text(&what, note_w, note_w).into_iter().enumerate() {

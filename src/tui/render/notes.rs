@@ -36,12 +36,17 @@ pub(super) trait AnchorRow {
 
 fn matches_line(matcher: &NoteMatcher<'_>, old: Option<u32>, new: Option<u32>) -> bool {
     let anchor = &matcher.note.anchor;
+    let target = if anchor.symbol_path.is_some() && anchor.end_line > anchor.start_line {
+        anchor.start_line
+    } else {
+        anchor.end_line
+    };
     if matcher.removed_symbol {
-        return old == Some(anchor.end_line);
+        return old == Some(target);
     }
     anchor.kind == AnchorKind::Lines
-        && (new == Some(anchor.end_line)
-            || (matcher.pure_deletion_hunk && new.is_none() && old == Some(anchor.end_line)))
+        && (new == Some(target)
+            || (matcher.pure_deletion_hunk && new.is_none() && old == Some(target)))
 }
 
 impl AnchorRow for SymbolTreeRow {
@@ -162,7 +167,11 @@ impl Notes {
             right.push(if stale {
                 ("outdated".into(), Style::default().fg(color))
             } else {
-                (note.kind.label().to_lowercase(), dim)
+                let label = match note.evidence {
+                    Some(ev) => format!("{} · {}", note.kind.label().to_lowercase(), ev.label()),
+                    None => note.kind.label().to_lowercase(),
+                };
+                (label, dim)
             });
             let mut lines = vec![card.speaker(cards::AGENT, &app.agent_name(), color, right)];
             let style = if stale { dim } else { Style::default().fg(t.text) };

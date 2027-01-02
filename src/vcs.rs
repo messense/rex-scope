@@ -1132,20 +1132,16 @@ pub(crate) fn read_revision(repo: &RepoContext, rev: &str, path: &str) -> Result
     }
 }
 
-/// A missing right snapshot means the editor should open the live working file.
-pub(crate) fn diff_sources(
-    repo: &RepoContext,
-    state: &ReviewState,
-    file: &FileDiff,
-) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+/// Resolves the `(before, after)` revisions for a review scope.
+/// A `None` right side means the live working tree.
+pub(crate) fn review_revisions(repo: &RepoContext, state: &ReviewState) -> (String, Option<String>) {
     let active_ref = state.active_ref();
     let target = match state.scope {
         DiffScope::Commit | DiffScope::Branch | DiffScope::PullRequest => active_ref.as_deref(),
         _ => None,
     };
-    let old_path = file.old_path.as_deref().unwrap_or(&file.path);
     let snapshot = state.snapshot_ref(state.scope);
-    let (before, after) = match (repo.vcs, state.scope) {
+    match (repo.vcs, state.scope) {
         (VcsKind::Git, DiffScope::Commit | DiffScope::LastCommit | DiffScope::PullRequest) => {
             let rev = target.unwrap_or("HEAD");
             match rev.split_once("..") {
@@ -1169,12 +1165,28 @@ pub(crate) fn diff_sources(
                 None => (format!("({rev})-"), Some(rev.to_owned())),
             }
         }
-        (VcsKind::Jj, DiffScope::Branch) => (target.or(repo.default_branch.as_deref()).unwrap_or("@-").into(), None),
-        (VcsKind::Jj, DiffScope::LastTurn | DiffScope::Interdiff) => {
-            (snapshot.map(|op| snapshot_revision(repo, op)).unwrap_or_else(|| "@-".into()), None)
-        }
+        (VcsKind::Jj, DiffScope::Branch) => (
+            target.or(repo.default_branch.as_deref()).unwrap_or("@-").into(),
+            None,
+        ),
+        (VcsKind::Jj, DiffScope::LastTurn | DiffScope::Interdiff) => (
+            snapshot
+                .map(|op| snapshot_revision(repo, op))
+                .unwrap_or_else(|| "@-".into()),
+            None,
+        ),
         (VcsKind::Jj, DiffScope::Uncommitted) => ("@-".into(), None),
-    };
+    }
+}
+
+/// A missing right snapshot means the editor should open the live working file.
+pub(crate) fn diff_sources(
+    repo: &RepoContext,
+    state: &ReviewState,
+    file: &FileDiff,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let old_path = file.old_path.as_deref().unwrap_or(&file.path);
+    let (before, after) = review_revisions(repo, state);
     let old = if matches!(file.status, FileStatus::Added | FileStatus::Untracked) {
         Vec::new()
     } else {

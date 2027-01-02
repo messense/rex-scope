@@ -97,6 +97,22 @@ impl DiffScope {
             Self::Interdiff | Self::PullRequest => Self::Uncommitted,
         }
     }
+
+    pub fn prev(self, has_interdiff: bool) -> Self {
+        match self {
+            Self::Uncommitted => {
+                if has_interdiff {
+                    Self::Interdiff
+                } else {
+                    Self::LastTurn
+                }
+            }
+            Self::Branch => Self::Uncommitted,
+            Self::LastCommit | Self::Commit => Self::Branch,
+            Self::LastTurn => Self::LastCommit,
+            Self::Interdiff | Self::PullRequest => Self::LastTurn,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +166,16 @@ impl ThreadIntent {
             Self::Explain => Self::Suggestion,
             Self::Suggestion => Self::Nit,
             Self::Nit => Self::Fix,
+        }
+    }
+
+    pub fn cycle_prev(self) -> Self {
+        match self {
+            Self::Fix => Self::Nit,
+            Self::Question => Self::Fix,
+            Self::Explain => Self::Question,
+            Self::Suggestion => Self::Explain,
+            Self::Nit => Self::Suggestion,
         }
     }
 }
@@ -206,6 +232,15 @@ impl ReviewVerdict {
             Some(Self::Approve) => Some(Self::ApproveWithNotes),
             Some(Self::ApproveWithNotes) => Some(Self::RequestChanges),
             Some(Self::RequestChanges) => None,
+        }
+    }
+
+    pub fn cycle_prev(current: Option<Self>) -> Option<Self> {
+        match current {
+            None => Some(Self::RequestChanges),
+            Some(Self::RequestChanges) => Some(Self::ApproveWithNotes),
+            Some(Self::ApproveWithNotes) => Some(Self::Approve),
+            Some(Self::Approve) => None,
         }
     }
 }
@@ -405,11 +440,31 @@ impl NoteKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteEvidence {
+    Ran,
+    Traced,
+    Suspected,
+}
+
+impl NoteEvidence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ran => "ran",
+            Self::Traced => "traced",
+            Self::Suspected => "suspected",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentNote {
     pub id: String,
     pub anchor: ThreadAnchor,
     pub kind: NoteKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<NoteEvidence>,
     pub body: String,
     #[serde(default)]
     pub dismissed: bool,
@@ -892,6 +947,15 @@ pub struct SymbolNode {
     pub added: usize,
     pub deleted: usize,
     pub span_hash: String,
+    /// True when a `Changed` symbol's signature/declaration (not just its body) changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub declaration_changed: bool,
+    /// True when this symbol is an inline test function or test module.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_test: bool,
+    /// 1-based inclusive `(start, end)` line range of a function/method's body for skimming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_range: Option<(u32, u32)>,
 }
 
 impl SymbolNode {
@@ -1051,6 +1115,19 @@ mod tests {
         assert_eq!(DiffScope::PullRequest.next(false), DiffScope::Uncommitted);
         assert_eq!(DiffScope::Uncommitted.next(false), DiffScope::Branch);
         assert_eq!(DiffScope::LastTurn.next(true), DiffScope::Interdiff);
+        assert_eq!(DiffScope::Uncommitted.prev(false), DiffScope::LastTurn);
+        assert_eq!(DiffScope::Uncommitted.prev(true), DiffScope::Interdiff);
+        assert_eq!(DiffScope::Branch.prev(false), DiffScope::Uncommitted);
+        assert_eq!(ThreadIntent::Fix.cycle().cycle_prev(), ThreadIntent::Fix);
+        assert_eq!(ThreadIntent::Fix.cycle_prev().cycle(), ThreadIntent::Fix);
+        assert_eq!(
+            ReviewVerdict::cycle_prev(ReviewVerdict::cycle(None)),
+            None
+        );
+        assert_eq!(
+            ReviewVerdict::cycle(ReviewVerdict::cycle_prev(None)),
+            None
+        );
 
         let legacy_json = serde_json::json!({
             "id": "rev_legacy",

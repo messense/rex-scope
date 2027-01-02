@@ -879,6 +879,37 @@ function M.setup(opts)
     end,
   })
 
+  if type(rex.plugin) == "function" then
+    pcall(rex.plugin, {
+      name = "rex_scope_inbox",
+      module = "rex_scope_inbox",
+      settings = { binary = cfg.binary },
+    })
+  end
+
+  rex.action({
+    name = "rex_scope_inbox",
+    title = "Rex Scope: Review Inbox",
+    description = "Open the Review Inbox block listing waiting threads, agent replies, and open PR reviews",
+    category = "Rex Scope",
+    keywords = "review inbox threads pr waiting agents",
+    run = function(ctx)
+      local cwd = detect_cwd(ctx)
+      return rex.session.new_split({
+        anchor_id = ctx and ctx.block_id or nil,
+        direction = "horizontal",
+        side = "before",
+        ratio = 0.3,
+        focus = true,
+        layout = rex.layout.block({
+          flavor = "app.messense.rex-scope.inbox",
+          label = "Review Inbox",
+          options = { cwd = cwd },
+        }),
+      })
+    end,
+  })
+
   rex.mode("scope", { exclusive = true })
   rex.bind("scope/o", "rex_scope_quick_open")
   rex.bind("scope/v", "rex_scope_open_viewer")

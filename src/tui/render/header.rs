@@ -149,6 +149,16 @@ fn tools(app: &App, frame_width: u16) -> Vec<Part> {
         let style = Style::default().fg(t.accent);
         parts.push(("Start here only".into(), style, Some(ClickTarget::ToggleFocusOnly)));
     }
+    if app.folds.step_lens {
+        parts.push(("step lens".into(), Style::default().fg(t.accent), None));
+    }
+    if app.folds.skim_level != crate::tui::SkimLevel::Everything {
+        parts.push((
+            app.folds.skim_level.short_label().into(),
+            Style::default().fg(t.accent),
+            None,
+        ));
+    }
     if app.history.has_back() {
         parts.push(("← back".into(), dim, Some(ClickTarget::JumpBack)));
     }

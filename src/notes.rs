@@ -2,7 +2,8 @@ use crate::{load_review_context, write_stdout_line};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use rex_scope::model::{
-    AgentNote, AnchorKind, FileDiff, NoteKind, ReviewState, SymbolChange, ThreadAnchor,
+    AgentNote, AnchorKind, FileDiff, NoteEvidence, NoteKind, ReviewState, SymbolChange,
+    ThreadAnchor,
 };
 use rex_scope::{store::Store, vcs};
 use serde::Deserialize;
@@ -62,6 +63,9 @@ pub struct NoteInput {
     #[arg(long, value_enum, default_value = "rationale")]
     #[serde(default)]
     kind: NoteKind,
+    #[arg(long, value_enum)]
+    #[serde(default)]
+    evidence: Option<NoteEvidence>,
     #[arg(long, short)]
     message: String,
 }
@@ -76,8 +80,9 @@ fn review_diffs(store: &Store, review: &str) -> Result<(ReviewState, Vec<FileDif
 
 pub fn outline(store: &Store, review: &str, json: bool) -> Result<()> {
     let (state, diffs) = review_diffs(store, review)?;
+    let guardrails = rex_scope::guardrails::scan_guardrails(&diffs);
     let mut files = Vec::new();
-    for file in diffs {
+    for file in &diffs {
         let symbols = file
             .symbols
             .iter()
@@ -94,6 +99,7 @@ pub fn outline(store: &Store, review: &str, json: bool) -> Result<()> {
                 "symbols": symbols.map(|s| json!({
                     "id": s.id, "kind": s.kind, "start_line": s.start_line,
                     "end_line": s.end_line, "change": s.change,
+                    "declaration_changed": s.declaration_changed,
                 })).collect::<Vec<_>>(),
                 "hunks": hunks.map(|(i, h)| json!({
                     "id": rex_scope::propose::hunk_id(&file.path, i + 1),
@@ -115,7 +121,13 @@ pub fn outline(store: &Store, review: &str, json: bool) -> Result<()> {
                     sym.id,
                     sym.start_line,
                     sym.end_line,
-                    if sym.is_removed() { " (removed)" } else { "" }
+                    if sym.is_removed() {
+                        " (removed)"
+                    } else if sym.declaration_changed {
+                        " (signature)"
+                    } else {
+                        ""
+                    }
                 ))?;
             }
             for (i, h) in hunks {
@@ -135,7 +147,7 @@ pub fn outline(store: &Store, review: &str, json: bool) -> Result<()> {
             "{}",
             json!({
                 "review_id": review, "scope": state.scope, "reference": state.active_ref(),
-                "round": state.round, "files": files
+                "round": state.round, "files": files, "guardrails": guardrails
             })
         ))?;
     }
@@ -247,6 +259,7 @@ fn publish(store: &Store, review: &str, inputs: Vec<NoteInput>) -> Result<()> {
             id: String::new(),
             anchor,
             kind: input.kind,
+            evidence: input.evidence,
             body: input.message,
             dismissed: false,
         });

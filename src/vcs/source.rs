@@ -19,6 +19,14 @@ impl<'a> ReviewFiles<'a> {
         Self::new(repo, state.scope, active_ref.as_deref())
     }
 
+    pub(crate) fn for_revision(repo: &'a RepoContext, revision: Option<String>) -> Self {
+        Self {
+            repo,
+            revision,
+            batch: Mutex::new(None),
+        }
+    }
+
     pub(super) fn new(repo: &'a RepoContext, scope: DiffScope, reference: Option<&str>) -> Self {
         let revision = match (repo.vcs, scope) {
             (VcsKind::Git, DiffScope::LastCommit) => Some("HEAD".to_owned()),

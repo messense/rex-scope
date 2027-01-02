@@ -10,11 +10,9 @@ pub(super) enum Fold {
 impl App {
     pub(super) fn hunk_folded(&self, idx: usize) -> bool {
         self.active_file().is_some_and(|file| {
-            self.folded_hunks.get(&file.path).is_some_and(|hashes| {
-                file.hunks
-                    .get(idx)
-                    .is_some_and(|h| hashes.contains(&h.hash))
-            })
+            file.hunks
+                .get(idx)
+                .is_some_and(|h| self.folds.is_hunk_folded(&file.path, &h.hash))
         })
     }
 
@@ -98,22 +96,16 @@ impl App {
 
     pub(super) fn set_hunk_fold(&mut self, idx: usize, folded: bool) {
         let file = &self.diffs[self.active_file_idx];
-        let hash = &file.hunks[idx].hash;
-        if folded {
-            self.folded_hunks
-                .entry(file.path.clone())
-                .or_default()
-                .insert(hash.clone());
-        } else if let Some(hashes) = self.folded_hunks.get_mut(&file.path) {
-            hashes.remove(hash);
-        }
+        let path = file.path.clone();
+        let hash = file.hunks[idx].hash.clone();
+        self.folds.set_hunk_folded(&path, &hash, folded);
     }
 
     pub(super) fn reveal_line(&mut self, line: u32) {
         let Some(file) = self.active_file() else {
             return;
         };
-        if !self.folded_hunks.contains_key(&file.path) {
+        if !self.folds.has_folded_hunks(&file.path) {
             return;
         }
         if let Some(idx) = file
@@ -135,26 +127,7 @@ impl App {
         if self.whole_file_hunk().is_some() {
             return vec![(0, 0)];
         }
-        let header = |i, row: &DiffRow| match row {
-            DiffRow::HunkHeader { hunk_idx, .. } => Some((i, *hunk_idx)),
-            _ => None,
-        };
-        if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
-            self.split_diff_rows()
-                .iter()
-                .enumerate()
-                .filter_map(|(i, r)| match r {
-                    SplitRow::Full(row) => header(i, row),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            self.diff_rows()
-                .iter()
-                .enumerate()
-                .filter_map(|(i, r)| header(i, r))
-                .collect()
-        }
+        self.with_diff_rows(|rows| rows.hunk_headers())
     }
 
     pub(super) fn header_at_cursor(&self) -> Option<usize> {

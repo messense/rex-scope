@@ -101,6 +101,9 @@ fn symbol(name: &str, change: SymbolChange) -> SymbolNode {
         added: 1,
         deleted: 0,
         span_hash: name.into(),
+        declaration_changed: false,
+        is_test: false,
+        body_range: None,
     }
 }
 

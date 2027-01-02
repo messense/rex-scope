@@ -9,6 +9,13 @@ pub(super) struct Guidance {
     pub scroll: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum NoteAction {
+    Ask,
+    Promote,
+    Dismiss,
+}
+
 impl App {
     fn note_in_scope(&self, note: &AgentNote) -> bool {
         !note.dismissed && self.diffs.iter().any(|f| f.path == note.anchor.file)
@@ -68,6 +75,7 @@ impl App {
         };
         self.push_jump_origin();
         self.clear_selection();
+        self.brief_expanded = false;
         self.guidance.visible = true;
         self.guidance.selected = Some(note.id.clone());
         self.guidance.scroll = 0;
@@ -81,7 +89,16 @@ impl App {
         self.diff_cursor = 0;
         if !note.is_stale(&self.diffs[idx]) {
             match note.anchor.kind {
-                AnchorKind::Lines => self.open_in_full_file_at(note.anchor.end_line),
+                AnchorKind::Lines => {
+                    let target = if note.anchor.symbol_path.is_some()
+                        && note.anchor.end_line > note.anchor.start_line
+                    {
+                        note.anchor.start_line
+                    } else {
+                        note.anchor.end_line
+                    };
+                    self.open_in_full_file_at(target);
+                }
                 AnchorKind::Hunk => {
                     if let Some(i) = self.diffs[idx]
                         .hunks
@@ -98,7 +115,7 @@ impl App {
         self.clear_status();
     }
 
-    pub(super) fn act_on_note(&mut self, ask: bool) {
+    pub(super) fn act_on_note(&mut self, action: NoteAction) {
         let active = self.hit_map.borrow().active_note.clone();
         let Some(note) = self
             .state
@@ -110,30 +127,52 @@ impl App {
             self.show_status("Select an agent note with gn first.".into());
             return;
         };
-        if ask {
-            if self.active_file().is_none_or(|file| note.is_stale(file)) {
-                self.show_status("Code changed. Select current code to ask a question.".into());
-                return;
+        match action {
+            NoteAction::Ask | NoteAction::Promote => {
+                if self.active_file().is_none_or(|file| note.is_stale(file)) {
+                    self.show_status(
+                        "Code changed. Select current code to comment on it.".into(),
+                    );
+                    return;
+                }
+                let intent = if matches!(action, NoteAction::Ask) {
+                    ThreadIntent::Question
+                } else {
+                    ThreadIntent::Fix
+                };
+                let mut comp = ComposerState::new_thread(note.anchor, intent, None);
+                if matches!(action, NoteAction::Ask) {
+                    comp.body = format!("> {}\n\n", note.body.replace('\n', "\n> ")).into();
+                } else {
+                    comp.body = note.body.into();
+                }
+                self.composer = Some(comp);
+                if matches!(action, NoteAction::Promote)
+                    && self.state.scope == DiffScope::PullRequest
+                {
+                    self.show_status(
+                        "Promoted note to draft thread (press G in Threads/Preview to mark as GitHub draft)."
+                            .into(),
+                    );
+                }
             }
-            let mut comp = ComposerState::new_thread(note.anchor, ThreadIntent::Question, None);
-            comp.body = format!("> {}\n\n", note.body.replace('\n', "\n> ")).into();
-            self.composer = Some(comp);
-        } else {
-            if let Some(store) = &self.store
-                && let Err(err) = store.mutate(self.state.id.as_str(), |st| {
-                    if let Some(n) = st.agent_notes.iter_mut().find(|n| n.id == note.id) {
-                        n.dismissed = true;
-                    }
-                    Ok(())
-                })
-            {
-                self.show_error(format!("Cannot dismiss note: {err}"));
-                return;
+            NoteAction::Dismiss => {
+                if let Some(store) = &self.store
+                    && let Err(err) = store.mutate(self.state.id.as_str(), |st| {
+                        if let Some(n) = st.agent_notes.iter_mut().find(|n| n.id == note.id) {
+                            n.dismissed = true;
+                        }
+                        Ok(())
+                    })
+                {
+                    self.show_error(format!("Cannot dismiss note: {err}"));
+                    return;
+                }
+                if let Some(n) = self.state.agent_notes.iter_mut().find(|n| n.id == note.id) {
+                    n.dismissed = true;
+                }
+                self.show_status(format!("Dismissed note {}.", note.id));
             }
-            if let Some(n) = self.state.agent_notes.iter_mut().find(|n| n.id == note.id) {
-                n.dismissed = true;
-            }
-            self.show_status(format!("Dismissed note {}.", note.id));
         }
     }
 

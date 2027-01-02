@@ -5,8 +5,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const LUA_MODULE: &str = include_str!("../lua/rex_scope.lua");
+pub const INBOX_BLOCK_MODULE: &str = include_str!("../lua/rex_scope_inbox.lua");
 pub const WATCHER_SCRIPT: &str = include_str!("../scripts/rex-scope-watch.lua");
+/// Full agent workflow guide printed by `rex-scope skill show`.
 pub const AGENT_SKILL: &str = include_str!("../skills/rex-scope/SKILL.md");
+/// Thin installed `SKILL.md` that delegates to `rex-scope skill show` so it never drifts.
+pub const THIN_AGENT_SKILL: &str = "\
+---
+name: rex-scope
+description: Inspect and respond to symbol-anchored human code review threads in rex-scope, follow read-only vs edit intents, write structured replies, and publish walkthrough briefs.
+---
+
+# Rex Scope Agent Workflow
+
+Run `rex-scope skill show` to read the current workflow guide and command reference for your installed `rex-scope` binary.
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallStatus {
+    Current,
+    Outdated(String),
+    Missing(String),
+}
 
 const BEGIN_MARKER: &str = "-- BEGIN rex-scope";
 const END_MARKER: &str = "-- END rex-scope";
@@ -137,6 +157,7 @@ fn resolve_rex_config_dir(
 
 pub fn install_rex(opts: &InstallOptions) -> Result<Vec<String>> {
     let lua_path = opts.rex_config_dir.join("rex_scope.lua");
+    let inbox_path = opts.rex_config_dir.join("rex_scope_inbox.lua");
     let watcher_path = opts.rex_config_dir.join("rex-scope-watch.lua");
     let init_path = opts.rex_config_dir.join("init.lua");
     let skill_path = opts.skill_dir.join("rex-scope").join("SKILL.md");
@@ -157,6 +178,7 @@ pub fn install_rex(opts: &InstallOptions) -> Result<Vec<String>> {
     let mut summary = Vec::new();
     if opts.dry_run {
         summary.push(format!("[dry-run] write {}", lua_path.display()));
+        summary.push(format!("[dry-run] write {}", inbox_path.display()));
         summary.push(format!("[dry-run] write {}", watcher_path.display()));
         if !opts.plugin_only {
             summary.push(format!("[dry-run] update {}", init_path.display()));
@@ -171,6 +193,10 @@ pub fn install_rex(opts: &InstallOptions) -> Result<Vec<String>> {
     fs::write(&lua_path, LUA_MODULE)
         .with_context(|| format!("failed to write {}", lua_path.display()))?;
     summary.push(format!("wrote {}", lua_path.display()));
+
+    fs::write(&inbox_path, INBOX_BLOCK_MODULE)
+        .with_context(|| format!("failed to write {}", inbox_path.display()))?;
+    summary.push(format!("wrote {}", inbox_path.display()));
 
     fs::write(&watcher_path, WATCHER_SCRIPT)
         .with_context(|| format!("failed to write {}", watcher_path.display()))?;
@@ -202,7 +228,7 @@ pub fn uninstall_rex(rex_config_dir: &Path, skill_dir: &Path) -> Result<Vec<Stri
         }
     }
 
-    for filename in ["rex_scope.lua", "rex-scope-watch.lua"] {
+    for filename in ["rex_scope.lua", "rex_scope_inbox.lua", "rex-scope-watch.lua"] {
         let path = rex_config_dir.join(filename);
         if path.exists() {
             fs::remove_file(&path)
@@ -229,9 +255,53 @@ pub fn install_skill_only(skill_dir: &Path) -> Result<PathBuf> {
     let dir = skill_dir.join("rex-scope");
     fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
     let path = dir.join("SKILL.md");
-    fs::write(&path, AGENT_SKILL)
+    fs::write(&path, THIN_AGENT_SKILL)
         .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(path)
+}
+
+pub fn skill_status(skill_dir: &Path) -> InstallStatus {
+    let path = skill_dir.join("rex-scope").join("SKILL.md");
+    match fs::read_to_string(&path) {
+        Ok(content) if content == THIN_AGENT_SKILL || content == AGENT_SKILL => {
+            InstallStatus::Current
+        }
+        Ok(_) => InstallStatus::Outdated(format!("{} differs from this binary", path.display())),
+        Err(_) => InstallStatus::Missing(format!("{} not installed", path.display())),
+    }
+}
+
+pub fn rex_plugin_status(rex_config_dir: &Path) -> InstallStatus {
+    let files = [
+        ("rex_scope.lua", LUA_MODULE),
+        ("rex_scope_inbox.lua", INBOX_BLOCK_MODULE),
+        ("rex-scope-watch.lua", WATCHER_SCRIPT),
+    ];
+    let mut missing = Vec::new();
+    let mut outdated = Vec::new();
+    for (name, expected) in files {
+        let path = rex_config_dir.join(name);
+        match fs::read_to_string(&path) {
+            Ok(content) if content == expected => {}
+            Ok(_) => outdated.push(name),
+            Err(_) => missing.push(name),
+        }
+    }
+    if !missing.is_empty() {
+        return InstallStatus::Missing(format!(
+            "missing {} in {}",
+            missing.join(", "),
+            rex_config_dir.display()
+        ));
+    }
+    if !outdated.is_empty() {
+        return InstallStatus::Outdated(format!(
+            "outdated {} in {}",
+            outdated.join(", "),
+            rex_config_dir.display()
+        ));
+    }
+    InstallStatus::Current
 }
 
 fn lua_quote(value: &str) -> String {
@@ -389,7 +459,7 @@ mod tests {
 
         let opts1 = test_opts(tmp.path(), "shift+cmd+r", "right", false);
         let summary1 = install_rex(&opts1).unwrap();
-        assert_eq!(summary1.len(), 4);
+        assert_eq!(summary1.len(), 5);
 
         let init_after_1 = fs::read_to_string(rex_dir.join("init.lua")).unwrap();
         assert!(init_after_1.starts_with(original_init));
@@ -406,7 +476,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(tmp.path().join("skills/rex-scope/SKILL.md")).unwrap(),
-            AGENT_SKILL
+            THIN_AGENT_SKILL
         );
 
         // Append trailing user config after the fenced block, then reinstall with new options.
@@ -429,6 +499,7 @@ mod tests {
         let removed = uninstall_rex(&rex_dir, &tmp.path().join("skills")).unwrap();
         assert!(!removed.is_empty());
         assert!(!rex_dir.join("rex_scope.lua").exists());
+        assert!(!rex_dir.join("rex_scope_inbox.lua").exists());
         assert!(!rex_dir.join("rex-scope-watch.lua").exists());
         assert!(!tmp.path().join("skills/rex-scope/SKILL.md").exists());
 
@@ -445,7 +516,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let opts = test_opts(tmp.path(), "shift+cmd+r", "right", true);
         let summary = install_rex(&opts).unwrap();
-        assert_eq!(summary.len(), 4);
+        assert_eq!(summary.len(), 5);
         assert!(summary.iter().all(|s| s.starts_with("[dry-run]")));
         assert!(!tmp.path().join("rex").exists());
         assert!(!tmp.path().join("skills").exists());
@@ -456,7 +527,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let path = install_skill_only(&tmp.path().join("agent-skills")).unwrap();
         assert_eq!(path, tmp.path().join("agent-skills/rex-scope/SKILL.md"));
-        assert_eq!(fs::read_to_string(&path).unwrap(), AGENT_SKILL);
+        assert_eq!(fs::read_to_string(&path).unwrap(), THIN_AGENT_SKILL);
     }
 
     #[test]
@@ -577,19 +648,20 @@ mod tests {
         let mut dry_opts = test_opts(tmp.path(), "auto", "right", true);
         dry_opts.plugin_only = true;
         let dry_summary = install_rex(&dry_opts).unwrap();
-        assert_eq!(dry_summary.len(), 3);
+        assert_eq!(dry_summary.len(), 4);
         assert!(!dry_summary.iter().any(|s| s.contains("init.lua")));
 
         let mut opts = test_opts(tmp.path(), "auto", "right", false);
         opts.plugin_only = true;
         let summary = install_rex(&opts).unwrap();
-        assert_eq!(summary.len(), 3);
+        assert_eq!(summary.len(), 4);
         assert!(!summary.iter().any(|s| s.contains("init.lua")));
         assert_eq!(
             fs::read_to_string(rex_dir.join("init.lua")).unwrap(),
             original_init
         );
         assert!(rex_dir.join("rex_scope.lua").exists());
+        assert!(rex_dir.join("rex_scope_inbox.lua").exists());
         assert!(rex_dir.join("rex-scope-watch.lua").exists());
         assert!(tmp.path().join("skills/rex-scope/SKILL.md").exists());
     }

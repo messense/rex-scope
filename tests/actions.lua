@@ -260,14 +260,16 @@ rex = {
 }
 
 dofile("lua/rex_scope.lua").setup({ binary = "/bin/rex-scope" })
-assert(#ext_plugins == 1)
+assert(#ext_plugins == 2)
 assert(ext_plugins[1].name == "app.messense.rex-scope")
 assert(shell_words(ext_plugins[1].command) == "/bin/rex-scope|rex-block")
+assert(ext_plugins[2].name == "rex_scope_inbox")
+assert(ext_plugins[2].module == "rex_scope_inbox")
 
 ext_actions = {}
 dofile("lua/rex_scope.lua").setup({ binary = "/bin/rex-scope", resume = false })
-assert(#ext_plugins == 2)
-assert(shell_words(ext_plugins[2].command) == "/bin/rex-scope|rex-block|--no-resume")
+assert(#ext_plugins == 4)
+assert(shell_words(ext_plugins[3].command) == "/bin/rex-scope|rex-block|--no-resume")
 
 -- Spawns external block flavor when advertised.
 ext_actions.rex_scope_toggle.run({ block_id = "block:agent" }, {})
@@ -315,3 +317,39 @@ local before_exec = #ext_exec_calls
 ext_actions.rex_scope_open_threads.run({ block_id = "block:local" })
 assert(#ext_exec_calls == before_exec + 1)
 assert(ext_exec_calls[#ext_exec_calls] == "/bin/rex-scope|action|--block|block:local|threads")
+
+-- Review Inbox block registration, row building, and selection navigation.
+local inbox_registered = nil
+rex.block_type = function(def)
+  inbox_registered = def
+end
+local inbox = dofile("lua/rex_scope_inbox.lua")
+assert(inbox_registered ~= nil)
+assert(inbox_registered.name == "app.messense.rex-scope.inbox")
+local rows = inbox.build_rows({
+  answered = {
+    { review_id = "rev_1", repo_root = "/work/app", repo_name = "app", file = "src/lib.rs", location = "src/lib.rs:10", summary = "Fixed overflow" },
+  },
+  pull_requests = {
+    { review_id = "rev_pr", repo_root = "/work/app", repo_name = "app", number = 42, title = "Add retry", drafts = 1, open = 2 },
+  },
+}, {
+  head = function(s) return s end,
+  dim = function(s) return s end,
+  bold = function(s) return s end,
+  accent = function(s) return s end,
+  good = function(s) return s end,
+  warn = function(s) return s end,
+  bad = function(s) return s end,
+})
+assert(#rows >= 5)
+local first_sel = inbox.move_selection(rows, 1, 1)
+assert(rows[first_sel].selectable and rows[first_sel].review_id == "rev_1")
+local next_sel = inbox.move_selection(rows, first_sel, 1)
+assert(rows[next_sel].selectable and rows[next_sel].review_id == "rev_pr")
+
+-- Action rex_scope_inbox launches the inbox block flavor.
+assert(ext_actions.rex_scope_inbox ~= nil)
+ext_launched = nil
+ext_actions.rex_scope_inbox.run({ block_id = "block:agent" })
+assert(ext_launched.flavor == "app.messense.rex-scope.inbox")

@@ -1461,7 +1461,7 @@ impl App {
                 *error = None;
                 match key.code {
                     KeyCode::Esc => {}
-                    KeyCode::Tab => {
+                    KeyCode::Tab | KeyCode::BackTab => {
                         *request_changes = !*request_changes;
                         self.pr.action_bar = Some(bar);
                     }

@@ -353,6 +353,9 @@ impl App {
             KeyCode::Char('v') => {
                 self.batch.verdict = ReviewVerdict::cycle(self.batch.verdict);
             }
+            KeyCode::Char('V') => {
+                self.batch.verdict = ReviewVerdict::cycle_prev(self.batch.verdict);
+            }
             KeyCode::Char('@') if self.rex.is_some() => self.open_agent_picker(),
             KeyCode::Char('Q') => {
                 if let Some(offer) = self.batch.offer.take()

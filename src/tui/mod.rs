@@ -9,6 +9,12 @@ pub mod render;
 mod display;
 mod browse;
 mod checkout;
+mod diff_model;
+pub use diff_model::{DiffRow, FoldState, SkimFoldKind, SkimLevel, SplitRow, SplitSide};
+use diff_model::{
+    DiffRowInput, DiffRows, INSTANT_EXPLAIN_PROMPT, build_diff_rows, build_expanded_symbol_lines,
+    build_split_rows, find_containing_symbol, hunk_overlaps_symbol, push_thread_rows,
+};
 mod folds;
 use folds::Fold;
 mod graphics_worker;
@@ -425,86 +431,6 @@ impl SymbolTreeRow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DiffRow {
-    HunkHeader {
-        hunk_idx: usize,
-        text: String,
-    },
-    ContextGap {
-        gap_id: String,
-        new_start: u32,
-        old_start: u32,
-        line_count: usize,
-    },
-    Line {
-        hunk_idx: Option<usize>,
-        hunk_hash: String,
-        kind: DiffLineKind,
-        old_line: Option<u32>,
-        new_line: Option<u32>,
-        text: String,
-        emphasis: Vec<Range<usize>>,
-    },
-    ThreadHeader {
-        thread_id: String,
-    },
-    ThreadBody {
-        thread_id: String,
-        text: String,
-    },
-    ThreadSuggestion {
-        thread_id: String,
-        text: String,
-    },
-    ThreadReply {
-        thread_id: String,
-        author: ReplyAuthor,
-        created_at: u64,
-        text: String,
-    },
-    EmptyNotice(String),
-}
-
-impl DiffRow {
-    pub fn thread_id(&self) -> Option<&str> {
-        match self {
-            Self::ThreadHeader { thread_id }
-            | Self::ThreadBody { thread_id, .. }
-            | Self::ThreadSuggestion { thread_id, .. }
-            | Self::ThreadReply { thread_id, .. } => Some(thread_id.as_str()),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SplitSide {
-    pub kind: DiffLineKind,
-    pub line_no: Option<u32>,
-    pub text: String,
-    pub hunk_hash: String,
-    pub emphasis: Vec<Range<usize>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SplitRow {
-    Full(DiffRow),
-    Pair {
-        left: Option<SplitSide>,
-        right: Option<SplitSide>,
-    },
-}
-
-impl SplitRow {
-    pub fn thread_id(&self) -> Option<&str> {
-        match self {
-            Self::Full(row) => row.thread_id(),
-            Self::Pair { .. } => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageDiffViewMode {
     Compare,
@@ -538,6 +464,15 @@ impl ImageDiffViewMode {
             Self::PixelDiff => Self::After,
             Self::After => Self::Before,
             Self::Before => Self::Compare,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Compare => Self::Before,
+            Self::PixelDiff => Self::Compare,
+            Self::After => Self::PixelDiff,
+            Self::Before => Self::After,
         }
     }
 }
@@ -935,6 +870,10 @@ pub enum ClickTarget {
         row_idx: usize,
         gap_id: String,
     },
+    DiffSkimFold {
+        row_idx: usize,
+        fold_id: String,
+    },
     DiffLineGutter {
         row_idx: usize,
         prefer_left: bool,
@@ -1122,9 +1061,7 @@ pub struct App {
     gutter_drag_prefer_left: bool,
 
     pub expanded_symbols: BTreeSet<String>,
-    folded_hunks: BTreeMap<String, BTreeSet<String>>,
-    expanded_gaps: BTreeMap<String, usize>,
-    pub expand_all_context: bool,
+    pub folds: FoldState,
     pub collapsed_folders: BTreeSet<String>,
 
     pub file_lines_cache: HashMap<String, Vec<String>>,
@@ -1268,9 +1205,7 @@ impl App {
             gutter_drag_start: None,
             gutter_drag_prefer_left: false,
             expanded_symbols: BTreeSet::new(),
-            folded_hunks: BTreeMap::new(),
-            expanded_gaps: BTreeMap::new(),
-            expand_all_context: false,
+            folds: FoldState::default(),
             collapsed_folders: BTreeSet::new(),
             file_lines_cache: HashMap::new(),
             file_highlights_cache: HashMap::new(),
@@ -2655,11 +2590,19 @@ impl App {
     }
 
     pub fn cycle_image_diff_mode(&mut self) -> bool {
+        self.cycle_image_diff_mode_dir(true)
+    }
+
+    pub fn cycle_image_diff_mode_dir(&mut self, forward: bool) -> bool {
         let Some(meta) = self.active_binary_image_meta() else {
             return false;
         };
         if meta.has_both() {
-            self.image_diff_mode = self.image_diff_mode.next();
+            self.image_diff_mode = if forward {
+                self.image_diff_mode.next()
+            } else {
+                self.image_diff_mode.prev()
+            };
             self.image_viewport.reset();
         } else {
             self.show_status(
@@ -3007,6 +2950,26 @@ impl App {
         self.show_status(progress);
     }
 
+    pub(super) fn sync_brief_step_to_active_file(&mut self) {
+        let Some(brief) = self.state.brief.as_ref() else {
+            self.guidance.step = None;
+            return;
+        };
+        let Some(active_path) = self.diffs.get(self.active_file_idx).map(|f| f.path.as_str())
+        else {
+            self.guidance.step = None;
+            return;
+        };
+        // Keep the current step if it already points at this file; otherwise sync to the first
+        // matching step for this file (or clear when the file isn't in the walkthrough).
+        if let Some(idx) = self.guidance.step
+            && brief.steps.get(idx).is_some_and(|s| s.file == active_path)
+        {
+            return;
+        }
+        self.guidance.step = brief.steps.iter().position(|s| s.file == active_path);
+    }
+
     pub(super) fn note_activity(&mut self) {
         let now = Instant::now();
         self.last_activity = now;
@@ -3206,7 +3169,9 @@ impl App {
         self.active_file_idx.hash(&mut h);
         std::mem::discriminant(&self.view_mode).hash(&mut h);
         self.symbol_index.hash(&mut h);
-        self.expand_all_context.hash(&mut h);
+        if self.folds.step_lens {
+            self.guidance.step.hash(&mut h);
+        }
         std::mem::discriminant(&self.state.scope).hash(&mut h);
         self.state.base_ref.hash(&mut h);
         self.state.commit_ref.hash(&mut h);
@@ -3233,20 +3198,7 @@ impl App {
                 std::mem::discriminant(&sym.change).hash(&mut h);
                 sym.span_hash.hash(&mut h);
             }
-            if let Some(folded) = self.folded_hunks.get(&file.path) {
-                folded.len().hash(&mut h);
-                for f in folded {
-                    f.hash(&mut h);
-                }
-            }
-            let gap_prefix = format!("{}::", file.path);
-            for (k, v) in self.expanded_gaps.range(gap_prefix.clone()..) {
-                if !k.starts_with(&gap_prefix) {
-                    break;
-                }
-                k.hash(&mut h);
-                v.hash(&mut h);
-            }
+            self.folds.hash_for_file(&file.path, &mut h);
             self.file_lines_cache
                 .get(&file.path)
                 .map(|lines| {
@@ -3942,6 +3894,8 @@ impl App {
         let file = self.active_file()?;
         if self.view_mode != ViewMode::FullFileDiff
             || self.hunk_folded(0)
+            || self.folds.skim_level != SkimLevel::Everything
+            || self.folds.step_lens
             || file.binary
             || self
                 .state
@@ -3985,6 +3939,16 @@ impl App {
         }
     }
 
+    fn active_step_symbol_for<'a>(&self, file: &'a FileDiff) -> Option<&'a SymbolNode> {
+        let step_idx = self.guidance.step?;
+        let step = self.state.brief.as_ref()?.steps.get(step_idx)?;
+        if step.file != file.path {
+            return None;
+        }
+        let sym_query = step.symbol.as_deref()?;
+        file.find_symbol(sym_query).and_then(|idx| file.symbols.get(idx))
+    }
+
     fn build_diff_rows_for(
         &self,
         file: &FileDiff,
@@ -3992,361 +3956,24 @@ impl App {
         compute_emphasis: bool,
     ) -> Vec<DiffRow> {
         let matching_threads = self.inline_threads_for(file, symbol_filter);
-        if file.binary {
-            let mut rows = vec![DiffRow::EmptyNotice(format!(
-                "Binary file `{}` ({}).",
-                file.path,
-                file.status.code()
-            ))];
-            for thread in matching_threads {
-                push_thread_rows(&self.inline_threads, &mut rows, thread);
-            }
-            return rows;
-        }
-
-        let cached_lines = if file.status == FileStatus::Deleted {
+        let cached_lines = self.file_lines_cache.get(&file.path).map(Vec::as_slice);
+        let active_step_symbol = if self.folds.step_lens {
+            self.active_step_symbol_for(file)
+        } else {
             None
-        } else {
-            self.file_lines_cache.get(&file.path).map(Vec::as_slice)
         };
-
-        let mut placed_thread_ids: Vec<&str> = Vec::new();
-        let mut rows = Vec::new();
-
-        let mut cursor_new: u32 = 1;
-        let mut cursor_old: u32 = 1;
-        let mut prev_sym_new_end: Option<u32> = None;
-        let mut prev_sym_old_end: Option<u32> = None;
-
-        for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
-            if let Some(sym) = symbol_filter
-                && !hunk_overlaps_symbol(hunk, sym)
-            {
-                continue;
-            }
-
-            if symbol_filter.is_none() {
-                if let Some(file_lines) = cached_lines {
-                    let h_new_start = if hunk.new_count == 0 {
-                        hunk.new_start.saturating_add(1)
-                    } else {
-                        hunk.new_start.max(1)
-                    };
-                    let h_old_start = if hunk.old_count == 0 {
-                        hunk.old_start.saturating_add(1)
-                    } else {
-                        hunk.old_start.max(1)
-                    };
-
-                    if h_new_start > cursor_new {
-                        let gap_count = (h_new_start - cursor_new) as usize;
-                        let gap_id = format!("before-hunk-{hunk_idx}");
-                        self.emit_context_gap_or_lines(
-                            file,
-                            file_lines,
-                            &gap_id,
-                            cursor_new,
-                            cursor_old,
-                            gap_count,
-                            &matching_threads,
-                            &mut placed_thread_ids,
-                            &mut rows,
-                        );
-                    }
-                    let _ = h_old_start;
-                }
-            } else if let (Some(sym), Some(file_lines), Some(prev_new), Some(prev_old)) = (
-                symbol_filter,
-                cached_lines,
-                prev_sym_new_end,
-                prev_sym_old_end,
-            ) {
-                let first_new = hunk
-                    .lines
-                    .iter()
-                    .filter_map(|l| l.new_line)
-                    .find(|&n| n >= sym.start_line.saturating_sub(2) && n <= sym.end_line.saturating_add(2));
-                if let Some(next_new) = first_new
-                    && !sym.is_removed()
-                    && next_new > prev_new + 1
-                {
-                    let gap_count = (next_new - prev_new - 1) as usize;
-                    let gap_id = format!("sym-{}-before-hunk-{hunk_idx}", sym.id);
-                    self.emit_context_gap_or_lines(
-                        file,
-                        file_lines,
-                        &gap_id,
-                        prev_new + 1,
-                        prev_old + 1,
-                        gap_count,
-                        &matching_threads,
-                        &mut placed_thread_ids,
-                        &mut rows,
-                    );
-                }
-            }
-
-            rows.push(DiffRow::HunkHeader {
-                hunk_idx,
-                text: hunk.header.clone(),
-            });
-
-            for thread in &matching_threads {
-                if thread.anchor.kind == AnchorKind::Hunk && thread.anchor.hunk_hash == hunk.hash {
-                    placed_thread_ids.push(thread.id.as_str());
-                    push_thread_rows(&self.inline_threads, &mut rows, thread);
-                }
-            }
-
-            if symbol_filter.is_none() {
-                cursor_new = if hunk.new_count == 0 {
-                    hunk.new_start.saturating_add(1)
-                } else {
-                    hunk.new_start.saturating_add(hunk.new_count)
-                };
-                cursor_old = if hunk.old_count == 0 {
-                    hunk.old_start.saturating_add(1)
-                } else {
-                    hunk.old_start.saturating_add(hunk.old_count)
-                };
-            }
-
-            if self.view_mode != ViewMode::SymbolTree && self.hunk_folded(hunk_idx) {
-                // Keep conversations reachable while the patch itself is hidden.
-                for thread in &matching_threads {
-                    if thread.anchor.kind == AnchorKind::Lines
-                        && !placed_thread_ids.contains(&thread.id.as_str())
-                        && hunk.lines.iter().any(|line| {
-                            line.new_line.or(line.old_line) == Some(thread.anchor.end_line)
-                        })
-                    {
-                        placed_thread_ids.push(thread.id.as_str());
-                        push_thread_rows(&self.inline_threads, &mut rows, thread);
-                    }
-                }
-                if symbol_filter.is_some() {
-                    prev_sym_new_end = hunk.lines.iter().rev().find_map(|l| l.new_line);
-                    prev_sym_old_end = hunk.lines.iter().rev().find_map(|l| l.old_line);
-                }
-                continue;
-            }
-
-            // Compute intra-line emphasis on hunk lines before filtering / interleaving threads.
-            let hunk_emphases = compute_emphasis.then(|| {
-                line_emphasis(
-                    &self.aligned_blocks,
-                    hunk.lines.iter().map(|l| (l.kind, l.text.as_str())),
-                )
-            });
-            let hunk_new_lines: BTreeSet<u32> = if matching_threads.is_empty() {
-                BTreeSet::new()
-            } else {
-                hunk.lines.iter().filter_map(|l| l.new_line).collect()
-            };
-
-            let mut next_new = hunk_initial_new_line(hunk);
-            for (line_idx, line) in hunk.lines.iter().enumerate() {
-                let sym_line = symbol_filter.and_then(|sym| {
-                    if sym.is_removed() {
-                        line.old_line
-                    } else {
-                        Some(line.new_line.unwrap_or(next_new))
-                    }
-                });
-                if let Some(n) = line.new_line {
-                    next_new = n + 1;
-                }
-                if let Some(sym) = symbol_filter {
-                    let margin = 2u32;
-                    let lo = sym.start_line.saturating_sub(margin);
-                    let hi = sym.end_line.saturating_add(margin);
-                    if !sym_line.is_some_and(|n| (lo..=hi).contains(&n)) {
-                        continue;
-                    }
-                    if let Some(n) = line.new_line {
-                        prev_sym_new_end = Some(n);
-                    }
-                    if let Some(o) = line.old_line {
-                        prev_sym_old_end = Some(o);
-                    }
-                }
-
-                let match_ln = match line.new_line {
-                    _ if symbol_filter.is_some_and(SymbolNode::is_removed) => line.old_line,
-                    Some(n) => Some(n),
-                    None => line.old_line.filter(|o| !hunk_new_lines.contains(o)),
-                };
-                rows.push(DiffRow::Line {
-                    hunk_idx: Some(hunk_idx),
-                    hunk_hash: hunk.hash.clone(),
-                    kind: line.kind,
-                    old_line: line.old_line,
-                    new_line: line.new_line,
-                    text: line.text.clone(),
-                    emphasis: hunk_emphases
-                        .as_ref()
-                        .map_or_else(Vec::new, |e| e[line_idx].clone()),
-                });
-
-                if let Some(ln) = match_ln {
-                    for thread in &matching_threads {
-                        if !placed_thread_ids.contains(&thread.id.as_str())
-                            && thread.anchor.kind == AnchorKind::Lines
-                            && thread.anchor.end_line == ln
-                        {
-                            placed_thread_ids.push(thread.id.as_str());
-                            push_thread_rows(&self.inline_threads, &mut rows, thread);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Trailing unchanged context gap after the last hunk in FullFileDiff.
-        if symbol_filter.is_none()
-            && !file.hunks.is_empty()
-            && let Some(file_lines) = cached_lines
-        {
-            let total_lines = file_lines.len() as u32;
-            if cursor_new <= total_lines {
-                let gap_count = (total_lines - cursor_new + 1) as usize;
-                self.emit_context_gap_or_lines(
-                    file,
-                    file_lines,
-                    "after-last-hunk",
-                    cursor_new,
-                    cursor_old,
-                    gap_count,
-                    &matching_threads,
-                    &mut placed_thread_ids,
-                    &mut rows,
-                );
-            }
-        }
-
-        if rows.is_empty() {
-            if symbol_filter.is_none()
-                && file.hunks.is_empty()
-                && let Some(file_lines) = cached_lines
-                && !file_lines.is_empty()
-            {
-                for (idx, line_text) in file_lines.iter().enumerate() {
-                    let ln = (idx + 1) as u32;
-                    rows.push(DiffRow::Line {
-                        hunk_idx: None,
-                        hunk_hash: file.file_sha.clone(),
-                        kind: DiffLineKind::Context,
-                        old_line: Some(ln),
-                        new_line: Some(ln),
-                        text: line_text.clone(),
-                        emphasis: Vec::new(),
-                    });
-                    for thread in &matching_threads {
-                        if !placed_thread_ids.contains(&thread.id.as_str())
-                            && thread.anchor.kind == AnchorKind::Lines
-                            && thread.anchor.end_line == ln
-                        {
-                            placed_thread_ids.push(thread.id.as_str());
-                            push_thread_rows(&self.inline_threads, &mut rows, thread);
-                        }
-                    }
-                }
-            } else if let Some(sym) = symbol_filter {
-                rows.push(DiffRow::EmptyNotice(format!(
-                    "No changes inside `{}`, lines {}–{}. Esc goes back to the symbols, 3 opens the file diff.",
-                    sym.id, sym.start_line, sym.end_line
-                )));
-            } else {
-                rows.push(DiffRow::EmptyNotice(format!(
-                    "No diff hunks in `{}`.",
-                    file.path
-                )));
-            }
-        }
-
-        let mut file_threads = Vec::new();
-        for thread in &matching_threads {
-            if thread.anchor.kind == AnchorKind::File {
-                push_thread_rows(&self.inline_threads, &mut file_threads, thread);
-            } else if !placed_thread_ids.contains(&thread.id.as_str()) {
-                placed_thread_ids.push(thread.id.as_str());
-                push_thread_rows(&self.inline_threads, &mut rows, thread);
-            }
-        }
-
-        rows.splice(..0, file_threads);
-        rows
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_context_gap_or_lines<'a>(
-        &self,
-        file: &FileDiff,
-        file_lines: &[String],
-        gap_id: &str,
-        new_start: u32,
-        old_start: u32,
-        line_count: usize,
-        matching_threads: &[&'a ReviewThread],
-        placed_thread_ids: &mut Vec<&'a str>,
-        rows: &mut Vec<DiffRow>,
-    ) {
-        if line_count == 0 {
-            return;
-        }
-        let full_key = format!("{}::{gap_id}", file.path);
-        let visible = if self.expand_all_context {
-            line_count
-        } else {
-            self.expanded_gaps.get(&full_key).copied().unwrap_or(0).min(line_count)
-        };
-        let remaining = line_count - visible;
-        // Reveal leading context upwards from the first patch, other gaps downwards.
-        let leading = gap_id == "before-hunk-0";
-        let start = if leading { remaining } else { 0 };
-        let gap = |offset: usize| DiffRow::ContextGap {
-            gap_id: gap_id.to_owned(),
-            new_start: new_start + offset as u32,
-            old_start: old_start + offset as u32,
-            line_count: remaining,
-        };
-        if leading && remaining > 0 {
-            rows.push(gap(0));
-        }
-        let is_new_file = matches!(file.status, FileStatus::Added | FileStatus::Untracked);
-        for offset in start..start + visible {
-            let new_ln = new_start + offset as u32;
-            let old_ln = if is_new_file {
-                None
-            } else {
-                Some(old_start + offset as u32)
-            };
-            let text = file_lines
-                .get((new_ln.saturating_sub(1)) as usize)
-                .cloned()
-                .unwrap_or_default();
-            rows.push(DiffRow::Line {
-                hunk_idx: None,
-                hunk_hash: file.file_sha.clone(),
-                kind: DiffLineKind::Context,
-                old_line: old_ln,
-                new_line: Some(new_ln),
-                text,
-                emphasis: Vec::new(),
-            });
-            for thread in matching_threads {
-                if !placed_thread_ids.contains(&thread.id.as_str())
-                    && thread.anchor.kind == AnchorKind::Lines
-                        && thread.anchor.end_line == new_ln
-                {
-                    placed_thread_ids.push(thread.id.as_str());
-                    push_thread_rows(&self.inline_threads, rows, thread);
-                }
-            }
-        }
-        if !leading && remaining > 0 {
-            rows.push(gap(visible));
-        }
+        build_diff_rows(&DiffRowInput {
+            file,
+            cached_lines,
+            symbol_filter,
+            active_step_symbol,
+            matching_threads: &matching_threads,
+            inline_threads: &self.inline_threads,
+            folds: &self.folds,
+            respect_hunk_folds: self.view_mode != ViewMode::SymbolTree,
+            aligned_blocks: &self.aligned_blocks,
+            compute_emphasis,
+        })
     }
 
     pub fn scope_menu_items(&self, commits: &[CommitInfo]) -> Vec<ScopeMenuItem> {
@@ -4776,10 +4403,25 @@ impl App {
                 self.exit_svg_preview();
                 return;
             }
-            if command == Some(keymap::Command::SwitchPane) {
-                self.cycle_image_diff_mode();
+            if matches!(
+                command,
+                Some(keymap::Command::SwitchPane | keymap::Command::SwitchPanePrev)
+            ) {
+                self.cycle_image_diff_mode_dir(command == Some(keymap::Command::SwitchPane));
                 return;
             }
+        }
+
+        if self.preview.is_none()
+            && self.active_binary_image_meta().is_some()
+            && matches!(
+                command,
+                Some(keymap::Command::SwitchPane | keymap::Command::SwitchPanePrev)
+            )
+            && !self.is_rail_visible(self.last_width)
+        {
+            self.cycle_image_diff_mode_dir(command == Some(keymap::Command::SwitchPane));
+            return;
         }
 
         if self.preview.is_none() && command == Some(keymap::Command::Preview) {
@@ -5302,6 +4944,15 @@ impl App {
                 self.clear_selection();
                 self.diff_cursor = row_idx;
                 self.expand_gap(&gap_id, usize::MAX);
+            }
+            ClickTarget::DiffSkimFold { row_idx, fold_id } => {
+                self.focus = Focus::Main;
+                self.clear_selection();
+                self.diff_cursor = row_idx;
+                if let Some(path) = self.active_file().map(|f| f.path.clone()) {
+                    self.folds.toggle_skim_fold(&path, &fold_id);
+                    self.clamp_diff_cursor();
+                }
             }
             ClickTarget::DiffLineSelect { row_idx } => {
                 self.focus = Focus::Main;
@@ -6257,7 +5908,7 @@ impl App {
             KeyCode::Esc => {
                 self.overlay = Overlay::None;
             }
-            KeyCode::Tab => {
+            KeyCode::Tab | KeyCode::BackTab => {
                 qs.mode = match qs.mode {
                     SearchMode::Files => SearchMode::Content,
                     SearchMode::Find | SearchMode::Content => {
@@ -6426,20 +6077,24 @@ impl App {
         }
     }
 
-    fn current_cursor_line_and_text(&self, file: &FileDiff) -> Option<(u32, String)> {
+    fn current_cursor_line_and_text(&self, file: &FileDiff) -> Option<(u32, String, crate::nav::NavSide)> {
+        use crate::nav::NavSide;
         match self.view_mode {
             ViewMode::SymbolTree => {
                 let rows = self.symbol_tree_rows();
                 match rows.get(self.symbol_row_cursor)? {
                     SymbolTreeRow::SymbolHeader { sym_idx, .. } => {
-                        let sym = file.symbols.get(*sym_idx).filter(|s| !s.is_removed())?;
+                        let sym = file.symbols.get(*sym_idx)?;
+                        if sym.is_removed() {
+                            return Some((sym.start_line, sym.signature.clone(), NavSide::Old));
+                        }
                         let line_text = self
                             .file_lines_cache
                             .get(&file.path)
                             .and_then(|lines| lines.get(sym.start_line.saturating_sub(1) as usize))
                             .cloned()
                             .unwrap_or_else(|| sym.signature.clone());
-                        Some((sym.start_line, line_text))
+                        Some((sym.start_line, line_text, NavSide::New))
                     }
                     SymbolTreeRow::CodeLine {
                         old_line,
@@ -6447,20 +6102,32 @@ impl App {
                         text,
                         ..
                     } => {
-                        let ln = (*new_line).or(*old_line)?;
-                        Some((ln, text.clone()))
+                        if let Some(ln) = *new_line {
+                            Some((ln, text.clone(), NavSide::New))
+                        } else {
+                            (*old_line).map(|ln| (ln, text.clone(), NavSide::Old))
+                        }
                     }
-                    _ => self.active_symbol().filter(|s| !s.is_removed()).map(|s| (s.start_line, s.signature.clone())),
+                    _ => self.active_symbol().map(|s| {
+                        let side = if s.is_removed() { NavSide::Old } else { NavSide::New };
+                        (s.start_line, s.signature.clone(), side)
+                    }),
                 }
             }
             ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
                 if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
                     let rows = self.split_diff_rows();
-                    if let Some(SplitRow::Pair { left, right }) = rows.get(self.diff_cursor)
-                        && let Some(side) = right.as_ref().or(left.as_ref())
-                        && let Some(ln) = side.line_no
-                    {
-                        return Some((ln, side.text.clone()));
+                    if let Some(SplitRow::Pair { left, right }) = rows.get(self.diff_cursor) {
+                        if let Some(side) = right.as_ref()
+                            && let Some(ln) = side.line_no
+                        {
+                            return Some((ln, side.text.clone(), NavSide::New));
+                        }
+                        if let Some(side) = left.as_ref()
+                            && let Some(ln) = side.line_no
+                        {
+                            return Some((ln, side.text.clone(), NavSide::Old));
+                        }
                     }
                 } else {
                     let rows = self.diff_rows();
@@ -6470,18 +6137,25 @@ impl App {
                         text,
                         ..
                     }) = rows.get(self.diff_cursor)
-                        && let Some(ln) = (*new_line).or(*old_line)
                     {
-                        return Some((ln, text.clone()));
+                        if let Some(ln) = *new_line {
+                            return Some((ln, text.clone(), NavSide::New));
+                        }
+                        if let Some(ln) = *old_line {
+                            return Some((ln, text.clone(), NavSide::Old));
+                        }
                     }
                 }
-                self.active_symbol().filter(|s| !s.is_removed()).map(|s| (s.start_line, s.signature.clone()))
+                self.active_symbol().map(|s| {
+                    let side = if s.is_removed() { NavSide::Old } else { NavSide::New };
+                    (s.start_line, s.signature.clone(), side)
+                })
             }
         }
     }
 
-    fn lsp_definition_candidates(&self, file: &FileDiff) -> Option<(u32, Vec<(String, u32)>)> {
-        let (line, line_text) = self.current_cursor_line_and_text(file)?;
+    fn lsp_definition_candidates(&self, file: &FileDiff) -> Option<code_intel::NavCursor> {
+        let (line, line_text, side) = self.current_cursor_line_and_text(file)?;
         let mut candidates = extract_line_identifier_candidates(&line_text);
         if candidates.is_empty() {
             // Fall back to the first non-whitespace column so LSP can still inspect operators/macros.
@@ -6492,41 +6166,64 @@ impl App {
                 .unwrap_or(0);
             candidates.push((String::new(), col));
         }
-        Some((line, candidates))
+        let column = candidates.first().map_or(0, |(_, c)| *c);
+        Some(code_intel::NavCursor {
+            line,
+            column,
+            side,
+            candidates,
+        })
     }
 
-    fn lsp_cursor_position(&self, file: &FileDiff) -> Option<(u32, u32)> {
+    fn lsp_hover_target(&self, file: &FileDiff) -> Option<code_intel::NavCursor> {
+        use crate::nav::NavSide;
         if self.view_mode == ViewMode::SymbolTree {
             let rows = self.symbol_tree_rows();
             if let Some(SymbolTreeRow::SymbolHeader { sym_idx, .. }) =
                 rows.get(self.symbol_row_cursor)
-                && let Some(sym) = file.symbols.get(*sym_idx).filter(|s| !s.is_removed())
+                && let Some(sym) = file.symbols.get(*sym_idx)
             {
-                let line_text = self
-                    .file_lines_cache
-                    .get(&file.path)
-                    .and_then(|lines| lines.get(sym.start_line.saturating_sub(1) as usize))
-                    .map(String::as_str)
-                    .unwrap_or(sym.signature.as_str());
+                let side = if sym.is_removed() { NavSide::Old } else { NavSide::New };
+                let line_text = if sym.is_removed() {
+                    sym.signature.as_str()
+                } else {
+                    self.file_lines_cache
+                        .get(&file.path)
+                        .and_then(|lines| lines.get(sym.start_line.saturating_sub(1) as usize))
+                        .map(String::as_str)
+                        .unwrap_or(sym.signature.as_str())
+                };
                 if !sym.name.is_empty()
                     && let Some(pos) = line_text.find(&sym.name)
                 {
                     let col = line_text[..pos].encode_utf16().count() as u32;
-                    return Some((sym.start_line, col));
+                    return Some(code_intel::NavCursor {
+                        line: sym.start_line,
+                        column: col,
+                        side,
+                        candidates: vec![(sym.name.clone(), col)],
+                    });
                 }
             }
         }
 
-        let (line, line_text) = self.current_cursor_line_and_text(file)?;
-        if let Some((_, col)) = extract_line_identifier_candidates(&line_text).into_iter().next() {
-            return Some((line, col));
-        }
-        let col = line_text
-            .char_indices()
-            .find(|(_, ch)| ch.is_ascii_alphabetic() || *ch == '_')
-            .map(|(idx, _)| line_text[..idx].encode_utf16().count() as u32)
-            .unwrap_or(0);
-        Some((line, col))
+        let (line, line_text, side) = self.current_cursor_line_and_text(file)?;
+        let candidates = extract_line_identifier_candidates(&line_text);
+        let column = if let Some((_, col)) = candidates.first() {
+            *col
+        } else {
+            line_text
+                .char_indices()
+                .find(|(_, ch)| ch.is_ascii_alphabetic() || *ch == '_')
+                .map(|(idx, _)| line_text[..idx].encode_utf16().count() as u32)
+                .unwrap_or(0)
+        };
+        Some(code_intel::NavCursor {
+            line,
+            column,
+            side,
+            candidates,
+        })
     }
 
     fn handle_lsp_hover_key(&mut self, key: KeyEvent, info: HoverInfo, selected_ref: usize, scroll: usize) {
@@ -6807,7 +6504,26 @@ impl App {
                     branches,
                 };
             }
+            KeyCode::Char('n') if ctrl => {
+                let next = if filtered_len > 0 {
+                    (selected + 1).min(filtered_len - 1)
+                } else {
+                    0
+                };
+                self.overlay = Overlay::BranchPicker {
+                    selected: next,
+                    filter,
+                    branches,
+                };
+            }
             KeyCode::Char('k') if filter.is_empty() || ctrl => {
+                self.overlay = Overlay::BranchPicker {
+                    selected: selected.saturating_sub(1),
+                    filter,
+                    branches,
+                };
+            }
+            KeyCode::Char('p') if ctrl => {
                 self.overlay = Overlay::BranchPicker {
                     selected: selected.saturating_sub(1),
                     filter,
@@ -6843,6 +6559,8 @@ impl App {
         let code = match key.code {
             KeyCode::Char('j') if filter.is_empty() || ctrl => KeyCode::Down,
             KeyCode::Char('k') if filter.is_empty() || ctrl => KeyCode::Up,
+            KeyCode::Char('n') if ctrl => KeyCode::Down,
+            KeyCode::Char('p') if ctrl => KeyCode::Up,
             other => other,
         };
         match code {
@@ -6902,30 +6620,23 @@ impl App {
         }
     }
 
+    fn with_diff_rows<T>(&self, f: impl FnOnce(DiffRows<'_>) -> T) -> T {
+        if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
+            let rows = self.split_diff_rows();
+            f(DiffRows::Split(&rows))
+        } else {
+            let rows = self.diff_rows();
+            f(DiffRows::Unified(&rows))
+        }
+    }
+
     fn current_diff_cursor_line(&self) -> Option<u32> {
         if let Some(hunk) = self.whole_file_hunk() {
             return (1..=hunk.lines.len())
                 .contains(&self.diff_cursor)
                 .then_some(self.diff_cursor as u32);
         }
-        if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
-            let rows = self.split_diff_rows();
-            match rows.get(self.diff_cursor)? {
-                SplitRow::Pair { left, right } => right
-                    .as_ref()
-                    .and_then(|s| s.line_no)
-                    .or_else(|| left.as_ref().and_then(|s| s.line_no)),
-                SplitRow::Full(_) => None,
-            }
-        } else {
-            let rows = self.diff_rows();
-            match rows.get(self.diff_cursor)? {
-                DiffRow::Line {
-                    old_line, new_line, ..
-                } => (*new_line).or(*old_line),
-                _ => None,
-            }
-        }
+        self.with_diff_rows(|rows| rows.line_at(self.diff_cursor))
     }
 
     fn position_diff_cursor_at_line(&mut self, target_line: u32) {
@@ -6937,37 +6648,9 @@ impl App {
             };
             return;
         }
-        if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
-            let rows = self.split_diff_rows();
-            if let Some(idx) = rows
-                .iter()
-                .position(|r| matches!(r, SplitRow::Pair { right: Some(s), .. } if s.line_no == Some(target_line)))
-                .or_else(|| {
-                    rows.iter().position(|r| {
-                        matches!(r, SplitRow::Pair { left: Some(s), .. } if s.line_no == Some(target_line))
-                    })
-                })
-            {
-                self.diff_cursor = idx;
-                return;
-            }
-            self.diff_cursor = 0;
-        } else {
-            let rows = self.diff_rows();
-            if let Some(idx) = rows
-                .iter()
-                .position(|r| matches!(r, DiffRow::Line { new_line, .. } if *new_line == Some(target_line)))
-                .or_else(|| {
-                    rows.iter().position(|r| {
-                        matches!(r, DiffRow::Line { old_line, .. } if *old_line == Some(target_line))
-                    })
-                })
-            {
-                self.diff_cursor = idx;
-                return;
-            }
-            self.diff_cursor = 0;
-        }
+        self.diff_cursor = self
+            .with_diff_rows(|rows| rows.find_line(target_line))
+            .unwrap_or(0);
     }
 
     pub fn open_in_full_file_at(&mut self, target_line: u32) {
@@ -6989,7 +6672,7 @@ impl App {
                 _ => None,
             })
         {
-            self.expanded_gaps.insert(format!("{file_path}::{gap_id}"), usize::MAX);
+            self.folds.expand_gap_full(&file_path, &gap_id);
         }
 
         self.position_diff_cursor_at_line(target_line);
@@ -7010,14 +6693,9 @@ impl App {
         if let Some(idx) = hunk {
             self.set_hunk_fold(idx, false);
         }
-        let row = if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
-            self.split_diff_rows().iter().position(|r| matches!(r,
-                SplitRow::Pair { left: Some(s), .. } if s.line_no == Some(target)))
-        } else {
-            self.diff_rows().iter().position(|r| matches!(r,
-                DiffRow::Line { old_line, .. } if *old_line == Some(target)))
-        };
-        self.diff_cursor = row.unwrap_or(0);
+        self.diff_cursor = self
+            .with_diff_rows(|rows| rows.find_old_line(target))
+            .unwrap_or(0);
     }
 
     fn handle_open_in_file(&mut self) {
@@ -7077,17 +6755,9 @@ impl App {
         let Some(file_path) = self.active_file().map(|f| f.path.clone()) else {
             return;
         };
-        let key = format!("{file_path}::{gap_id}");
-        let visible = self.expanded_gaps.entry(key).or_default();
-        *visible = visible.saturating_add(amount);
+        self.folds.expand_gap(&file_path, gap_id, amount);
         if amount != usize::MAX && gap_id != "before-hunk-0" {
-            let remaining = if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
-                self.split_diff_rows().iter().position(|row| matches!(row,
-                    SplitRow::Full(DiffRow::ContextGap { gap_id: id, .. }) if id == gap_id))
-            } else {
-                self.diff_rows().iter().position(|row| matches!(row,
-                    DiffRow::ContextGap { gap_id: id, .. } if id == gap_id))
-            };
+            let remaining = self.with_diff_rows(|rows| rows.find_gap(gap_id));
             if let Some(row) = remaining {
                 self.diff_cursor = row;
             }
@@ -7100,17 +6770,15 @@ impl App {
         if !matches!(self.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff) {
             return;
         }
-        let gap_id = if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
-            match self.split_diff_rows().get(self.diff_cursor) {
-                Some(SplitRow::Full(DiffRow::ContextGap { gap_id, .. })) => Some(gap_id.clone()),
-                _ => None,
-            }
-        } else {
-            match self.diff_rows().get(self.diff_cursor) {
-                Some(DiffRow::ContextGap { gap_id, .. }) => Some(gap_id.clone()),
-                _ => None,
-            }
-        };
+        if let Some(fold_id) = self.with_diff_rows(|rows| rows.skim_fold_at(self.diff_cursor))
+            && let Some(path) = self.active_file().map(|f| f.path.clone())
+        {
+            self.folds.toggle_skim_fold(&path, &fold_id);
+            self.clamp_diff_cursor();
+            self.show_status("Expanded folded code.".into());
+            return;
+        }
+        let gap_id = self.with_diff_rows(|rows| rows.gap_at(self.diff_cursor));
         if let Some(id) = gap_id {
             self.expand_gap(&id, amount);
             self.show_status("Expanded unchanged context lines.".into());
@@ -7383,19 +7051,35 @@ impl App {
         }
     }
 
-    fn toggle_narrow_view(&mut self) {
+    fn step_view_mode(&mut self, forward: bool) {
         let has_symbols = self.active_file().is_some_and(|f| !f.symbols.is_empty());
-        self.view_mode = match self.view_mode {
-            ViewMode::SymbolTree => ViewMode::FullFileDiff,
-            ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
-                if has_symbols {
-                    ViewMode::SymbolTree
-                } else {
-                    ViewMode::FullFileDiff
-                }
+        if !has_symbols {
+            self.view_mode = ViewMode::FullFileDiff;
+            self.diff_cursor = 0;
+            return;
+        }
+        // Match the visible tab bar: narrow screens hide `Symbol diff`.
+        let has_symbol_diff = self.last_width >= 80 && self.active_symbol().is_some();
+        self.view_mode = if has_symbol_diff {
+            match (self.view_mode, forward) {
+                (ViewMode::SymbolTree, true) => ViewMode::SymbolDiff,
+                (ViewMode::SymbolDiff, true) => ViewMode::FullFileDiff,
+                (ViewMode::FullFileDiff, true) => ViewMode::SymbolTree,
+                (ViewMode::SymbolTree, false) => ViewMode::FullFileDiff,
+                (ViewMode::SymbolDiff, false) => ViewMode::SymbolTree,
+                (ViewMode::FullFileDiff, false) => ViewMode::SymbolDiff,
+            }
+        } else {
+            match self.view_mode {
+                ViewMode::SymbolTree => ViewMode::FullFileDiff,
+                ViewMode::SymbolDiff | ViewMode::FullFileDiff => ViewMode::SymbolTree,
             }
         };
-        self.diff_cursor = 0;
+        if self.view_mode == ViewMode::SymbolTree {
+            self.sync_symbol_row_cursor_to_symbol();
+        } else {
+            self.diff_cursor = 0;
+        }
     }
 
     fn scroll_brief(&mut self, delta: isize) {
@@ -7441,11 +7125,16 @@ impl App {
                     self.show_status("Cancelled comment · U to recover".into());
                 }
             }
-            KeyCode::Tab => {
+            KeyCode::Tab | KeyCode::BackTab => {
+                let forward = key.code == KeyCode::Tab;
                 if let Some(comp) = self.composer.as_mut()
                     && let ComposerMode::NewThread { intent, .. } = &mut comp.mode
                 {
-                    *intent = intent.cycle();
+                    *intent = if forward {
+                        intent.cycle()
+                    } else {
+                        intent.cycle_prev()
+                    };
                     if *intent != ThreadIntent::Suggestion {
                         comp.active_field = ComposerField::Body;
                     }
@@ -7870,6 +7559,7 @@ impl App {
         self.image_diff_mode = ImageDiffViewMode::Compare;
         self.image_viewport.reset();
         self.active_file_idx = file_idx;
+        self.sync_brief_step_to_active_file();
         self.code_offset = 0;
         self.diff_cursor = 0;
         self.ensure_active_file_cached();
@@ -9208,9 +8898,13 @@ impl App {
         }
     }
 
-    fn cycle_scope(&mut self) {
+    fn cycle_scope_dir(&mut self, forward: bool) {
         let has_interdiff = self.state.latest_snapshot().is_some();
-        self.state.scope = self.state.scope.next(has_interdiff);
+        self.state.scope = if forward {
+            self.state.scope.next(has_interdiff)
+        } else {
+            self.state.scope.prev(has_interdiff)
+        };
         let _ = self.save_review();
         self.reload_all(false);
         self.show_status(format!("Diff scope: {}", self.scope_pill_label()));
@@ -9657,363 +9351,6 @@ struct DirNode {
     files: Vec<(usize, String)>,
 }
 
-struct BuiltCodeLine {
-    kind: DiffLineKind,
-    old_line: Option<u32>,
-    new_line: Option<u32>,
-    text: String,
-    hunk_hash: String,
-    emphasis: Vec<Range<usize>>,
-}
-
-fn emphasize_built_lines(blocks: &highlight::AlignedBlocks, lines: &mut [BuiltCodeLine]) {
-    let emphasis = line_emphasis(blocks, lines.iter().map(|l| (l.kind, l.text.as_str())));
-    for (line, emphasis) in lines.iter_mut().zip(emphasis) {
-        line.emphasis = emphasis;
-    }
-}
-
-fn build_expanded_symbol_lines(
-    blocks: &highlight::AlignedBlocks,
-    file: &FileDiff,
-    sym: &SymbolNode,
-    cached_lines: Option<&[String]>,
-) -> Vec<BuiltCodeLine> {
-    let mut out: Vec<BuiltCodeLine> = Vec::new();
-
-    if sym.is_removed() || cached_lines.is_none() {
-        for hunk in &file.hunks {
-            if !hunk_overlaps_symbol(hunk, sym) {
-                continue;
-            }
-            let mut next_new = hunk_initial_new_line(hunk);
-            for line in &hunk.lines {
-                let sym_line = if sym.is_removed() {
-                    line.old_line
-                } else {
-                    Some(line.new_line.unwrap_or(next_new))
-                };
-                if let Some(n) = line.new_line {
-                    next_new = n + 1;
-                }
-                if !sym_line.is_some_and(|n| (sym.start_line..=sym.end_line).contains(&n)) {
-                    continue;
-                }
-                out.push(BuiltCodeLine {
-                    kind: line.kind,
-                    old_line: line.old_line,
-                    new_line: line.new_line,
-                    text: line.text.clone(),
-                    hunk_hash: hunk.hash.clone(),
-                    emphasis: Vec::new(),
-                });
-            }
-        }
-        emphasize_built_lines(blocks, &mut out);
-        return out;
-    }
-
-    let file_lines = cached_lines.unwrap_or(&[]);
-    let mut hunk_new_lines: BTreeMap<u32, (DiffLineKind, Option<u32>, String, String)> =
-        BTreeMap::new();
-    let mut deletes_before_new: BTreeMap<u32, Vec<(Option<u32>, String, String)>> = BTreeMap::new();
-
-    for hunk in &file.hunks {
-        if !hunk_overlaps_symbol(hunk, sym) {
-            continue;
-        }
-        let mut next_new = hunk.new_start.max(1);
-        let mut pending_dels: Vec<(Option<u32>, String, String)> = Vec::new();
-        let mut last_line_in_sym_edited = false;
-
-        for line in &hunk.lines {
-            match line.kind {
-                DiffLineKind::Delete => {
-                    pending_dels.push((line.old_line, line.text.clone(), hunk.hash.clone()));
-                }
-                DiffLineKind::Add | DiffLineKind::Context => {
-                    let new_ln = line.new_line.unwrap_or(next_new);
-                    if !pending_dels.is_empty() {
-                        let include = if new_ln > sym.start_line && new_ln <= sym.end_line {
-                            true
-                        } else if new_ln == sym.start_line {
-                            line.kind == DiffLineKind::Add || sym.start_line == sym.end_line
-                        } else if new_ln == sym.end_line + 1 {
-                            last_line_in_sym_edited
-                        } else {
-                            false
-                        };
-                        if include {
-                            deletes_before_new
-                                .entry(new_ln)
-                                .or_default()
-                                .append(&mut pending_dels);
-                        } else {
-                            pending_dels.clear();
-                        }
-                    }
-
-                    if new_ln >= sym.start_line && new_ln <= sym.end_line {
-                        hunk_new_lines.insert(
-                            new_ln,
-                            (line.kind, line.old_line, line.text.clone(), hunk.hash.clone()),
-                        );
-                        last_line_in_sym_edited =
-                            new_ln == sym.end_line && line.kind != DiffLineKind::Context;
-                    } else {
-                        last_line_in_sym_edited = false;
-                    }
-                    next_new = new_ln + 1;
-                }
-            }
-        }
-
-        if !pending_dels.is_empty()
-            && ((next_new > sym.start_line && next_new <= sym.end_line)
-                || (next_new == sym.end_line + 1 && last_line_in_sym_edited))
-        {
-            deletes_before_new
-                .entry(next_new)
-                .or_default()
-                .append(&mut pending_dels);
-        }
-    }
-
-    for ln in sym.start_line..=sym.end_line {
-        if let Some(dels) = deletes_before_new.remove(&ln) {
-            for (old_line, text, hunk_hash) in dels {
-                out.push(BuiltCodeLine {
-                    kind: DiffLineKind::Delete,
-                    old_line,
-                    new_line: None,
-                    text,
-                    hunk_hash,
-                    emphasis: Vec::new(),
-                });
-            }
-        }
-
-        if let Some((kind, old_line, text, hunk_hash)) = hunk_new_lines.remove(&ln) {
-            out.push(BuiltCodeLine {
-                kind,
-                old_line,
-                new_line: Some(ln),
-                text,
-                hunk_hash,
-                emphasis: Vec::new(),
-            });
-        } else if let Some(src_line) = file_lines.get((ln.saturating_sub(1)) as usize) {
-            out.push(BuiltCodeLine {
-                kind: DiffLineKind::Context,
-                old_line: estimate_old_line(file, ln),
-                new_line: Some(ln),
-                text: src_line.clone(),
-                hunk_hash: sym.span_hash.clone(),
-                emphasis: Vec::new(),
-            });
-        }
-    }
-
-    if let Some(dels) = deletes_before_new.remove(&(sym.end_line + 1)) {
-        for (old_line, text, hunk_hash) in dels {
-            out.push(BuiltCodeLine {
-                kind: DiffLineKind::Delete,
-                old_line,
-                new_line: None,
-                text,
-                hunk_hash,
-                emphasis: Vec::new(),
-            });
-        }
-    }
-
-    emphasize_built_lines(blocks, &mut out);
-    out
-}
-
-fn estimate_old_line(file: &FileDiff, new_line: u32) -> Option<u32> {
-    if matches!(file.status, FileStatus::Added | FileStatus::Untracked) {
-        return None;
-    }
-    let mut offset: isize = 0;
-    for h in &file.hunks {
-        let h_new_end = if h.new_count == 0 {
-            h.new_start
-        } else {
-            h.new_start + h.new_count - 1
-        };
-        if h_new_end < new_line {
-            offset += h.old_count as isize - h.new_count as isize;
-        }
-    }
-    let candidate = new_line as isize + offset;
-    u32::try_from(candidate).ok().filter(|&v| v > 0)
-}
-
-/// Word-level emphasis for each line, comparing every block of deletions with the additions after it.
-fn line_emphasis<'a>(
-    blocks: &highlight::AlignedBlocks,
-    lines: impl Iterator<Item = (DiffLineKind, &'a str)>,
-) -> Vec<Vec<Range<usize>>> {
-    let lines: Vec<_> = lines.collect();
-    let mut out = vec![Vec::new(); lines.len()];
-    let run_end = |start: usize, kind| {
-        start + lines[start..].iter().take_while(|(k, _)| *k == kind).count()
-    };
-    let mut i = 0;
-    while i < lines.len() {
-        let adds = run_end(i, DiffLineKind::Delete);
-        let end = run_end(adds, DiffLineKind::Add);
-        if adds == i || end == adds {
-            i = end.max(i + 1);
-            continue;
-        }
-        let text = |range: Range<usize>| lines[range].iter().map(|(_, t)| *t).collect::<Vec<_>>();
-        for pair in blocks.align(&text(i..adds), &text(adds..end)).iter() {
-            if let Some(old) = pair.old {
-                out[i + old] = pair.old_changes.clone();
-            }
-            if let Some(new) = pair.new {
-                out[adds + new] = pair.new_changes.clone();
-            }
-        }
-        i = end;
-    }
-    out
-}
-
-fn is_thread_diff_row(row: &DiffRow) -> bool {
-    matches!(
-        row,
-        DiffRow::ThreadHeader { .. }
-            | DiffRow::ThreadBody { .. }
-            | DiffRow::ThreadSuggestion { .. }
-            | DiffRow::ThreadReply { .. }
-    )
-}
-
-fn build_split_rows(blocks: &highlight::AlignedBlocks, unified: &[DiffRow]) -> Vec<SplitRow> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-
-    while i < unified.len() {
-        match &unified[i] {
-            DiffRow::Line {
-                kind: DiffLineKind::Context,
-                old_line,
-                new_line,
-                text,
-                hunk_hash,
-                ..
-            } => {
-                out.push(SplitRow::Pair {
-                    left: Some(SplitSide {
-                        kind: DiffLineKind::Context,
-                        line_no: *old_line,
-                        text: text.clone(),
-                        hunk_hash: hunk_hash.clone(),
-                        emphasis: Vec::new(),
-                    }),
-                    right: Some(SplitSide {
-                        kind: DiffLineKind::Context,
-                        line_no: *new_line,
-                        text: text.clone(),
-                        hunk_hash: hunk_hash.clone(),
-                        emphasis: Vec::new(),
-                    }),
-                });
-                i += 1;
-            }
-            DiffRow::Line {
-                kind: DiffLineKind::Delete | DiffLineKind::Add,
-                ..
-            } => {
-                // Collect contiguous Delete run (with any attached thread rows) followed by Add run.
-                let mut dels: Vec<(SplitSide, Vec<DiffRow>)> = Vec::new();
-                while i < unified.len() {
-                    if let DiffRow::Line {
-                        kind: DiffLineKind::Delete,
-                        old_line,
-                        text,
-                        hunk_hash,
-                        ..
-                    } = &unified[i]
-                    {
-                        let side = SplitSide {
-                            kind: DiffLineKind::Delete,
-                            line_no: *old_line,
-                            text: text.clone(),
-                            hunk_hash: hunk_hash.clone(),
-                            emphasis: Vec::new(),
-                        };
-                        i += 1;
-                        let mut attached = Vec::new();
-                        while i < unified.len() && is_thread_diff_row(&unified[i]) {
-                            attached.push(unified[i].clone());
-                            i += 1;
-                        }
-                        dels.push((side, attached));
-                    } else {
-                        break;
-                    }
-                }
-
-                let mut adds: Vec<(SplitSide, Vec<DiffRow>)> = Vec::new();
-                while i < unified.len() {
-                    if let DiffRow::Line {
-                        kind: DiffLineKind::Add,
-                        new_line,
-                        text,
-                        hunk_hash,
-                        ..
-                    } = &unified[i]
-                    {
-                        let side = SplitSide {
-                            kind: DiffLineKind::Add,
-                            line_no: *new_line,
-                            text: text.clone(),
-                            hunk_hash: hunk_hash.clone(),
-                            emphasis: Vec::new(),
-                        };
-                        i += 1;
-                        let mut attached = Vec::new();
-                        while i < unified.len() && is_thread_diff_row(&unified[i]) {
-                            attached.push(unified[i].clone());
-                            i += 1;
-                        }
-                        adds.push((side, attached));
-                    } else {
-                        break;
-                    }
-                }
-
-                fn texts(sides: &[(SplitSide, Vec<DiffRow>)]) -> Vec<&str> {
-                    sides.iter().map(|(side, _)| side.text.as_str()).collect()
-                }
-                for pair in blocks.align(&texts(&dels), &texts(&adds)).iter() {
-                    let old = pair.old.map(|i| &dels[i]);
-                    let new = pair.new.map(|i| &adds[i]);
-                    let side = |from: Option<&(SplitSide, Vec<DiffRow>)>, changes: &[Range<usize>]| {
-                        from.map(|(side, _)| SplitSide { emphasis: changes.to_vec(), ..side.clone() })
-                    };
-                    let left = side(old, &pair.old_changes);
-                    let right = side(new, &pair.new_changes);
-                    out.push(SplitRow::Pair { left, right });
-                    for (_, threads) in old.into_iter().chain(new) {
-                        out.extend(threads.iter().cloned().map(SplitRow::Full));
-                    }
-                }
-            }
-            other => {
-                out.push(SplitRow::Full(other.clone()));
-                i += 1;
-            }
-        }
-    }
-
-    out
-}
-
 pub fn apply_harvested_replies(
     state: &mut ReviewState,
     diffs: &[FileDiff],
@@ -10058,76 +9395,7 @@ pub fn apply_harvested_replies(
     applied
 }
 
-fn hunk_initial_new_line(hunk: &DiffHunk) -> u32 {
-    if hunk.new_count == 0 {
-        hunk.new_start.saturating_add(1)
-    } else {
-        hunk.new_start.max(1)
-    }
-}
-
-fn hunk_overlaps_symbol(hunk: &DiffHunk, sym: &SymbolNode) -> bool {
-    if sym.is_removed() {
-        if hunk.lines.is_empty() {
-            let old_end = hunk
-                .old_start
-                .saturating_add(hunk.old_count.saturating_sub(1));
-            return hunk.old_count > 0
-                && hunk.old_start <= sym.end_line
-                && old_end >= sym.start_line;
-        }
-        return hunk.lines.iter().any(|line| {
-            line.kind == DiffLineKind::Delete
-                && line
-                    .old_line
-                    .is_some_and(|o| (sym.start_line..=sym.end_line).contains(&o))
-        });
-    }
-
-    if hunk.lines.is_empty() {
-        let new_end = hunk
-            .new_start
-            .saturating_add(hunk.new_count.saturating_sub(1));
-        return hunk.new_count > 0
-            && hunk.new_start <= sym.end_line
-            && new_end >= sym.start_line;
-    }
-
-    let mut next_new = hunk_initial_new_line(hunk);
-    for line in &hunk.lines {
-        match line.kind {
-            DiffLineKind::Add => {
-                let new_ln = line.new_line.unwrap_or(next_new);
-                if (sym.start_line..=sym.end_line).contains(&new_ln) {
-                    return true;
-                }
-                next_new = new_ln + 1;
-            }
-            DiffLineKind::Delete => {
-                if sym.start_line < next_new && next_new <= sym.end_line {
-                    return true;
-                }
-            }
-            DiffLineKind::Context => {
-                if let Some(new_ln) = line.new_line {
-                    next_new = new_ln + 1;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn find_containing_symbol(file: &FileDiff, line: u32, kind: DiffLineKind) -> Option<&SymbolNode> {
-    file.symbols
-        .iter()
-        .filter(|s| !s.is_removed() || kind == DiffLineKind::Delete)
-        .filter(|s| line >= s.start_line && line <= s.end_line)
-        .max_by_key(|s| (s.is_removed(), s.depth))
-}
-
 const DEFAULT_SUGGESTION_COMMENT: &str = "Use this replacement.";
-const INSTANT_EXPLAIN_PROMPT: &str = "Explain this code concisely without editing files.";
 
 fn push_symbol_thread_rows(inline: &inline_threads::InlineThreads, rows: &mut Vec<SymbolTreeRow>, sym_idx: usize, thread: &ReviewThread) {
     rows.push(SymbolTreeRow::ThreadHeader {
@@ -10171,51 +9439,6 @@ fn push_symbol_thread_rows(inline: &inline_threads::InlineThreads, rows: &mut Ve
     for reply in &thread.replies {
         rows.push(SymbolTreeRow::ThreadReply {
             sym_idx,
-            thread_id: thread.id.as_str().to_string(),
-            author: reply.author,
-            created_at: reply.created_at,
-            text: reply.body.clone(),
-        });
-    }
-}
-
-fn push_thread_rows(inline: &inline_threads::InlineThreads, rows: &mut Vec<DiffRow>, thread: &ReviewThread) {
-    rows.push(DiffRow::ThreadHeader {
-        thread_id: thread.id.as_str().to_string(),
-    });
-    if inline.folded(thread) { return; }
-    let is_instant_explain =
-        thread.intent == ThreadIntent::Explain && thread.body.trim() == INSTANT_EXPLAIN_PROMPT;
-    if is_instant_explain && thread.replies.is_empty() {
-        let thinking = if thread.status == ThreadStatus::Queued {
-            "Thinking… (queued — waiting for agent explanation)"
-        } else {
-            "Thinking… (waiting for agent explanation)"
-        };
-        rows.push(DiffRow::ThreadBody {
-            thread_id: thread.id.as_str().to_string(),
-            text: thinking.to_string(),
-        });
-    } else if !is_instant_explain {
-        for line in thread.body.lines() {
-            rows.push(DiffRow::ThreadBody {
-                thread_id: thread.id.as_str().to_string(),
-                text: line.to_string(),
-            });
-        }
-    }
-    if let Some(suggestion) = &thread.suggestion
-        && !suggestion.trim().is_empty()
-    {
-        for line in suggestion.lines() {
-            rows.push(DiffRow::ThreadSuggestion {
-                thread_id: thread.id.as_str().to_string(),
-                text: line.to_string(),
-            });
-        }
-    }
-    for reply in &thread.replies {
-        rows.push(DiffRow::ThreadReply {
             thread_id: thread.id.as_str().to_string(),
             author: reply.author,
             created_at: reply.created_at,

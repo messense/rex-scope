@@ -119,6 +119,7 @@ fn actions(
         }
         _ if hits.active_note.is_some() => {
             push_cmd(&mut out, app, AskNote, "ask");
+            push_cmd(&mut out, app, PromoteNote, "promote");
             push_cmd(&mut out, app, DismissNote, "dismiss");
             push_cmd(&mut out, app, NextNote, "next note");
             push_cmd(&mut out, app, ToggleNotes, "hide");
@@ -433,6 +434,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         if app.active_file_has_symbols() {
             push_g(Definition, "definition");
+        }
+        if app.hit_map.borrow().active_note.is_some() {
+            push_g(PromoteNote, "promote");
+        }
+        if app.view_mode != ViewMode::SymbolTree {
+            push_g(CycleSkim, "skim");
+        }
+        if app.state.brief.as_ref().is_some_and(|b| !b.steps.is_empty()) {
+            push_g(ToggleStepLens, "step lens");
         }
         push_g(ToggleTests, "tests");
         push_g(ToggleHideReviewed, "unreviewed");

@@ -133,6 +133,10 @@ impl Store {
         self.root.join(repo_hash(repo_root))
     }
 
+    pub fn review_file_path(&self, repo_root: &str, review_id: &str) -> PathBuf {
+        self.repo_dir(repo_root).join(format!("{review_id}.json"))
+    }
+
     pub(crate) fn display_prefs(&self, root: &str) -> DisplayPrefs {
         let dir = self.repo_dir(root);
         let prefs_path = dir.join(".display-prefs.json");
@@ -1580,6 +1584,7 @@ mod tests {
                     anchor: sample_anchor("a.rs", None, 3, 3),
                     body: "Removed a redundant check".into(),
                     kind: crate::model::NoteKind::Rationale,
+                    evidence: None,
                     dismissed: false,
                 });
                 state.brief = Some(crate::model::ReviewBrief {
@@ -1787,6 +1792,9 @@ mod tests {
                 added: 0,
                 deleted: 0,
                 span_hash: "sym-sha".into(),
+                declaration_changed: false,
+                is_test: false,
+                body_range: None,
             }],
         }];
 
@@ -2236,6 +2244,9 @@ mod tests {
             added: 0,
             deleted: 0,
             span_hash: "s1".into(),
+            declaration_changed: false,
+            is_test: false,
+            body_range: None,
         };
         let d3 = make_diff("new-sha", FileStatus::Modified, vec![], vec![sym_target]);
         assert_eq!(

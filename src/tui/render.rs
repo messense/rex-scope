@@ -151,7 +151,7 @@ fn counts_aligned(t: &Theme, added: usize, deleted: usize, add_w: usize, del_w: 
 }
 
 pub(super) fn counts_width(added: usize, deleted: usize) -> usize {
-    (decimal_digits(added.max(deleted)) + 1).max(4)
+    (decimal_digits(added.max(deleted)) + 2).max(4)
 }
 
 /// Shows that an item was reviewed, or else whether it was added, deleted or renamed.
@@ -161,6 +161,7 @@ fn review_mark(t: &Theme, reviewed: bool, change: &'static str) -> Span<'static>
         "A" => ("A", t.added_fg),
         "D" => ("D", t.deleted_fg),
         "R" => ("R", t.changed_fg),
+        "Δ" => ("M", t.changed_fg),
         _ => ("·", t.text_dim),
     };
     Span::styled(mark, Style::default().fg(color))
@@ -1553,6 +1554,7 @@ fn build_expanded_brief_lines(
         }
     };
 
+    let step_num_w = decimal_digits(brief.steps.len().max(1));
     for (i, step) in brief.steps.iter().enumerate() {
         if let Some(group) = &step.group
             && (i == 0 || brief.steps[i - 1].group.as_ref() != Some(group))
@@ -1568,7 +1570,7 @@ fn build_expanded_brief_lines(
             Some(sym) => format!("{}:{sym}", step.file),
             None => step.file.clone(),
         };
-        let prefix = format!("{}  ", i + 1);
+        let prefix = format!("{:>step_num_w$}  ", i + 1);
         let cont_pad = " ".repeat(UnicodeWidthStr::width(prefix.as_str()));
         let mut step_spans = vec![
             Span::styled(loc, Style::default().fg(t.accent)),
@@ -1606,6 +1608,81 @@ fn build_expanded_brief_lines(
                 vec![Span::styled(sign, Style::default().fg(color))],
                 vec![Span::raw("   ")],
                 inner_w,
+            ));
+        }
+    }
+
+    let coverage = crate::brief_coverage::compute_brief_coverage(&app.diffs, brief);
+    if !coverage.uncovered.is_empty() {
+        section_gap(&mut lines);
+        lines.push(Line::styled(
+            format!("Not covered ({})", plural(coverage.uncovered.len(), "file")),
+            Style::default()
+                .fg(t.changed_fg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        for item in coverage.uncovered.iter().take(8) {
+            let detail = if item.symbols.is_empty() {
+                item.path.clone()
+            } else {
+                let shown: Vec<&str> = item.symbols.iter().take(3).map(String::as_str).collect();
+                let extra = item.symbols.len().saturating_sub(3);
+                if extra > 0 {
+                    format!("{}: {} (+{extra})", item.path, shown.join(", "))
+                } else {
+                    format!("{}: {}", item.path, shown.join(", "))
+                }
+            };
+            lines.extend(wrap_styled_spans(
+                vec![Span::styled(detail, Style::default().fg(t.text))],
+                vec![Span::styled("·  ", Style::default().fg(t.changed_fg))],
+                vec![Span::raw("   ")],
+                inner_w,
+            ));
+        }
+        if coverage.uncovered.len() > 8 {
+            lines.push(Line::styled(
+                format!("   … and {} more", coverage.uncovered.len() - 8),
+                Style::default().fg(t.text_dim),
+            ));
+        }
+    } else if coverage.import_only_files > 0 && !brief.steps.is_empty() {
+        section_gap(&mut lines);
+        lines.push(Line::styled(
+            format!(
+                "Covered (everything except imports in {})",
+                plural(coverage.import_only_files, "file")
+            ),
+            Style::default().fg(t.text_dim),
+        ));
+    }
+
+    let signals = crate::guardrails::scan_guardrails(&app.diffs);
+    if !signals.is_empty() {
+        section_gap(&mut lines);
+        lines.push(Line::styled(
+            format!("Review signals ({})", signals.len()),
+            Style::default()
+                .fg(t.changed_fg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        for sig in signals.iter().take(8) {
+            let loc = match sig.line {
+                Some(ln) => format!("{}:{ln}", sig.file),
+                None => sig.file.clone(),
+            };
+            let text = format!("{} · {loc} — {}", sig.kind.label(), sig.detail);
+            lines.extend(wrap_styled_spans(
+                vec![Span::styled(text, Style::default().fg(t.text))],
+                vec![Span::styled("!  ", Style::default().fg(t.changed_fg))],
+                vec![Span::raw("   ")],
+                inner_w,
+            ));
+        }
+        if signals.len() > 8 {
+            lines.push(Line::styled(
+                format!("   … and {} more", signals.len() - 8),
+                Style::default().fg(t.text_dim),
             ));
         }
     }
@@ -1660,6 +1737,17 @@ fn draw_brief_banner(
         if !brief.risks.is_empty() {
             let count = plural(brief.risks.len(), "risk");
             right.push((count, Style::default().fg(t.changed_fg)));
+        }
+        let signals = crate::guardrails::scan_guardrails(&app.diffs);
+        if !signals.is_empty() {
+            right.push((
+                plural(signals.len(), "signal"),
+                Style::default().fg(t.changed_fg),
+            ));
+        }
+        let cov = crate::brief_coverage::compute_brief_coverage(&app.diffs, brief);
+        if !cov.uncovered.is_empty() {
+            right.push((format!("{} uncovered", cov.uncovered.len()), dim));
         }
         match (app.guidance.step, brief.steps.len()) {
             (_, 0) => {}
@@ -1876,8 +1964,8 @@ fn draw_empty_state_card(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ]),
         Line::from(vec![
             Span::raw("  "),
-            Span::styled("Shift+Tab", key_style),
-            Span::raw(" Cycle diff scope"),
+            Span::styled("gv / gV", key_style),
+            Span::raw("   Cycle diff scope"),
         ]),
     ];
 
@@ -1911,6 +1999,8 @@ fn clean_symbol_signature(kind: &str, name: &str, signature: &str) -> String {
     let with_space = format!("{kind_lower} ");
     if s_lower.starts_with(&with_space) {
         s = s[with_space.len()..].trim_start();
+    } else if kind_lower == "impl" && s_lower.starts_with("impl<") {
+        s = &s[4..];
     } else if kind_lower == "fn" {
         for kw in ["function ", "def ", "func "] {
             if s_lower.starts_with(kw) {
@@ -2026,10 +2116,15 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
         && area.height >= 16
         && app.active_symbol().is_some()
         && !app.is_active_symbol_expanded();
-    let (tree_area, preview_area) = if show_preview {
-        let desired = (rows.len() + 1) as u16;
-        let max_tree = (area.height * 45 / 100).max(6);
-        let tree_h = desired.min(max_tree);
+    let preview_rows = show_preview.then(|| app.preview_diff_rows_for_active_symbol());
+    let (tree_area, preview_area) = if let Some(ref p_rows) = preview_rows {
+        let desired_tree = (rows.len() + 1) as u16;
+        let max_preview = (area.height * 55 / 100).max(6);
+        let desired_preview = ((p_rows.len() + 1) as u16).clamp(6, max_preview);
+        // When the preview is short, give unused vertical room back to the symbol tree so
+        // large files do not show an empty void beneath a 6-line preview.
+        let max_tree = area.height.saturating_sub(desired_preview).max(6);
+        let tree_h = desired_tree.min(max_tree);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(tree_h), Constraint::Min(6)])
@@ -2146,7 +2241,12 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 let mark = if unchanged && !reviewed {
                     Span::raw(" ")
                 } else {
-                    review_mark(t, reviewed, sym.change.code())
+                    let code = if sym.change == SymbolChange::Changed && sym.declaration_changed {
+                        "Δ"
+                    } else {
+                        sym.change.code()
+                    };
+                    review_mark(t, reviewed, code)
                 };
                 let used = 2 + indent.len() + kind_w + right_w;
                 let signature = truncate_ellipsis(
@@ -2202,6 +2302,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     app,
                     &file.path,
                     *kind,
+                    crate::syntax_diff::LineOrigin::Changed,
                     *old_line,
                     *new_line,
                     ln_w,
@@ -2286,13 +2387,12 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
 
     layout.draw(frame, app, items);
 
-    if let (Some(p_area), Some(_)) = (preview_area, app.active_symbol()) {
-        let preview_rows = app.preview_diff_rows_for_active_symbol();
+    if let (Some(p_area), Some(p_rows)) = (preview_area, preview_rows) {
         draw_diff_row_slice(
             frame,
             p_area,
             app,
-            &preview_rows,
+            &p_rows,
             None,
             false,
             0,
@@ -2332,6 +2432,7 @@ fn draw_diff_rows(
                     hunk_idx: Some(0),
                     hunk_hash: hunk.hash.clone(),
                     kind: line.kind,
+                    origin: crate::syntax_diff::LineOrigin::Changed,
                     old_line: line.old_line,
                     new_line: line.new_line,
                     text: line.text.clone(),
@@ -3030,13 +3131,36 @@ fn hunk_header(
         if !repeat {
             name = resolved;
         }
-        let (_, added, deleted) = hunk.change();
+        let scoped_sym = (app.view_mode != ViewMode::FullFileDiff)
+            .then(|| app.active_symbol())
+            .flatten()
+            .filter(|sym| {
+                if sym.is_removed() {
+                    hunk.old_start < sym.start_line
+                        || hunk.old_start.saturating_add(hunk.old_count)
+                            > sym.end_line.saturating_add(1)
+                } else {
+                    hunk.new_start < sym.start_line
+                        || hunk.new_start.saturating_add(hunk.new_count)
+                            > sym.end_line.saturating_add(1)
+                }
+            });
+        let (added, deleted, line) = if let Some(sym) = scoped_sym {
+            (sym.added, sym.deleted, sym.start_line)
+        } else {
+            let (_, added, deleted) = hunk.change();
+            let line = if hunk.new_count == 0 {
+                hunk.old_start
+            } else {
+                hunk.new_start
+            };
+            (added, deleted, line)
+        };
         for count in counts(t, added, deleted, 0) {
             if !count.content.is_empty() {
                 right.extend([count, Span::raw(" ")]);
             }
         }
-        let line = if hunk.new_count == 0 { hunk.old_start } else { hunk.new_start };
         right.push(Span::styled(format!(" line {line}"), dim));
     }
     let used = |spans: &[Span<'_>]| spans.iter().map(Span::width).sum::<usize>();
@@ -3057,6 +3181,23 @@ fn context_gap(t: &Theme, gutter: usize, count: usize, selected: bool, focused: 
     let style = if selected { Style::default() } else { Style::default().fg(t.text_dim) };
     let label = format!("{}⋯  {count} unchanged {noun}", " ".repeat(gutter));
     ListItem::new(Line::styled(label, style)).style(list_selection_style(t, selected, focused))
+}
+
+fn skim_fold_row(
+    t: &Theme,
+    gutter: usize,
+    count: usize,
+    label: &str,
+    selected: bool,
+    focused: bool,
+) -> ListItem<'static> {
+    let noun = if count == 1 { "line" } else { "lines" };
+    let style = if selected { Style::default() } else { Style::default().fg(t.text_dim) };
+    let text = format!(
+        "{}▸  {count} {noun} folded ({label}) · Enter shows",
+        " ".repeat(gutter)
+    );
+    ListItem::new(Line::styled(text, style)).style(list_selection_style(t, selected, focused))
 }
 
 
@@ -3174,8 +3315,26 @@ fn draw_diff_row_slice(
                 }
                 items.push(context_gap(t, gutter, *line_count, selected, focused));
             }
+            DiffRow::SkimFold {
+                fold_id,
+                line_count,
+                label,
+                ..
+            } => {
+                if record_hits {
+                    app.hit_map.borrow_mut().push(
+                        row_rect,
+                        ClickTarget::DiffSkimFold {
+                            row_idx,
+                            fold_id: fold_id.clone(),
+                        },
+                    );
+                }
+                items.push(skim_fold_row(t, gutter, *line_count, label, selected, focused));
+            }
             DiffRow::Line {
                 kind,
+                origin,
                 old_line,
                 new_line,
                 text,
@@ -3200,6 +3359,7 @@ fn draw_diff_row_slice(
                     app,
                     file_path,
                     *kind,
+                    *origin,
                     *old_line,
                     *new_line,
                     ln_w,
@@ -3387,6 +3547,21 @@ fn draw_split_diff_rows(
                     );
                     items.push(context_gap(t, gutter, *line_count, selected, focused));
                 }
+                DiffRow::SkimFold {
+                    fold_id,
+                    line_count,
+                    label,
+                    ..
+                } => {
+                    app.hit_map.borrow_mut().push(
+                        row_rect,
+                        ClickTarget::DiffSkimFold {
+                            row_idx,
+                            fold_id: fold_id.clone(),
+                        },
+                    );
+                    items.push(skim_fold_row(t, gutter, *line_count, label, selected, focused));
+                }
                 DiffRow::ThreadHeader { .. }
                 | DiffRow::ThreadBody { .. }
                 | DiffRow::ThreadSuggestion { .. }
@@ -3514,6 +3689,7 @@ fn render_unified_code_line(
     app: &App,
     file_path: &str,
     kind: DiffLineKind,
+    origin: crate::syntax_diff::LineOrigin,
     old_line: Option<u32>,
     new_line: Option<u32>,
     ln_w: usize,
@@ -3527,8 +3703,22 @@ fn render_unified_code_line(
     limit: usize,
 ) -> Vec<Line<'static>> {
     let t = &app.theme;
-    let bg = code_bg(t, kind, selected, in_range, focused);
-    let gutter = gutter_spans(t, ln_w, new_line.or(old_line), kind, bg, selected, in_range, focused);
+    let bg = if origin == crate::syntax_diff::LineOrigin::Changed {
+        code_bg(t, kind, selected, in_range, focused)
+    } else {
+        code_bg(t, DiffLineKind::Context, selected, in_range, focused)
+    };
+    let gutter = gutter_spans(
+        t,
+        ln_w,
+        new_line.or(old_line),
+        kind,
+        origin,
+        bg,
+        selected,
+        in_range,
+        focused,
+    );
     let gutter_w = gutter_width(ln_w) as u16;
     let styled = highlight_code_line(app, file_path, kind, new_line, text, emphasis);
     let code = styled_spans_to_ratatui(t, &styled, bg, diff_emphasis_bg(t, kind));
@@ -3540,13 +3730,14 @@ fn render_unified_code_line(
         .collect()
 }
 
-/// A line number, the range marker and the `+` or `−` sign, before code in every layout.
+/// A line number, the range marker and the `+`, `−`, `~`, or `»` sign, before code in every layout.
 #[allow(clippy::too_many_arguments)]
 fn gutter_spans(
     t: &Theme,
     ln_w: usize,
     line_no: Option<u32>,
     kind: DiffLineKind,
+    origin: crate::syntax_diff::LineOrigin,
     bg: Option<Color>,
     selected: bool,
     in_range: bool,
@@ -3568,10 +3759,12 @@ fn gutter_spans(
     } else {
         "  "
     };
-    let (sign, color) = match kind {
-        DiffLineKind::Add => ("+ ", t.added_fg),
-        DiffLineKind::Delete => ("− ", t.deleted_fg),
-        DiffLineKind::Context => ("  ", t.text_dim),
+    let (sign, color) = match (kind, origin) {
+        (DiffLineKind::Context, _) => ("  ", t.text_dim),
+        (_, crate::syntax_diff::LineOrigin::Reformatted) => ("~ ", t.text_dim),
+        (_, crate::syntax_diff::LineOrigin::Moved) => ("» ", t.accent),
+        (DiffLineKind::Add, crate::syntax_diff::LineOrigin::Changed) => ("+ ", t.added_fg),
+        (DiffLineKind::Delete, crate::syntax_diff::LineOrigin::Changed) => ("− ", t.deleted_fg),
     };
     vec![
         Span::styled(number, number_style),
@@ -3606,12 +3799,17 @@ fn render_split_side(
         return vec![vec![blank]; area.height.into()];
     };
 
-    let bg = code_bg(t, s.kind, selected, in_range, focused);
+    let bg = if s.origin == crate::syntax_diff::LineOrigin::Changed {
+        code_bg(t, s.kind, selected, in_range, focused)
+    } else {
+        code_bg(t, DiffLineKind::Context, selected, in_range, focused)
+    };
     let gutter = gutter_spans(
         t,
         ln_w,
         s.line_no,
         s.kind,
+        s.origin,
         bg,
         selected,
         in_range && show_pointer,
@@ -5163,6 +5361,9 @@ mod tests {
                         added: 1,
                         deleted: 1,
                         span_hash: "span-verify".into(),
+                        declaration_changed: false,
+                        is_test: false,
+                        body_range: None,
                     },
                     SymbolNode {
                         id: "helper".into(),
@@ -5176,6 +5377,9 @@ mod tests {
                         added: 0,
                         deleted: 0,
                         span_hash: "span-helper".into(),
+                        declaration_changed: false,
+                        is_test: false,
+                        body_range: None,
                     },
                 ],
             },
@@ -5949,7 +6153,7 @@ mod tests {
             let anchor = app.state.threads[0].anchor.clone();
             app.state.agent_notes.push(crate::model::AgentNote {
                 id: "N1".into(), anchor: anchor.clone(), kind: crate::model::NoteKind::Risk,
-                body: "Check the boundary".into(), dismissed: false,
+                evidence: None, body: "Check the boundary".into(), dismissed: false,
             });
             app.state.threads.clear();
             let press = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
@@ -6492,6 +6696,7 @@ mod tests {
                 id: "N1".into(),
                 anchor: app.state.threads[0].anchor.clone(),
                 kind: crate::model::NoteKind::Risk,
+                evidence: None,
                 body: "Independent guidance".into(),
                 dismissed: false,
             });
@@ -6981,6 +7186,9 @@ mod tests {
                 added,
                 deleted,
                 span_hash: id.into(),
+                declaration_changed: false,
+                is_test: false,
+                body_range: None,
             }
         };
         app.diffs[0].symbols = vec![
@@ -7546,7 +7754,7 @@ mod tests {
 
         // Press `E` to expand all remaining context (L13-25).
         app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
-        assert!(app.expand_all_context);
+        assert!(app.folds.expand_all_context);
         let all_rows = app.diff_rows();
         assert!(all_rows.iter().any(|r| matches!(
             r,
@@ -9188,6 +9396,7 @@ while True:
             id: "N1".into(),
             anchor: app.state.threads[0].anchor.clone(),
             kind: crate::model::NoteKind::Risk,
+            evidence: None,
             body: "Check boundary".into(),
             dismissed: false,
         });
@@ -9423,6 +9632,7 @@ while True:
                 id: "N1".into(),
                 anchor: app.state.threads[0].anchor.clone(),
                 kind: crate::model::NoteKind::Risk,
+                evidence: None,
                 body: "Check the boundary".into(),
                 dismissed: false,
             });
@@ -10852,6 +11062,7 @@ EOF\n",
             id: "N1".into(),
             anchor: app.state.threads[0].anchor.clone(),
             kind: crate::model::NoteKind::Risk,
+            evidence: None,
             body: "Check boundary".into(),
             dismissed: false,
         });
@@ -10863,7 +11074,7 @@ EOF\n",
         app.handle_key(KeyEvent::new(KeyCode::Char('|'), KeyModifiers::NONE));
         assert!(app.status_message.is_none());
         app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
-        assert!(app.expand_all_context && app.status_message.is_none());
+        assert!(app.folds.expand_all_context && app.status_message.is_none());
         for ch in ['g', 'a'] {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
@@ -12685,6 +12896,7 @@ EOF\n",
             id: "N1".into(),
             anchor: ThreadAnchor::file(&app.diffs[0]),
             kind: crate::model::NoteKind::Rationale,
+            evidence: None,
             body: "Important note".into(),
             dismissed: false,
         });
@@ -13154,6 +13366,9 @@ diff --git a/src/demo.rs b/src/demo.rs
                 added,
                 deleted,
                 span_hash: id.into(),
+                declaration_changed: false,
+                is_test: false,
+                body_range: None,
             }
         };
         app.diffs[0].symbols = vec![

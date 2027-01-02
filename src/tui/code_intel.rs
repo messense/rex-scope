@@ -1,11 +1,13 @@
 use super::*;
 use crate::lsp::{LspManager, server_spec_for_path};
+use crate::nav::{self, NavCache, NavSide};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Language servers can take seconds to start or answer, so requests run on a worker thread.
 #[derive(Default)]
 pub(super) struct CodeIntel {
     servers: Arc<Mutex<LspManager>>,
+    nav_cache: Arc<Mutex<NavCache>>,
     job: Option<Job>,
 }
 
@@ -34,8 +36,13 @@ enum Answer {
 }
 
 enum Question {
-    Hover { column: u32 },
-    Definition { candidates: Vec<(String, u32)> },
+    Hover {
+        column: u32,
+        candidates: Vec<(String, u32)>,
+    },
+    Definition {
+        candidates: Vec<(String, u32)>,
+    },
 }
 
 impl CodeIntel {
@@ -50,56 +57,120 @@ impl CodeIntel {
 }
 
 impl Question {
+    #[allow(clippy::too_many_arguments)]
     fn ask(
         self,
         servers: &mut LspManager,
-        root: &Path,
+        nav_cache: &mut NavCache,
+        repo: &RepoContext,
+        state: &ReviewState,
         path: &str,
         content: &str,
+        side: NavSide,
         line: u32,
+        prefer_treesitter: bool,
         cancelled: &AtomicBool,
     ) -> Result<Answer> {
-        let candidates = match self {
-            Self::Hover { column } => {
-                return servers
-                    .hover_and_references(root, path, content, line, column)
-                    .map(Answer::Hover);
-            }
-            Self::Definition { candidates } => candidates,
-        };
-        let mut server = String::new();
-        let mut here: Vec<LspLocation> = Vec::new();
-        for (symbol, column) in candidates.into_iter().take(6) {
-            if cancelled.load(Ordering::Relaxed) {
-                anyhow::bail!("cancelled");
-            }
-            let found = servers.definition(root, path, content, line, column)?;
-            server = found.server_name;
-            let mut elsewhere: Vec<LspLocation> = Vec::new();
-            for location in found.locations {
-                let list = if location.file == path && location.line == line {
-                    &mut here
-                } else {
-                    &mut elsewhere
-                };
-                if !list.contains(&location) {
-                    list.push(location);
+        let root = &repo.root;
+        match self {
+            Self::Hover { column, candidates } => {
+                if !prefer_treesitter {
+                    if let Ok(info) = servers.hover_and_references(root, path, content, line, column)
+                        && (!info.signature_and_docs.is_empty() || !info.references.is_empty())
+                    {
+                        return Ok(Answer::Hover(info));
+                    }
+                    if cancelled.load(Ordering::Relaxed) {
+                        anyhow::bail!("cancelled");
+                    }
                 }
+                nav::lookup_hover(
+                    repo,
+                    state,
+                    path,
+                    content,
+                    side,
+                    line,
+                    &candidates,
+                    nav_cache,
+                    cancelled,
+                )
+                .map(Answer::Hover)
             }
-            if !elsewhere.is_empty() {
-                return Ok(Answer::Definition {
-                    server,
+            Self::Definition { candidates } => {
+                if !prefer_treesitter {
+                    let mut server = String::new();
+                    let mut here: Vec<LspLocation> = Vec::new();
+                    let mut lsp_failed = false;
+                    for (symbol, column) in candidates.iter().take(6) {
+                        if cancelled.load(Ordering::Relaxed) {
+                            anyhow::bail!("cancelled");
+                        }
+                        match servers.definition(root, path, content, line, *column) {
+                            Ok(found) => {
+                                server = found.server_name;
+                                let mut elsewhere: Vec<LspLocation> = Vec::new();
+                                for location in found.locations {
+                                    let list = if location.file == path && location.line == line {
+                                        &mut here
+                                    } else {
+                                        &mut elsewhere
+                                    };
+                                    if !list.contains(&location) {
+                                        list.push(location);
+                                    }
+                                }
+                                if !elsewhere.is_empty() {
+                                    return Ok(Answer::Definition {
+                                        server,
+                                        symbol: symbol.clone(),
+                                        locations: elsewhere,
+                                    });
+                                }
+                            }
+                            Err(_) => {
+                                lsp_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !lsp_failed && !here.is_empty() {
+                        return Ok(Answer::Definition {
+                            server,
+                            symbol: String::new(),
+                            locations: here,
+                        });
+                    }
+                    if cancelled.load(Ordering::Relaxed) {
+                        anyhow::bail!("cancelled");
+                    }
+                }
+                let (symbol, found) = nav::lookup_definition(
+                    repo,
+                    state,
+                    path,
+                    content,
+                    side,
+                    line,
+                    &candidates,
+                    nav_cache,
+                    cancelled,
+                )?;
+                Ok(Answer::Definition {
+                    server: found.server_name,
                     symbol,
-                    locations: elsewhere,
-                });
+                    locations: found.locations,
+                })
             }
         }
-        Ok(Answer::Definition {
-            server,
-            symbol: String::new(),
-            locations: here,
-        })
     }
+}
+
+pub(super) struct NavCursor {
+    pub(super) line: u32,
+    pub(super) column: u32,
+    pub(super) side: NavSide,
+    pub(super) candidates: Vec<(String, u32)>,
 }
 
 impl App {
@@ -108,11 +179,18 @@ impl App {
             self.show_status("No active file for LSP hover.".into());
             return;
         };
-        let Some((line, column)) = self.lsp_cursor_position(file) else {
+        let Some(target) = self.lsp_hover_target(file) else {
             self.show_status("Move cursor onto a code line or symbol for LSP hover.".into());
             return;
         };
-        self.ask_lsp(line, Question::Hover { column });
+        self.ask_lsp(
+            target.line,
+            target.side,
+            Question::Hover {
+                column: target.column,
+                candidates: target.candidates,
+            },
+        );
     }
 
     pub fn trigger_lsp_definition(&mut self) {
@@ -120,32 +198,64 @@ impl App {
             self.show_status("No active file for LSP go-to-definition.".into());
             return;
         };
-        let Some((line, candidates)) = self.lsp_definition_candidates(file) else {
+        let Some(target) = self.lsp_definition_candidates(file) else {
             self.show_status("Move cursor onto a code line or symbol for go-to-definition.".into());
             return;
         };
-        self.ask_lsp(line, Question::Definition { candidates });
+        self.ask_lsp(
+            target.line,
+            target.side,
+            Question::Definition {
+                candidates: target.candidates,
+            },
+        );
     }
 
-    fn ask_lsp(&mut self, line: u32, question: Question) {
-        let Some(path) = self.active_file().map(|f| f.path.clone()) else {
+    fn ask_lsp(&mut self, line: u32, side: NavSide, question: Question) {
+        let Some((path, old_path)) = self
+            .active_file()
+            .map(|f| (f.path.clone(), f.old_path.clone()))
+        else {
             return;
         };
-        let content = self
-            .file_lines_cache
-            .get(&path)
-            .map(|lines| lines.join("\n"))
-            .ok_or_else(|| anyhow::anyhow!("not cached"))
-            .or_else(|_| self.read_view_file(&path));
+        let lookup_path = if side == NavSide::Old {
+            old_path.unwrap_or_else(|| path.clone())
+        } else {
+            path.clone()
+        };
+        let content = if side == NavSide::Old {
+            let (before, _) = vcs::review_revisions(&self.repo, &self.state);
+            vcs::read_revision(&self.repo, &before, &lookup_path)
+                .and_then(|bytes| String::from_utf8(bytes).map_err(Into::into))
+                .or_else(|_| self.read_view_file(&path))
+        } else {
+            self.file_lines_cache
+                .get(&path)
+                .map(|lines| lines.join("\n"))
+                .ok_or_else(|| anyhow::anyhow!("not cached"))
+                .or_else(|_| self.read_view_file(&path))
+        };
         let content = match content {
             Ok(content) => content,
             Err(e) => {
-                self.show_error(format!("LSP: cannot read `{path}`: {e}"));
+                self.show_error(format!("LSP: cannot read `{lookup_path}`: {e}"));
                 return;
             }
         };
 
-        let server = server_spec_for_path(&path).map_or("language server", |spec| spec.name);
+        let worktree_scope = !matches!(self.state.scope, DiffScope::PullRequest | DiffScope::Commit);
+        let prefer_treesitter = side == NavSide::Old
+            || !worktree_scope
+            || server_spec_for_path(&lookup_path).is_none();
+        let server = if prefer_treesitter {
+            if side == NavSide::Old {
+                "tree-sitter (old)"
+            } else {
+                "tree-sitter"
+            }
+        } else {
+            server_spec_for_path(&lookup_path).map_or("language server", |spec| spec.name)
+        };
         let waiting = format!("Waiting for {server} · Esc cancel");
         let (tx, answer) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -153,23 +263,30 @@ impl App {
             answer,
             cancelled: cancelled.clone(),
             asked_at: self.location(),
-            place: format!("{path}:{line}"),
+            place: format!("{lookup_path}:{line}"),
             waiting: waiting.clone(),
         });
         self.show_status(waiting);
         self.status_deadline = None;
         let servers = self.lsp.servers.clone();
-        let root = self.repo.root.clone();
+        let nav_cache = self.lsp.nav_cache.clone();
+        let repo = self.repo.clone();
+        let state = self.state.clone();
         std::thread::spawn(move || {
             let mut servers = servers.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut nav_cache = nav_cache.lock().unwrap_or_else(PoisonError::into_inner);
             // An earlier request can hold the servers until it times out.
             if !cancelled.load(Ordering::Relaxed) {
                 let _ = tx.send(question.ask(
                     &mut servers,
-                    &root,
-                    &path,
+                    &mut nav_cache,
+                    &repo,
+                    &state,
+                    &lookup_path,
                     &content,
+                    side,
                     line,
+                    prefer_treesitter,
                     &cancelled,
                 ));
             }
