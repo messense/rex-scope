@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use tree_sitter::{Node, Parser};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
@@ -185,17 +186,32 @@ const MAX_WORD_DIFF_CELLS: usize = 250_000;
 /// Larger replaced blocks pair their lines by position.
 const MAX_PAIRED_LINE_CELLS: usize = 40_000;
 
-/// Splits a line into words and single characters for everything else, so re-indenting a line only
-/// marks the indent that was added. Scripts written without spaces get one token per character.
+fn is_spaceless(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0E00}'..='\u{0EFF}' // Thai, Lao
+            | '\u{1000}'..='\u{109F}' // Myanmar
+            | '\u{1780}'..='\u{17FF}' // Khmer
+            | '\u{2E80}'..='\u{9FFF}' // CJK, Hiragana, Katakana
+            | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+            | '\u{FF65}'..='\u{FF9F}' // Halfwidth Katakana
+            | '\u{20000}'..='\u{323AF}' // CJK Extensions B-H & Compat Supplement
+    )
+}
+
+/// Splits a line into words and single grapheme clusters for everything else, so re-indenting a
+/// line only marks the indent that was added and multi-codepoint emojis or combining sequences
+/// stay intact. Scripts written without spaces get one token per grapheme cluster.
 fn word_tokens(line: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut start = 0;
     let mut in_word = false;
-    for (i, c) in line.char_indices() {
-        let spaceless = matches!(c,
-            '\u{0E00}'..='\u{0E7F}' | '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
-                | '\u{20000}'..='\u{2FA1F}');
-        let word = (c.is_alphanumeric() || c == '_') && !spaceless;
+    for (i, grapheme) in line.grapheme_indices(true) {
+        let word = grapheme.chars().next().is_some_and(|c| {
+            (c.is_alphanumeric() || c == '_')
+                && !is_spaceless(c)
+                && !grapheme.contains(['\u{fe0f}', '\u{20e3}'])
+        });
         if i > 0 && !(word && in_word) {
             tokens.push(&line[start..i]);
             start = i;
@@ -286,7 +302,7 @@ pub fn inline_diff_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range
     }
     let (a, b) = (word_tokens(old), word_tokens(new));
     let (kept_a, kept_b) = common_tokens(&a, &b);
-    let visible = |line: &str| line.chars().filter(|c| !c.is_whitespace()).map(char::len_utf8).sum::<usize>();
+    let visible = |text: &str| text.graphemes(true).filter(|g| !g.trim().is_empty()).count();
     let shared: usize = a.iter().zip(&kept_a).filter(|(_, kept)| **kept).map(|(t, _)| visible(t)).sum();
     if shared * 3 < visible(old).min(visible(new)).max(1) {
         return Default::default();
@@ -1099,7 +1115,7 @@ mod tests {
             };
             (slice(old, a), slice(new, b))
         }
-        let cases: [(&str, &str, &[&str], &[&str]); 10] = [
+        let cases: [(&str, &str, &[&str], &[&str]); 16] = [
             // Wrapping an expression leaves the expression alone.
             ("    fill.mix(accent)", "    Some(fill.mix(accent))", &[], &["Some(", ")"]),
             ("rows[code + 3] && rows[code + 3]", "rows[code + 6] && rows[code + 6]", &["3", "3"], &["6", "6"]),
@@ -1107,6 +1123,14 @@ mod tests {
             ("if ttl_secs <= 0 {", "if ttl_millis <= 0 {", &["ttl_secs"], &["ttl_millis"]),
             ("let a = old value;", "let a = brand new;", &["old value"], &["brand new"]),
             ("a甲bc 甲乙丙", "a甲bc 甲☀乙丙", &[], &["☀"]),
+            // Grapheme clusters stay intact instead of splitting modifiers, ZWJ, or combining marks.
+            ("status: 👍 ok", "status: 👍🏽 ok", &["👍"], &["👍🏽"]),
+            ("team: 👨‍👩‍👧 ok", "team: 👨‍👩‍👦 ok", &["👨‍👩‍👧"], &["👨‍👩‍👦"]),
+            ("let name = \"cafe\";", "let name = \"cafe\u{0301}\";", &["cafe"], &["cafe\u{0301}"]),
+            ("step 1\u{fe0f}\u{20e3} done", "step 2\u{fe0f}\u{20e3} done", &["1\u{fe0f}\u{20e3}"], &["2\u{fe0f}\u{20e3}"]),
+            // Spaceless scripts beyond CJK/Thai diff per grapheme cluster.
+            ("ສະບາຍດີ", "ສະບາຍດູ", &["ດີ"], &["ດູ"]),
+            ("កម្ពុជា", "កម្ពុ!ជា", &[], &["!"]),
             ("x = 1", "x  =  1", &[], &[" ", " "]),
             ("        muted: false,", "            muted: false,", &[], &["    "]),
             ("    return x", "return x", &["    "], &[]),
