@@ -1,0 +1,1577 @@
+use anyhow::{Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::Path;
+
+/// Kitty Graphics Protocol virtual placeholder character (Private Use Area).
+pub const PLACEHOLDER_CHAR: char = '\u{10EEEE}';
+
+/// Maximum row or column index representable by Kitty's 297 combining diacritics.
+pub const MAX_PLACEHOLDER_DIM: u16 = 297;
+
+/// Maximum base64 payload bytes per Kitty graphics escape command chunk.
+pub const MAX_BASE64_CHUNK_BYTES: usize = 4096;
+
+/// Default maximum number of cached Kitty virtual image slots.
+pub const DEFAULT_MAX_SLOTS: usize = 16;
+
+/// Default maximum total cached PNG payload bytes across slots (32 MiB).
+pub const DEFAULT_MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum byte size for zero-reencode PNG pass-through when already within display bounds.
+pub const PASSTHROUGH_PNG_MAX_BYTES: usize = 128 * 1024;
+
+/// Official Kitty Graphics Protocol 297 row/column combining diacritics (`gen/rowcolumn-diacritics.txt`).
+pub const DIACRITICS: [char; 297] = [
+    '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}', '\u{033F}',
+    '\u{0346}', '\u{034A}', '\u{034B}', '\u{034C}', '\u{0350}', '\u{0351}', '\u{0352}', '\u{0357}',
+    '\u{035B}', '\u{0363}', '\u{0364}', '\u{0365}', '\u{0366}', '\u{0367}', '\u{0368}', '\u{0369}',
+    '\u{036A}', '\u{036B}', '\u{036C}', '\u{036D}', '\u{036E}', '\u{036F}', '\u{0483}', '\u{0484}',
+    '\u{0485}', '\u{0486}', '\u{0487}', '\u{0592}', '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}',
+    '\u{0598}', '\u{0599}', '\u{059C}', '\u{059D}', '\u{059E}', '\u{059F}', '\u{05A0}', '\u{05A1}',
+    '\u{05A8}', '\u{05A9}', '\u{05AB}', '\u{05AC}', '\u{05AF}', '\u{05C4}', '\u{0610}', '\u{0611}',
+    '\u{0612}', '\u{0613}', '\u{0614}', '\u{0615}', '\u{0616}', '\u{0617}', '\u{0657}', '\u{0658}',
+    '\u{0659}', '\u{065A}', '\u{065B}', '\u{065D}', '\u{065E}', '\u{06D6}', '\u{06D7}', '\u{06D8}',
+    '\u{06D9}', '\u{06DA}', '\u{06DB}', '\u{06DC}', '\u{06DF}', '\u{06E0}', '\u{06E1}', '\u{06E2}',
+    '\u{06E4}', '\u{06E7}', '\u{06E8}', '\u{06EB}', '\u{06EC}', '\u{0730}', '\u{0732}', '\u{0733}',
+    '\u{0735}', '\u{0736}', '\u{073A}', '\u{073D}', '\u{073F}', '\u{0740}', '\u{0741}', '\u{0743}',
+    '\u{0745}', '\u{0747}', '\u{0749}', '\u{074A}', '\u{07EB}', '\u{07EC}', '\u{07ED}', '\u{07EE}',
+    '\u{07EF}', '\u{07F0}', '\u{07F1}', '\u{07F3}', '\u{0816}', '\u{0817}', '\u{0818}', '\u{0819}',
+    '\u{081B}', '\u{081C}', '\u{081D}', '\u{081E}', '\u{081F}', '\u{0820}', '\u{0821}', '\u{0822}',
+    '\u{0823}', '\u{0825}', '\u{0826}', '\u{0827}', '\u{0829}', '\u{082A}', '\u{082B}', '\u{082C}',
+    '\u{082D}', '\u{0951}', '\u{0953}', '\u{0954}', '\u{0F82}', '\u{0F83}', '\u{0F86}', '\u{0F87}',
+    '\u{135D}', '\u{135E}', '\u{135F}', '\u{17DD}', '\u{193A}', '\u{1A17}', '\u{1A75}', '\u{1A76}',
+    '\u{1A77}', '\u{1A78}', '\u{1A79}', '\u{1A7A}', '\u{1A7B}', '\u{1A7C}', '\u{1B6B}', '\u{1B6D}',
+    '\u{1B6E}', '\u{1B6F}', '\u{1B70}', '\u{1B71}', '\u{1B72}', '\u{1B73}', '\u{1CD0}', '\u{1CD1}',
+    '\u{1CD2}', '\u{1CDA}', '\u{1CDB}', '\u{1CE0}', '\u{1DC0}', '\u{1DC1}', '\u{1DC3}', '\u{1DC4}',
+    '\u{1DC5}', '\u{1DC6}', '\u{1DC7}', '\u{1DC8}', '\u{1DC9}', '\u{1DCB}', '\u{1DCC}', '\u{1DD1}',
+    '\u{1DD2}', '\u{1DD3}', '\u{1DD4}', '\u{1DD5}', '\u{1DD6}', '\u{1DD7}', '\u{1DD8}', '\u{1DD9}',
+    '\u{1DDA}', '\u{1DDB}', '\u{1DDC}', '\u{1DDD}', '\u{1DDE}', '\u{1DDF}', '\u{1DE0}', '\u{1DE1}',
+    '\u{1DE2}', '\u{1DE3}', '\u{1DE4}', '\u{1DE5}', '\u{1DE6}', '\u{1DFE}', '\u{20D0}', '\u{20D1}',
+    '\u{20D4}', '\u{20D5}', '\u{20D6}', '\u{20D7}', '\u{20DB}', '\u{20DC}', '\u{20E1}', '\u{20E7}',
+    '\u{20E9}', '\u{20F0}', '\u{2CEF}', '\u{2CF0}', '\u{2CF1}', '\u{2DE0}', '\u{2DE1}', '\u{2DE2}',
+    '\u{2DE3}', '\u{2DE4}', '\u{2DE5}', '\u{2DE6}', '\u{2DE7}', '\u{2DE8}', '\u{2DE9}', '\u{2DEA}',
+    '\u{2DEB}', '\u{2DEC}', '\u{2DED}', '\u{2DEE}', '\u{2DEF}', '\u{2DF0}', '\u{2DF1}', '\u{2DF2}',
+    '\u{2DF3}', '\u{2DF4}', '\u{2DF5}', '\u{2DF6}', '\u{2DF7}', '\u{2DF8}', '\u{2DF9}', '\u{2DFA}',
+    '\u{2DFB}', '\u{2DFC}', '\u{2DFD}', '\u{2DFE}', '\u{2DFF}', '\u{A66F}', '\u{A67C}', '\u{A67D}',
+    '\u{A6F0}', '\u{A6F1}', '\u{A8E0}', '\u{A8E1}', '\u{A8E2}', '\u{A8E3}', '\u{A8E4}', '\u{A8E5}',
+    '\u{A8E6}', '\u{A8E7}', '\u{A8E8}', '\u{A8E9}', '\u{A8EA}', '\u{A8EB}', '\u{A8EC}', '\u{A8ED}',
+    '\u{A8EE}', '\u{A8EF}', '\u{A8F0}', '\u{A8F1}', '\u{AAB0}', '\u{AAB2}', '\u{AAB3}', '\u{AAB7}',
+    '\u{AAB8}', '\u{AABE}', '\u{AABF}', '\u{AAC1}', '\u{FE20}', '\u{FE21}', '\u{FE22}', '\u{FE23}',
+    '\u{FE24}', '\u{FE25}', '\u{FE26}', '\u{10A0F}', '\u{10A38}', '\u{1D185}', '\u{1D186}', '\u{1D187}',
+    '\u{1D188}', '\u{1D189}', '\u{1D1AA}', '\u{1D1AB}', '\u{1D1AC}', '\u{1D1AD}', '\u{1D242}', '\u{1D243}',
+    '\u{1D244}',
+];
+
+/// Terminal cell dimensions in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellPixelSize {
+    pub width_px: u16,
+    pub height_px: u16,
+}
+
+impl CellPixelSize {
+    /// Conservative 1:2 default fallback (`8x16` px) when terminal pixel queries are unavailable.
+    pub const DEFAULT: Self = Self {
+        width_px: 8,
+        height_px: 16,
+    };
+
+    /// Creates a validated non-zero cell pixel size.
+    pub const fn new(width_px: u16, height_px: u16) -> Option<Self> {
+        if width_px == 0 || height_px == 0 {
+            None
+        } else {
+            Some(Self {
+                width_px,
+                height_px,
+            })
+        }
+    }
+
+    /// Computes cell pixel size from `TIOCGWINSZ` (`cols, rows, xpixel, ypixel`).
+    pub const fn from_winsize(cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> Option<Self> {
+        if cols == 0 || rows == 0 || xpixel == 0 || ypixel == 0 {
+            return None;
+        }
+        Self::new(xpixel / cols, ypixel / rows)
+    }
+}
+
+impl Default for CellPixelSize {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Resolves terminal cell pixel size in priority order:
+/// 1. `TIOCGWINSZ` (`(cols, rows, xpixel, ypixel)`) when pixel fields are non-zero,
+/// 2. `CSI 16 t` startup probe result,
+/// 3. Rex `block call size` `(cell_width_px, cell_height_px)`,
+/// 4. `8x16` default fallback.
+pub fn resolve_cell_pixel_size(
+    tiocgwinsz: Option<(u16, u16, u16, u16)>,
+    csi16t: Option<CellPixelSize>,
+    rex_block_px: Option<(u16, u16)>,
+) -> CellPixelSize {
+    if let Some((cols, rows, xpixel, ypixel)) = tiocgwinsz
+        && let Some(size) = CellPixelSize::from_winsize(cols, rows, xpixel, ypixel)
+    {
+        return size;
+    }
+    if let Some(size) = csi16t
+        && let Some(valid) = CellPixelSize::new(size.width_px, size.height_px)
+    {
+        return valid;
+    }
+    if let Some((w, h)) = rex_block_px
+        && let Some(valid) = CellPixelSize::new(w, h)
+    {
+        return valid;
+    }
+    CellPixelSize::DEFAULT
+}
+
+/// Queries live `TIOCGWINSZ` cell pixel dimensions through Crossterm.
+pub fn query_tiocgwinsz_cell_px() -> Option<CellPixelSize> {
+    let ws = crossterm::terminal::window_size().ok()?;
+    CellPixelSize::from_winsize(ws.columns, ws.rows, ws.width, ws.height)
+}
+
+/// Computes aspect-correct `(cols, rows)` for an image of `(img_w, img_h)` pixels within
+/// `(max_cols, max_rows)` terminal cells, never upscaling beyond native pixel size and
+/// capped at Kitty's 297-diacritic grid limit.
+pub fn fit_image_cells(
+    img_w: u32,
+    img_h: u32,
+    max_cols: u16,
+    max_rows: u16,
+    cell_px: CellPixelSize,
+) -> (u16, u16) {
+    if img_w == 0 || img_h == 0 || max_cols == 0 || max_rows == 0 {
+        return (0, 0);
+    }
+
+    let cell_w = u32::from(cell_px.width_px.max(1));
+    let cell_h = u32::from(cell_px.height_px.max(1));
+    let cap_cols = max_cols.min(MAX_PLACEHOLDER_DIM);
+    let cap_rows = max_rows.min(MAX_PLACEHOLDER_DIM);
+
+    let max_native_cols = img_w.div_ceil(cell_w).min(u32::from(cap_cols)).max(1) as u16;
+    let max_native_rows = img_h.div_ceil(cell_h).min(u32::from(cap_rows)).max(1) as u16;
+
+    let box_w_px = f64::from(cap_cols) * f64::from(cell_w);
+    let box_h_px = f64::from(cap_rows) * f64::from(cell_h);
+    let scale = (box_w_px / f64::from(img_w))
+        .min(box_h_px / f64::from(img_h))
+        .min(1.0);
+
+    let target_w_px = f64::from(img_w) * scale;
+    let target_h_px = f64::from(img_h) * scale;
+
+    let cols = (target_w_px / f64::from(cell_w))
+        .round()
+        .clamp(1.0, f64::from(max_native_cols)) as u16;
+    let rows = (target_h_px / f64::from(cell_h))
+        .round()
+        .clamp(1.0, f64::from(max_native_rows)) as u16;
+
+    (cols, rows)
+}
+
+/// Supported image formats for binary diff and Markdown asset inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Bmp,
+    Ico,
+    Svg,
+}
+
+impl ImageFormat {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Gif => "GIF",
+            Self::Webp => "WebP",
+            Self::Bmp => "BMP",
+            Self::Ico => "ICO",
+            Self::Svg => "SVG",
+        }
+    }
+
+    pub const fn is_raster(self) -> bool {
+        !matches!(self, Self::Svg)
+    }
+
+    pub fn from_extension(path: &str) -> Option<Self> {
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())?
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "gif" => Some(Self::Gif),
+            "webp" => Some(Self::Webp),
+            "bmp" => Some(Self::Bmp),
+            "ico" => Some(Self::Ico),
+            "svg" => Some(Self::Svg),
+            _ => None,
+        }
+    }
+
+    pub fn from_magic_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+            return Some(Self::Png);
+        }
+        if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+            return Some(Self::Jpeg);
+        }
+        if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+            return Some(Self::Gif);
+        }
+        if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return Some(Self::Webp);
+        }
+        if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+            return Some(Self::Bmp);
+        }
+        if bytes.len() >= 4 && bytes[..4] == [0x00, 0x00, 0x01, 0x00] {
+            return Some(Self::Ico);
+        }
+        if looks_like_svg(bytes) {
+            return Some(Self::Svg);
+        }
+        None
+    }
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let prefix_len = bytes.len().min(1024);
+    let Ok(text) = std::str::from_utf8(&bytes[..prefix_len]) else {
+        return false;
+    };
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim_start();
+    if trimmed.len() < 4 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<svg")
+        || ((lower.starts_with("<?xml") || lower.starts_with("<!doctype"))
+            && lower.contains("<svg"))
+}
+
+/// Detects image format from magic bytes first, falling back to path extension.
+pub fn detect_image_format(path: &str, bytes: &[u8]) -> Option<ImageFormat> {
+    if !bytes.is_empty()
+        && let Some(fmt) = ImageFormat::from_magic_bytes(bytes)
+    {
+        return Some(fmt);
+    }
+    ImageFormat::from_extension(path)
+}
+
+/// Lightweight pure-Rust header dimension parser supporting PNG, GIF, WebP, BMP, ICO, and JPEG
+/// without requiring the optional `image` crate.
+pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    match ImageFormat::from_magic_bytes(bytes)? {
+        ImageFormat::Png => probe_png_dimensions(bytes),
+        ImageFormat::Gif => probe_gif_dimensions(bytes),
+        ImageFormat::Webp => probe_webp_dimensions(bytes),
+        ImageFormat::Bmp => probe_bmp_dimensions(bytes),
+        ImageFormat::Ico => probe_ico_dimensions(bytes),
+        ImageFormat::Jpeg => probe_jpeg_dimensions(bytes),
+        ImageFormat::Svg => None,
+    }
+}
+
+fn non_zero_dims(w: u32, h: u32) -> Option<(u32, u32)> {
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
+}
+
+fn probe_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    non_zero_dims(w, h)
+}
+
+fn probe_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    non_zero_dims(w, h)
+}
+
+fn probe_bmp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 22 {
+        return None;
+    }
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    if dib_size == 12 {
+        let w = u32::from(u16::from_le_bytes([bytes[18], bytes[19]]));
+        let h = u32::from(u16::from_le_bytes([bytes[20], bytes[21]]));
+        return non_zero_dims(w, h);
+    }
+    if dib_size >= 40 && bytes.len() >= 26 {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        return non_zero_dims(w, h);
+    }
+    None
+}
+
+fn probe_ico_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 22 {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    if count == 0 {
+        return None;
+    }
+    let mut best: Option<(u32, u32)> = None;
+    for i in 0..count {
+        let offset = 6 + i * 16;
+        if offset + 2 > bytes.len() {
+            break;
+        }
+        let w = if bytes[offset] == 0 {
+            256
+        } else {
+            u32::from(bytes[offset])
+        };
+        let h = if bytes[offset + 1] == 0 {
+            256
+        } else {
+            u32::from(bytes[offset + 1])
+        };
+        let area = u64::from(w) * u64::from(h);
+        if best.is_none_or(|(bw, bh)| area > u64::from(bw) * u64::from(bh)) {
+            best = Some((w, h));
+        }
+    }
+    best
+}
+
+fn probe_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 25 {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8 " => {
+            if bytes.len() < 30 || bytes[23..26] != [0x9D, 0x01, 0x2A] {
+                return None;
+            }
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            non_zero_dims(w, h)
+        }
+        b"VP8L" => {
+            if bytes.len() < 25 || bytes[20] != 0x2F {
+                return None;
+            }
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            non_zero_dims(w, h)
+        }
+        b"VP8X" => {
+            if bytes.len() < 30 {
+                return None;
+            }
+            let w = 1
+                + (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16));
+            let h = 1
+                + (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16));
+            non_zero_dims(w, h)
+        }
+        _ => None,
+    }
+}
+
+fn probe_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2;
+    while pos + 1 < bytes.len() {
+        if bytes[pos] != 0xFF {
+            pos += 1;
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let h = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
+            return non_zero_dims(w, h);
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+/// 24-bit Kitty image slot ID (`1..=0x00FF_FFFF`), encoded in placeholder foreground RGB color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageSlotId(u32);
+
+impl ImageSlotId {
+    pub const MIN_ID: u32 = 1;
+    pub const MAX_ID: u32 = 0x00FF_FFFF;
+
+    pub const fn new(id: u32) -> Option<Self> {
+        if id >= Self::MIN_ID && id <= Self::MAX_ID {
+            Some(Self(id))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    pub const fn fg_color(self) -> Color {
+        Color::Rgb(
+            ((self.0 >> 16) & 0xFF) as u8,
+            ((self.0 >> 8) & 0xFF) as u8,
+            (self.0 & 0xFF) as u8,
+        )
+    }
+}
+
+/// Generates Ratatui `Line` rows containing Kitty `U+10EEEE` Unicode placeholders with explicit
+/// row and column diacritics on every cell so overlapping modals never shift remaining columns.
+pub fn placeholder_lines(slot: ImageSlotId, cols: u16, rows: u16) -> Vec<Line<'static>> {
+    let cols = usize::from(cols.min(MAX_PLACEHOLDER_DIM));
+    let rows = usize::from(rows.min(MAX_PLACEHOLDER_DIM));
+    let style = Style::default().fg(slot.fg_color());
+    let mut lines = Vec::with_capacity(rows);
+
+    for &row_diacritic in &DIACRITICS[..rows] {
+        let mut row_str = String::with_capacity(cols * 8);
+        for &col_diacritic in &DIACRITICS[..cols] {
+            row_str.push(PLACEHOLDER_CHAR);
+            row_str.push(row_diacritic);
+            row_str.push(col_diacritic);
+        }
+        lines.push(Line::from(Span::styled(row_str, style)));
+    }
+    lines
+}
+
+/// Encodes a PNG image into chunked in-band (`t=d`) Kitty Graphics Protocol virtual placement
+/// escape sequences (`a=T,U=1,f=100,q=2`), with every base64 chunk `<= 4096` bytes.
+pub fn encode_virtual_png_placement(
+    slot: ImageSlotId,
+    png_bytes: &[u8],
+    cols: u16,
+    rows: u16,
+    out: &mut Vec<u8>,
+) {
+    let b64 = STANDARD.encode(png_bytes);
+    if b64.is_empty() {
+        let _ = write!(
+            out,
+            "\x1b_Ga=T,U=1,t=d,f=100,i={},c={},r={},q=2,m=0;\x1b\\",
+            slot.get(),
+            cols,
+            rows
+        );
+        return;
+    }
+
+    let chunks: Vec<&[u8]> = b64.as_bytes().chunks(MAX_BASE64_CHUNK_BYTES).collect();
+    let total = chunks.len();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let more = u8::from(idx + 1 < total);
+        if idx == 0 {
+            let _ = write!(
+                out,
+                "\x1b_Ga=T,U=1,t=d,f=100,i={},c={},r={},q=2,m={};",
+                slot.get(),
+                cols,
+                rows,
+                more
+            );
+        } else {
+            let _ = write!(out, "\x1b_Gm={more},q=2;");
+        }
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+}
+
+/// Encodes a quiet (`q=2`) Kitty command to delete a single image ID and its data.
+pub fn encode_delete_slot(slot: ImageSlotId, out: &mut Vec<u8>) {
+    let _ = write!(out, "\x1b_Ga=d,d=I,i={},q=2;\x1b\\", slot.get());
+}
+
+/// Encodes a quiet (`q=2`) Kitty command to delete all active placements on screen.
+pub fn encode_delete_all(out: &mut Vec<u8>) {
+    out.extend_from_slice(b"\x1b_Ga=d,d=a,q=2;\x1b\\");
+}
+
+/// Display-sized PNG ready for Kitty `f=100` virtual placement transmission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPng {
+    pub png_bytes: Vec<u8>,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub encoded_width: u32,
+    pub encoded_height: u32,
+}
+
+/// Result of comparing two raster images pixel-by-pixel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PixelDiffSummary {
+    pub png_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub changed_pixels: u64,
+    pub total_pixels: u64,
+}
+
+impl PixelDiffSummary {
+    pub fn changed_percent(&self) -> f64 {
+        if self.total_pixels == 0 {
+            0.0
+        } else {
+            (self.changed_pixels as f64 * 100.0) / (self.total_pixels as f64)
+        }
+    }
+}
+
+/// Prepares raster image bytes as a display-sized PNG for `(cols, rows)` at `cell_px`.
+///
+/// Original PNG bytes that already fit within target pixel bounds and `<= 128 KiB` are passed
+/// through untouched without re-encoding. Larger images or non-PNG formats are decoded and
+/// downscaled with `FilterType::Triangle` when the `kitty-images` Cargo feature is enabled.
+pub fn prepare_display_png(
+    source_bytes: &[u8],
+    cols: u16,
+    rows: u16,
+    cell_px: CellPixelSize,
+) -> Result<PreparedPng> {
+    let target_w = (u32::from(cols.max(1)) * u32::from(cell_px.width_px.max(1))).max(1);
+    let target_h = (u32::from(rows.max(1)) * u32::from(cell_px.height_px.max(1))).max(1);
+
+    if ImageFormat::from_magic_bytes(source_bytes) == Some(ImageFormat::Png)
+        && source_bytes.len() <= PASSTHROUGH_PNG_MAX_BYTES
+        && let Some((w, h)) = probe_png_dimensions(source_bytes)
+        && w <= target_w
+        && h <= target_h
+    {
+        return Ok(PreparedPng {
+            png_bytes: source_bytes.to_vec(),
+            source_width: w,
+            source_height: h,
+            encoded_width: w,
+            encoded_height: h,
+        });
+    }
+
+    decode_and_resize_png(source_bytes, target_w, target_h)
+}
+
+#[cfg(feature = "kitty-images")]
+fn decode_and_resize_png(source_bytes: &[u8], target_w: u32, target_h: u32) -> Result<PreparedPng> {
+    use image::GenericImageView as _;
+    use image::imageops::FilterType;
+    use std::io::Cursor;
+
+    let decoded = image::load_from_memory(source_bytes)?;
+    let (source_width, source_height) = decoded.dimensions();
+    let final_img = if source_width > target_w || source_height > target_h {
+        decoded.resize(target_w, target_h, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let (encoded_width, encoded_height) = final_img.dimensions();
+
+    let mut cursor = Cursor::new(Vec::new());
+    final_img.write_to(&mut cursor, image::ImageFormat::Png)?;
+
+    Ok(PreparedPng {
+        png_bytes: cursor.into_inner(),
+        source_width,
+        source_height,
+        encoded_width,
+        encoded_height,
+    })
+}
+
+#[cfg(not(feature = "kitty-images"))]
+fn decode_and_resize_png(
+    _source_bytes: &[u8],
+    _target_w: u32,
+    _target_h: u32,
+) -> Result<PreparedPng> {
+    bail!("kitty-images Cargo feature is disabled; cannot decode or downscale raster image")
+}
+
+/// Builds an RGBA pixel-diff PNG comparing `old_bytes` and `new_bytes`, dimming unchanged
+/// pixels to 30% luminance over a subtle checkerboard and highlighting changed pixels in
+/// high-contrast magenta (or red for out-of-bounds dimension mismatches).
+#[cfg(feature = "kitty-images")]
+pub fn build_pixel_diff_png(
+    old_bytes: &[u8],
+    new_bytes: &[u8],
+    target_max_px: (u32, u32),
+) -> Result<PixelDiffSummary> {
+    use image::imageops::FilterType;
+    use image::{DynamicImage, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    let old_img = image::load_from_memory(old_bytes)?.to_rgba8();
+    let new_img = image::load_from_memory(new_bytes)?.to_rgba8();
+
+    let width = old_img.width().max(new_img.width());
+    let height = old_img.height().max(new_img.height());
+    let total_pixels = u64::from(width) * u64::from(height);
+
+    let mut diff_img = RgbaImage::new(width, height);
+    let mut changed_pixels: u64 = 0;
+
+    for y in 0..height {
+        for x in 0..width {
+            let old_px = (x < old_img.width() && y < old_img.height())
+                .then(|| *old_img.get_pixel(x, y));
+            let new_px = (x < new_img.width() && y < new_img.height())
+                .then(|| *new_img.get_pixel(x, y));
+
+            let out_px = match (old_px, new_px) {
+                (Some(o), Some(n)) if o == n => {
+                    let bg = if ((x / 8) + (y / 8)).is_multiple_of(2) {
+                        28u32
+                    } else {
+                        38u32
+                    };
+                    let luma = (u32::from(n[0]) * 77 + u32::from(n[1]) * 150 + u32::from(n[2]) * 29)
+                        >> 8;
+                    let alpha = u32::from(n[3]);
+                    let dimmed = ((bg * 70) + (luma * 30 * alpha / 255)) / 100;
+                    let v = dimmed.min(255) as u8;
+                    Rgba([v, v, v, 255])
+                }
+                (Some(_), Some(_)) => {
+                    changed_pixels += 1;
+                    Rgba([245, 48, 150, 255])
+                }
+                _ => {
+                    changed_pixels += 1;
+                    Rgba([255, 72, 72, 255])
+                }
+            };
+            diff_img.put_pixel(x, y, out_px);
+        }
+    }
+
+    let dyn_diff = DynamicImage::ImageRgba8(diff_img);
+    let (max_w, max_h) = target_max_px;
+    let final_img = if max_w > 0 && max_h > 0 && (width > max_w || height > max_h) {
+        dyn_diff.resize(max_w, max_h, FilterType::Triangle)
+    } else {
+        dyn_diff
+    };
+
+    let mut cursor = Cursor::new(Vec::new());
+    final_img.write_to(&mut cursor, image::ImageFormat::Png)?;
+
+    Ok(PixelDiffSummary {
+        png_bytes: cursor.into_inner(),
+        width,
+        height,
+        changed_pixels,
+        total_pixels,
+    })
+}
+
+/// Stub pixel-diff generator when the `kitty-images` Cargo feature is disabled.
+#[cfg(not(feature = "kitty-images"))]
+pub fn build_pixel_diff_png(
+    _old_bytes: &[u8],
+    _new_bytes: &[u8],
+    _target_max_px: (u32, u32),
+) -> Result<PixelDiffSummary> {
+    bail!("kitty-images Cargo feature is disabled; cannot build pixel diff")
+}
+
+/// Computes the SHA-256 content key for caching Kitty image placements.
+pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+/// Cache key identifying a specific rendered image payload at a terminal cell geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlacementKey {
+    pub content_hash: [u8; 32],
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Active virtual image placement metadata returned by [`KittySession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedPlacement {
+    pub slot: ImageSlotId,
+    pub cols: u16,
+    pub rows: u16,
+    pub source_width: u32,
+    pub source_height: u32,
+}
+
+impl PreparedPlacement {
+    pub fn placeholder_lines(&self) -> Vec<Line<'static>> {
+        placeholder_lines(self.slot, self.cols, self.rows)
+    }
+}
+
+struct CacheEntry {
+    slot: ImageSlotId,
+    png_bytes: Vec<u8>,
+    source_width: u32,
+    source_height: u32,
+    uploaded: bool,
+    last_used: u64,
+}
+
+struct KittyInner {
+    supported: bool,
+    cell_px: CellPixelSize,
+    next_id: u32,
+    max_slots: usize,
+    max_cache_bytes: usize,
+    total_cached_bytes: usize,
+    access_clock: u64,
+    entries: HashMap<PlacementKey, CacheEntry>,
+    pending_writes: Vec<u8>,
+}
+
+impl KittyInner {
+    fn alloc_slot_id(&mut self) -> ImageSlotId {
+        for _ in 0..ImageSlotId::MAX_ID {
+            let candidate = self.next_id;
+            self.next_id = if candidate >= ImageSlotId::MAX_ID {
+                ImageSlotId::MIN_ID
+            } else {
+                candidate + 1
+            };
+            let in_use = self.entries.values().any(|e| e.slot.get() == candidate);
+            if !in_use
+                && let Some(slot) = ImageSlotId::new(candidate)
+            {
+                return slot;
+            }
+        }
+        ImageSlotId(ImageSlotId::MIN_ID)
+    }
+
+    fn touch(&mut self) -> u64 {
+        self.access_clock = self.access_clock.wrapping_add(1);
+        self.access_clock
+    }
+
+    fn evict_if_needed(&mut self, protect: PlacementKey) {
+        while self.entries.len() > self.max_slots
+            || (self.total_cached_bytes > self.max_cache_bytes && self.entries.len() > 1)
+        {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| **k != protect)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| *k);
+
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&victim_key) {
+                self.total_cached_bytes = self
+                    .total_cached_bytes
+                    .saturating_sub(evicted.png_bytes.len());
+                if evicted.uploaded {
+                    encode_delete_slot(evicted.slot, &mut self.pending_writes);
+                }
+            }
+        }
+    }
+}
+
+/// Stateful Kitty Graphics Protocol session managing virtual placeholder slots, bounded LRU
+/// caching, and queued escape-sequence transmission.
+///
+/// Uses interior mutability (`RefCell`) so read-only render passes (`render::draw(&App)`) can
+/// lazily stage placements while the event loop flushes pending wire bytes around `terminal.draw`.
+pub struct KittySession {
+    inner: RefCell<KittyInner>,
+}
+
+impl Default for KittySession {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl KittySession {
+    pub fn new(supported: bool, cell_px: CellPixelSize) -> Self {
+        Self::with_limits(
+            supported,
+            cell_px,
+            DEFAULT_MAX_SLOTS,
+            DEFAULT_MAX_CACHE_BYTES,
+        )
+    }
+
+    pub fn with_limits(
+        supported: bool,
+        cell_px: CellPixelSize,
+        max_slots: usize,
+        max_cache_bytes: usize,
+    ) -> Self {
+        Self {
+            inner: RefCell::new(KittyInner {
+                supported,
+                cell_px: CellPixelSize::new(cell_px.width_px, cell_px.height_px)
+                    .unwrap_or(CellPixelSize::DEFAULT),
+                next_id: ImageSlotId::MIN_ID,
+                max_slots: max_slots.max(1),
+                max_cache_bytes: max_cache_bytes.max(1),
+                total_cached_bytes: 0,
+                access_clock: 0,
+                entries: HashMap::new(),
+                pending_writes: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self::new(false, CellPixelSize::DEFAULT)
+    }
+
+    pub fn is_supported(&self) -> bool {
+        self.inner.borrow().supported
+    }
+
+    pub fn set_supported(&self, supported: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.supported && !supported {
+            encode_delete_all(&mut inner.pending_writes);
+            for entry in inner.entries.values_mut() {
+                entry.uploaded = false;
+            }
+        }
+        inner.supported = supported;
+    }
+
+    pub fn cell_pixel_size(&self) -> CellPixelSize {
+        self.inner.borrow().cell_px
+    }
+
+    pub fn set_cell_pixel_size(&self, cell_px: CellPixelSize) {
+        let Some(valid) = CellPixelSize::new(cell_px.width_px, cell_px.height_px) else {
+            return;
+        };
+        let mut inner = self.inner.borrow_mut();
+        if inner.cell_px == valid {
+            return;
+        }
+        inner.cell_px = valid;
+        let had_uploaded = inner.entries.values().any(|e| e.uploaded);
+        inner.entries.clear();
+        inner.total_cached_bytes = 0;
+        if had_uploaded {
+            encode_delete_all(&mut inner.pending_writes);
+        }
+    }
+
+    /// Fits `source_bytes` inside `(max_cols, max_rows)` using current cell pixel metrics,
+    /// downscales if needed, caches the slot, and queues virtual placement wire bytes.
+    pub fn prepare_image(
+        &self,
+        source_bytes: &[u8],
+        max_cols: u16,
+        max_rows: u16,
+    ) -> Result<Option<PreparedPlacement>> {
+        let (supported, cell_px) = {
+            let inner = self.inner.borrow();
+            (inner.supported, inner.cell_px)
+        };
+        if !supported || max_cols == 0 || max_rows == 0 {
+            return Ok(None);
+        }
+
+        let Some((src_w, src_h)) = probe_or_decode_dimensions(source_bytes) else {
+            bail!("unable to determine image dimensions");
+        };
+        let (cols, rows) = fit_image_cells(src_w, src_h, max_cols, max_rows, cell_px);
+        if cols == 0 || rows == 0 {
+            return Ok(None);
+        }
+        self.prepare_image_at_cells(source_bytes, cols, rows)
+    }
+
+    /// Prepares and caches `source_bytes` for an explicit `(cols, rows)` virtual placeholder grid.
+    pub fn prepare_image_at_cells(
+        &self,
+        source_bytes: &[u8],
+        cols: u16,
+        rows: u16,
+    ) -> Result<Option<PreparedPlacement>> {
+        let cols = cols.min(MAX_PLACEHOLDER_DIM);
+        let rows = rows.min(MAX_PLACEHOLDER_DIM);
+        if cols == 0 || rows == 0 {
+            return Ok(None);
+        }
+
+        let key = PlacementKey {
+            content_hash: hash_bytes(source_bytes),
+            cols,
+            rows,
+        };
+
+        let cell_px = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.supported {
+                return Ok(None);
+            }
+            if inner.entries.contains_key(&key) {
+                let tick = inner.touch();
+                let (slot, source_width, source_height, reupload_png) = {
+                    let entry = inner.entries.get_mut(&key).expect("checked contains_key");
+                    entry.last_used = tick;
+                    let needs_upload = !entry.uploaded;
+                    entry.uploaded = true;
+                    (
+                        entry.slot,
+                        entry.source_width,
+                        entry.source_height,
+                        needs_upload.then(|| entry.png_bytes.clone()),
+                    )
+                };
+                if let Some(png) = reupload_png {
+                    encode_virtual_png_placement(slot, &png, cols, rows, &mut inner.pending_writes);
+                }
+                return Ok(Some(PreparedPlacement {
+                    slot,
+                    cols,
+                    rows,
+                    source_width,
+                    source_height,
+                }));
+            }
+            inner.cell_px
+        };
+
+        let prepared = prepare_display_png(source_bytes, cols, rows, cell_px)?;
+        Ok(self.insert_cached_png(
+            key,
+            prepared.png_bytes,
+            prepared.source_width,
+            prepared.source_height,
+        ))
+    }
+
+    /// Caches and stages an already-encoded PNG (such as a pixel diff or rasterized SVG).
+    pub fn prepare_preencoded_png(
+        &self,
+        png_bytes: &[u8],
+        source_width: u32,
+        source_height: u32,
+        cols: u16,
+        rows: u16,
+    ) -> Option<PreparedPlacement> {
+        let cols = cols.min(MAX_PLACEHOLDER_DIM);
+        let rows = rows.min(MAX_PLACEHOLDER_DIM);
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        let key = PlacementKey {
+            content_hash: hash_bytes(png_bytes),
+            cols,
+            rows,
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.supported {
+                return None;
+            }
+            if inner.entries.contains_key(&key) {
+                let tick = inner.touch();
+                let (slot, sw, sh, reupload_png) = {
+                    let entry = inner.entries.get_mut(&key).expect("checked contains_key");
+                    entry.last_used = tick;
+                    let needs_upload = !entry.uploaded;
+                    entry.uploaded = true;
+                    (
+                        entry.slot,
+                        entry.source_width,
+                        entry.source_height,
+                        needs_upload.then(|| entry.png_bytes.clone()),
+                    )
+                };
+                if let Some(png) = reupload_png {
+                    encode_virtual_png_placement(slot, &png, cols, rows, &mut inner.pending_writes);
+                }
+                return Some(PreparedPlacement {
+                    slot,
+                    cols,
+                    rows,
+                    source_width: sw,
+                    source_height: sh,
+                });
+            }
+        }
+        self.insert_cached_png(key, png_bytes.to_vec(), source_width, source_height)
+    }
+
+    fn insert_cached_png(
+        &self,
+        key: PlacementKey,
+        png_bytes: Vec<u8>,
+        source_width: u32,
+        source_height: u32,
+    ) -> Option<PreparedPlacement> {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.supported {
+            return None;
+        }
+        let slot = inner.alloc_slot_id();
+        let tick = inner.touch();
+        encode_virtual_png_placement(slot, &png_bytes, key.cols, key.rows, &mut inner.pending_writes);
+        inner.total_cached_bytes += png_bytes.len();
+        inner.entries.insert(
+            key,
+            CacheEntry {
+                slot,
+                png_bytes,
+                source_width,
+                source_height,
+                uploaded: true,
+                last_used: tick,
+            },
+        );
+        inner.evict_if_needed(key);
+        Some(PreparedPlacement {
+            slot,
+            cols: key.cols,
+            rows: key.rows,
+            source_width,
+            source_height,
+        })
+    }
+
+    pub fn has_pending_writes(&self) -> bool {
+        !self.inner.borrow().pending_writes.is_empty()
+    }
+
+    pub fn take_pending_writes(&self) -> Vec<u8> {
+        std::mem::take(&mut self.inner.borrow_mut().pending_writes)
+    }
+
+    pub fn flush_to(&self, out: &mut impl Write) -> io::Result<()> {
+        let bytes = self.take_pending_writes();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        out.write_all(&bytes)?;
+        out.flush()
+    }
+
+    pub fn evict_slot(&self, slot: ImageSlotId) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let key = inner
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.slot == slot)
+            .map(|(k, _)| *k);
+        let Some(key) = key else {
+            return false;
+        };
+        if let Some(evicted) = inner.entries.remove(&key) {
+            inner.total_cached_bytes = inner
+                .total_cached_bytes
+                .saturating_sub(evicted.png_bytes.len());
+            if evicted.uploaded {
+                encode_delete_slot(evicted.slot, &mut inner.pending_writes);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Evicts all cached slots and queues `a=d,d=a,q=2` so terminal memory is freed.
+    pub fn evict_all(&self) {
+        let mut inner = self.inner.borrow_mut();
+        let should_clear = inner.supported || inner.entries.values().any(|e| e.uploaded);
+        inner.entries.clear();
+        inner.total_cached_bytes = 0;
+        if should_clear {
+            encode_delete_all(&mut inner.pending_writes);
+        }
+    }
+
+    /// Writes `a=d,d=a,q=2` directly to `out` before `$EDITOR` suspend or TUI exit and marks
+    /// cached slots unuploaded so the next redraw automatically re-transmits active images.
+    pub fn suspend_cleanup(&self, out: &mut impl Write) -> io::Result<()> {
+        let mut inner = self.inner.borrow_mut();
+        let had_uploaded = inner.entries.values().any(|e| e.uploaded);
+        let should_clear = inner.supported || had_uploaded;
+        inner.pending_writes.clear();
+        for entry in inner.entries.values_mut() {
+            entry.uploaded = false;
+        }
+        drop(inner);
+
+        if should_clear {
+            let mut cmd = Vec::with_capacity(24);
+            encode_delete_all(&mut cmd);
+            out.write_all(&cmd)?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn cached_slot_count(&self) -> usize {
+        self.inner.borrow().entries.len()
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.inner.borrow().total_cached_bytes
+    }
+}
+
+fn probe_or_decode_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if let Some(dims) = probe_image_dimensions(bytes) {
+        return Some(dims);
+    }
+    #[cfg(feature = "kitty-images")]
+    {
+        image::load_from_memory(bytes)
+            .ok()
+            .map(|img| image::GenericImageView::dimensions(&img))
+    }
+    #[cfg(not(feature = "kitty-images"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use unicode_width::UnicodeWidthStr;
+
+    fn minimal_png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut data = Vec::with_capacity(24);
+        data.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&w.to_be_bytes());
+        data.extend_from_slice(&h.to_be_bytes());
+        data
+    }
+
+    #[cfg(feature = "kitty-images")]
+    fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        use image::{DynamicImage, Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        let img = RgbaImage::from_pixel(w, h, Rgba(rgba));
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("encode solid png");
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn diacritics_table_has_expected_length_and_prefixes() {
+        assert_eq!(DIACRITICS.len(), usize::from(MAX_PLACEHOLDER_DIM));
+        assert_eq!(DIACRITICS[0], '\u{0305}');
+        assert_eq!(DIACRITICS[1], '\u{030D}');
+        assert_eq!(DIACRITICS[2], '\u{030E}');
+        assert_eq!(DIACRITICS[3], '\u{0310}');
+        assert_eq!(DIACRITICS[4], '\u{0312}');
+        assert_eq!(DIACRITICS[296], '\u{1D244}');
+    }
+
+    #[test]
+    fn cell_pixel_size_resolution_priority() {
+        assert_eq!(
+            resolve_cell_pixel_size(
+                Some((80, 24, 640, 384)),
+                CellPixelSize::new(16, 30),
+                Some((10, 20))
+            ),
+            CellPixelSize {
+                width_px: 8,
+                height_px: 16
+            }
+        );
+        assert_eq!(
+            resolve_cell_pixel_size(
+                Some((80, 24, 0, 0)),
+                CellPixelSize::new(16, 30),
+                Some((10, 20))
+            ),
+            CellPixelSize {
+                width_px: 16,
+                height_px: 30
+            }
+        );
+        assert_eq!(
+            resolve_cell_pixel_size(None, None, Some((16, 30))),
+            CellPixelSize {
+                width_px: 16,
+                height_px: 30
+            }
+        );
+        assert_eq!(
+            resolve_cell_pixel_size(None, None, Some((0, 30))),
+            CellPixelSize::DEFAULT
+        );
+    }
+
+    #[test]
+    fn probe_image_dimensions_parses_all_raster_headers() {
+        // PNG
+        let png = minimal_png_header(1280, 720);
+        assert_eq!(detect_image_format("shot.bin", &png), Some(ImageFormat::Png));
+        assert_eq!(probe_image_dimensions(&png), Some((1280, 720)));
+
+        // GIF89a
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&320u16.to_le_bytes());
+        gif.extend_from_slice(&200u16.to_le_bytes());
+        assert_eq!(detect_image_format("anim.gif", &gif), Some(ImageFormat::Gif));
+        assert_eq!(probe_image_dimensions(&gif), Some((320, 200)));
+
+        // WebP VP8 (lossy)
+        let mut vp8 = Vec::new();
+        vp8.extend_from_slice(b"RIFF\x20\x00\x00\x00WEBPVP8 \x14\x00\x00\x00");
+        vp8.extend_from_slice(&[0, 0, 0, 0x9D, 0x01, 0x2A]);
+        vp8.extend_from_slice(&640u16.to_le_bytes());
+        vp8.extend_from_slice(&480u16.to_le_bytes());
+        assert_eq!(detect_image_format("a.webp", &vp8), Some(ImageFormat::Webp));
+        assert_eq!(probe_image_dimensions(&vp8), Some((640, 480)));
+
+        // WebP VP8L (lossless)
+        let mut vp8l = Vec::new();
+        vp8l.extend_from_slice(b"RIFF\x14\x00\x00\x00WEBPVP8L\x08\x00\x00\x00");
+        vp8l.push(0x2F);
+        let bits: u32 = (512 - 1) | ((256 - 1) << 14);
+        vp8l.extend_from_slice(&bits.to_le_bytes());
+        assert_eq!(probe_image_dimensions(&vp8l), Some((512, 256)));
+
+        // WebP VP8X (extended)
+        let mut vp8x = Vec::new();
+        vp8x.extend_from_slice(b"RIFF\x1E\x00\x00\x00WEBPVP8X\x0A\x00\x00\x00");
+        vp8x.extend_from_slice(&[0, 0, 0, 0]);
+        let w_m1: u32 = 1920 - 1;
+        let h_m1: u32 = 1080 - 1;
+        vp8x.extend_from_slice(&[
+            (w_m1 & 0xFF) as u8,
+            ((w_m1 >> 8) & 0xFF) as u8,
+            ((w_m1 >> 16) & 0xFF) as u8,
+            (h_m1 & 0xFF) as u8,
+            ((h_m1 >> 8) & 0xFF) as u8,
+            ((h_m1 >> 16) & 0xFF) as u8,
+        ]);
+        assert_eq!(probe_image_dimensions(&vp8x), Some((1920, 1080)));
+
+        // BMP (BITMAPINFOHEADER with negative top-down height)
+        let mut bmp = vec![0u8; 26];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&800i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-600i32).to_le_bytes());
+        assert_eq!(detect_image_format("x.bmp", &bmp), Some(ImageFormat::Bmp));
+        assert_eq!(probe_image_dimensions(&bmp), Some((800, 600)));
+
+        // ICO (picks largest entry, 0 => 256)
+        let mut ico = vec![0u8; 6 + 32];
+        ico[0..4].copy_from_slice(&[0, 0, 1, 0]);
+        ico[4..6].copy_from_slice(&2u16.to_le_bytes());
+        ico[6] = 32;
+        ico[7] = 32;
+        ico[22] = 0; // 256
+        ico[23] = 0; // 256
+        assert_eq!(detect_image_format("app.ico", &ico), Some(ImageFormat::Ico));
+        assert_eq!(probe_image_dimensions(&ico), Some((256, 256)));
+
+        // JPEG (APP0 + SOF0)
+        let jpeg = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0 (len 4)
+            0xFF, 0xC0, 0x00, 0x0B, // SOF0 (len 11)
+            0x08, // precision
+            0x02, 0xD0, // height = 720
+            0x05, 0x00, // width = 1280
+            0x03, 0x00, 0x00, 0x00, // components placeholder
+            0xFF, 0xD9, // EOI
+        ];
+        assert_eq!(
+            detect_image_format("photo.jpg", &jpeg),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(probe_image_dimensions(&jpeg), Some((1280, 720)));
+
+        // SVG detection
+        let svg = b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        assert_eq!(detect_image_format("icon.svg", svg), Some(ImageFormat::Svg));
+        assert!(!ImageFormat::Svg.is_raster());
+    }
+
+    #[test]
+    fn fit_image_cells_preserves_aspect_ratio_on_desktop_and_retina_ipad() {
+        let desktop = CellPixelSize::new(8, 16).unwrap();
+        let ipad = CellPixelSize::new(16, 30).unwrap();
+
+        // 4:3 image (1600x1200)
+        assert_eq!(fit_image_cells(1600, 1200, 40, 20, desktop), (40, 15));
+        assert_eq!(fit_image_cells(1600, 1200, 40, 20, ipad), (40, 16));
+
+        // Never upscales a tiny 16x16 icon
+        assert_eq!(fit_image_cells(16, 16, 40, 20, desktop), (2, 1));
+        assert_eq!(fit_image_cells(16, 16, 40, 20, ipad), (1, 1));
+
+        // Capped at Kitty's 297 diacritic limit
+        let (cols, rows) = fit_image_cells(10_000, 10_000, 400, 400, desktop);
+        assert!(cols <= MAX_PLACEHOLDER_DIM);
+        assert!(rows <= MAX_PLACEHOLDER_DIM);
+    }
+
+    #[test]
+    fn encode_virtual_png_placement_chunks_at_4096_bytes_with_q2_and_u1() {
+        let slot = ImageSlotId::new(42).unwrap();
+        let payload = vec![0xABu8; 7000]; // base64 length = 9336 => 3 chunks (4096, 4096, 1144)
+        let mut wire = Vec::new();
+        encode_virtual_png_placement(slot, &payload, 30, 12, &mut wire);
+
+        let text = String::from_utf8(wire).expect("ascii wire format");
+        let cmds: Vec<&str> = text
+            .split("\x1b\\")
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(cmds.len(), 3);
+
+        assert!(cmds[0].starts_with("\x1b_Ga=T,U=1,t=d,f=100,i=42,c=30,r=12,q=2,m=1;"));
+        assert!(cmds[1].starts_with("\x1b_Gm=1,q=2;"));
+        assert!(cmds[2].starts_with("\x1b_Gm=0,q=2;"));
+
+        let mut reassembled = String::new();
+        for cmd in cmds {
+            let (_, b64_chunk) = cmd.split_once(';').expect("header;payload");
+            assert!(b64_chunk.len() <= MAX_BASE64_CHUNK_BYTES);
+            reassembled.push_str(b64_chunk);
+        }
+        assert_eq!(STANDARD.decode(reassembled).unwrap(), payload);
+    }
+
+    #[test]
+    fn placeholder_lines_render_one_cell_per_column_in_ratatui_buffer() {
+        let slot = ImageSlotId::new(0x12_3456).unwrap();
+        assert_eq!(slot.fg_color(), Color::Rgb(0x12, 0x34, 0x56));
+
+        let lines = placeholder_lines(slot, 6, 3);
+        assert_eq!(lines.len(), 3);
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 6, 3));
+        for (y, line) in lines.iter().enumerate() {
+            assert_eq!(line.width(), 6);
+            buf.set_line(0, y as u16, line, 6);
+        }
+
+        for r in 0..3usize {
+            for c in 0..6usize {
+                let cell = &buf[(c as u16, r as u16)];
+                let expected = format!("{}{}{}", PLACEHOLDER_CHAR, DIACRITICS[r], DIACRITICS[c]);
+                assert_eq!(cell.symbol(), expected);
+                assert_eq!(cell.symbol().width(), 1);
+                assert_eq!(cell.fg, Color::Rgb(0x12, 0x34, 0x56));
+            }
+        }
+    }
+
+    #[test]
+    fn lru_eviction_and_suspend_cleanup_emit_expected_kitty_commands() {
+        let session = KittySession::with_limits(
+            true,
+            CellPixelSize::new(8, 16).unwrap(),
+            2,
+            DEFAULT_MAX_CACHE_BYTES,
+        );
+
+        let png1 = minimal_png_header(16, 16);
+        let png2 = minimal_png_header(24, 16);
+        let png3 = minimal_png_header(32, 16);
+
+        let p1 = session.prepare_image(&png1, 10, 10).unwrap().unwrap();
+        let _ = session.take_pending_writes();
+        let p2 = session.prepare_image(&png2, 10, 10).unwrap().unwrap();
+        let _ = session.take_pending_writes();
+
+        // Touch p1 so p2 becomes least-recently-used.
+        let p1_again = session.prepare_image(&png1, 10, 10).unwrap().unwrap();
+        assert_eq!(p1_again.slot, p1.slot);
+        assert!(!session.has_pending_writes());
+
+        // Inserting p3 should evict p2 and queue a=d,d=I for p2.slot.
+        let _p3 = session.prepare_image(&png3, 10, 10).unwrap().unwrap();
+        assert_eq!(session.cached_slot_count(), 2);
+        let wire = String::from_utf8(session.take_pending_writes()).unwrap();
+        let expected_delete = format!("\x1b_Ga=d,d=I,i={},q=2;\x1b\\", p2.slot.get());
+        assert!(wire.contains(&expected_delete), "missing eviction delete: {wire}");
+
+        // Suspend cleanup emits a=d,d=a,q=2 and marks cached slots for automatic re-upload.
+        let mut out = Vec::new();
+        session.suspend_cleanup(&mut out).unwrap();
+        assert_eq!(out, b"\x1b_Ga=d,d=a,q=2;\x1b\\");
+        assert_eq!(session.cached_slot_count(), 2);
+
+        let p1_after_resume = session.prepare_image(&png1, 10, 10).unwrap().unwrap();
+        assert_eq!(p1_after_resume.slot, p1.slot);
+        let reupload = String::from_utf8(session.take_pending_writes()).unwrap();
+        assert!(
+            reupload.starts_with(&format!("\x1b_Ga=T,U=1,t=d,f=100,i={},", p1.slot.get())),
+            "expected automatic re-upload after suspend: {reupload}"
+        );
+
+        // Changing cell pixel size invalidates cached placements and clears screen slots.
+        session.set_cell_pixel_size(CellPixelSize::new(16, 30).unwrap());
+        assert_eq!(session.cached_slot_count(), 0);
+        assert_eq!(session.cached_bytes(), 0);
+        let mut flushed = Vec::new();
+        session.flush_to(&mut flushed).unwrap();
+        assert_eq!(flushed, b"\x1b_Ga=d,d=a,q=2;\x1b\\");
+        assert!(!session.has_pending_writes());
+    }
+
+    #[test]
+    fn disabled_session_and_byte_budget_eviction_and_png_passthrough_behave_cleanly() {
+        let disabled = KittySession::disabled();
+        let png = minimal_png_header(16, 16);
+        assert_eq!(disabled.prepare_image(&png, 10, 10).unwrap(), None);
+        assert!(!disabled.has_pending_writes());
+
+        // Small PNG within bounds passes through verbatim without re-encoding.
+        let passthrough =
+            prepare_display_png(&png, 10, 10, CellPixelSize::new(8, 16).unwrap()).unwrap();
+        assert_eq!(passthrough.png_bytes, png);
+        assert_eq!(
+            (passthrough.source_width, passthrough.source_height),
+            (16, 16)
+        );
+
+        // Tight byte budget evicts older slots when total cached bytes exceed limit.
+        let session = KittySession::with_limits(
+            true,
+            CellPixelSize::new(8, 16).unwrap(),
+            16,
+            30,
+        );
+        let p1 = session
+            .prepare_image(&minimal_png_header(16, 16), 10, 10)
+            .unwrap()
+            .unwrap();
+        let _ = session.take_pending_writes();
+        let _p2 = session
+            .prepare_image(&minimal_png_header(24, 16), 10, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.cached_slot_count(), 1);
+        let wire = String::from_utf8(session.take_pending_writes()).unwrap();
+        assert!(wire.contains(&format!("\x1b_Ga=d,d=I,i={},q=2;\x1b\\", p1.slot.get())));
+    }
+
+    #[cfg(feature = "kitty-images")]
+    #[test]
+    fn downscales_large_png_to_display_bounds_and_computes_pixel_diff() {
+        let big = make_solid_png(2000, 1200, [40, 120, 200, 255]);
+        let cell_px = CellPixelSize::new(8, 16).unwrap();
+        let prepared = prepare_display_png(&big, 30, 12, cell_px).expect("downscale");
+
+        assert_eq!((prepared.source_width, prepared.source_height), (2000, 1200));
+        assert!(prepared.encoded_width <= 30 * 8);
+        assert!(prepared.encoded_height <= 12 * 16);
+        assert_eq!(
+            probe_image_dimensions(&prepared.png_bytes),
+            Some((prepared.encoded_width, prepared.encoded_height))
+        );
+
+        // Pixel diff between two 20x10 PNGs differing in a 5x4 block (20 changed pixels).
+        let old_png = make_solid_png(20, 10, [10, 20, 30, 255]);
+        let mut new_rgba = image::RgbaImage::from_pixel(20, 10, image::Rgba([10, 20, 30, 255]));
+        for y in 2..6 {
+            for x in 3..8 {
+                new_rgba.put_pixel(x, y, image::Rgba([250, 240, 230, 255]));
+            }
+        }
+        let mut cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(new_rgba)
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .unwrap();
+        let new_png = cur.into_inner();
+
+        let diff = build_pixel_diff_png(&old_png, &new_png, (200, 200)).expect("pixel diff");
+        assert_eq!((diff.width, diff.height), (20, 10));
+        assert_eq!(diff.total_pixels, 200);
+        assert_eq!(diff.changed_pixels, 20);
+        assert!((diff.changed_percent() - 10.0).abs() < 1e-6);
+        assert_eq!(probe_image_dimensions(&diff.png_bytes), Some((20, 10)));
+
+        // Dimension mismatch marks out-of-bounds area as changed.
+        let taller = make_solid_png(20, 15, [10, 20, 30, 255]);
+        let mismatch = build_pixel_diff_png(&old_png, &taller, (200, 200)).expect("mismatch diff");
+        assert_eq!((mismatch.width, mismatch.height), (20, 15));
+        assert_eq!(mismatch.total_pixels, 300);
+        assert_eq!(mismatch.changed_pixels, 100);
+    }
+}

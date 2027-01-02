@@ -7,7 +7,8 @@ license = "MIT"
 repository = "https://github.com/messense/rex-scope"
 
 [features]
-default = ["extra-languages"]
+default = ["extra-languages", "kitty-images"]
+kitty-images = ["dep:image"]
 extra-languages = [
     "dep:tree-sitter-bash",
     "dep:tree-sitter-c",
@@ -33,6 +34,7 @@ base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"], optional = true }
 notify = "9"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 serde = { version = "1", features = ["derive"] }

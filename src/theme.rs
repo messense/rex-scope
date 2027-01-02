@@ -1,5 +1,9 @@
 use crate::highlight::TokenKind;
-use crate::protocol::{Rgb, blend, is_light_bg, parse_osc_color_reply};
+use crate::kitty::CellPixelSize;
+use crate::protocol::{
+    Rgb, blend, is_light_bg, parse_csi_16t_cell_size, parse_kitty_graphics_ok,
+    parse_osc_color_reply,
+};
 use ratatui::style::{Color, Modifier, Style};
 use std::env;
 use std::io::IsTerminal;
@@ -144,17 +148,56 @@ fn parse_colorfgbg_light(raw: &str) -> Option<bool> {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupCapabilities {
+    pub palette: Option<TerminalPalette>,
+    pub kitty_graphics: bool,
+    pub csi16t_cell_px: Option<CellPixelSize>,
+}
+
+/// Parses OSC palette, Kitty Graphics query OK, and `CSI 16 t` cell-size replies from
+/// a combined startup probe response stream.
+pub fn parse_startup_capabilities(raw: &str, no_color: bool) -> StartupCapabilities {
+    let mut palette = parse_osc_palette_stream(raw);
+    let palette = if palette.has_colors() {
+        palette.source = ThemeSource::TerminalOsc;
+        Some(palette)
+    } else {
+        None
+    };
+
+    let kitty_graphics = !no_color && parse_kitty_graphics_ok(raw);
+    let csi16t_cell_px =
+        parse_csi_16t_cell_size(raw).and_then(|(w, h)| CellPixelSize::new(w, h));
+
+    StartupCapabilities {
+        palette,
+        kitty_graphics,
+        csi16t_cell_px,
+    }
+}
+
+/// Safe non-hanging PTY startup probe combining OSC 10/11/4 (`0..15`), Kitty Graphics
+/// Protocol support query (`a=q,i=31`), and `CSI 16 t` cell pixel size ahead of a
+/// DA1 (`ESC [ c`) sentinel so responsive terminals finish in a single round-trip.
+///
+/// Call ONLY when terminal raw mode is enabled and stdin/stdout are attached to a TTY.
+/// Never leaves a background thread blocked on stdin/tty after returning.
+pub fn probe_pty_capabilities(timeout: Duration) -> StartupCapabilities {
+    if timeout.is_zero() || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return StartupCapabilities::default();
+    }
+
+    probe_pty_capabilities_platform(timeout, no_color_requested())
+}
+
 /// Safe non-hanging PTY palette probe using OSC 10, OSC 11, and OSC 4 (`0..15`) plus a
 /// DA1 (`ESC [ c`) sentinel so responsive terminals finish in a few milliseconds.
 ///
 /// Call ONLY when terminal raw mode is enabled and stdin/stdout are attached to a TTY.
 /// Never leaves a background thread blocked on stdin/tty after returning.
 pub fn probe_pty_palette(timeout: Duration) -> Option<TerminalPalette> {
-    if timeout.is_zero() || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return None;
-    }
-
-    probe_pty_palette_platform(timeout)
+    probe_pty_capabilities(timeout).palette
 }
 
 #[cfg(any(
@@ -174,7 +217,7 @@ pub fn probe_pty_palette(timeout: Duration) -> Option<TerminalPalette> {
         )
     )
 ))]
-fn probe_pty_palette_platform(timeout: Duration) -> Option<TerminalPalette> {
+fn probe_pty_capabilities_platform(timeout: Duration, no_color: bool) -> StartupCapabilities {
     use std::fs::OpenOptions;
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
@@ -186,23 +229,28 @@ fn probe_pty_palette_platform(timeout: Duration) -> Option<TerminalPalette> {
     #[cfg(not(target_os = "linux"))]
     const O_NONBLOCK: i32 = 0x0004;
 
-    let mut tty = OpenOptions::new()
+    let Ok(mut tty) = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(O_NONBLOCK)
         .open("/dev/tty")
-        .ok()?;
+    else {
+        return StartupCapabilities::default();
+    };
 
-    let mut query = String::with_capacity(256);
+    let mut query = String::with_capacity(320);
     query.push_str("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
     for idx in 0..16 {
         use std::fmt::Write as _;
         let _ = write!(query, "\x1b]4;{idx};?\x1b\\");
     }
-    query.push_str("\x1b[c");
+    if !no_color {
+        query.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    }
+    query.push_str("\x1b[16t\x1b[c");
 
     if tty.write_all(query.as_bytes()).is_err() || tty.flush().is_err() {
-        return None;
+        return StartupCapabilities::default();
     }
 
     let deadline = Instant::now() + timeout;
@@ -231,16 +279,11 @@ fn probe_pty_palette_platform(timeout: Duration) -> Option<TerminalPalette> {
     }
 
     if acc.is_empty() {
-        return None;
+        return StartupCapabilities::default();
     }
 
     let raw = String::from_utf8_lossy(&acc);
-    let mut palette = parse_osc_palette_stream(&raw);
-    if !palette.has_colors() {
-        return None;
-    }
-    palette.source = ThemeSource::TerminalOsc;
-    Some(palette)
+    parse_startup_capabilities(&raw, no_color)
 }
 
 #[cfg(not(any(
@@ -260,8 +303,8 @@ fn probe_pty_palette_platform(timeout: Duration) -> Option<TerminalPalette> {
         )
     )
 )))]
-fn probe_pty_palette_platform(_timeout: Duration) -> Option<TerminalPalette> {
-    None
+fn probe_pty_capabilities_platform(_timeout: Duration, _no_color: bool) -> StartupCapabilities {
+    StartupCapabilities::default()
 }
 
 fn has_da1_reply(bytes: &[u8]) -> bool {
@@ -970,5 +1013,29 @@ mod tests {
         assert_ne!(light.token_style(TokenKind::Number).fg, Some(Color::LightYellow));
         assert_eq!(light.text_dim, Color::DarkGray);
         assert_eq!(light.selected_unfocused_bg, Color::Gray);
+    }
+
+    #[test]
+    fn parse_startup_capabilities_extracts_palette_kitty_and_csi16t_and_respects_no_color() {
+        let sample = concat!(
+            "\x1b]10;rgb:e5e5/eded/eded\x1b\\",
+            "\x1b]11;rgb:1f1f/2525/2727\x1b\\",
+            "\x1b]4;15;rgb:eaea/eaea/eaea\x1b\\",
+            "\x1b_Gi=31;OK\x1b\\",
+            "\x1b[6;16;8t",
+            "\x1b[?62;22c"
+        );
+
+        let caps = parse_startup_capabilities(sample, false);
+        assert!(caps.kitty_graphics);
+        assert_eq!(caps.csi16t_cell_px, CellPixelSize::new(8, 16));
+        let pal = caps.palette.expect("palette parsed");
+        assert_eq!(pal.source, ThemeSource::TerminalOsc);
+        assert_eq!(pal.fg, Some(Rgb::new(0xe5, 0xed, 0xed)));
+        assert_eq!(pal.bg, Some(Rgb::new(0x1f, 0x25, 0x27)));
+
+        let no_color_caps = parse_startup_capabilities(sample, true);
+        assert!(!no_color_caps.kitty_graphics);
+        assert_eq!(no_color_caps.csi16t_cell_px, CellPixelSize::new(8, 16));
     }
 }

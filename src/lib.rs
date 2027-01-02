@@ -3,6 +3,7 @@ pub mod editor;
 pub mod forge;
 pub mod highlight;
 pub mod install;
+pub mod kitty;
 mod languages;
 pub mod lsp;
 pub mod model;

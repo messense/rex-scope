@@ -233,6 +233,63 @@ pub fn blend(base: Rgb, overlay: Rgb, alpha: f32) -> Rgb {
     }
 }
 
+/// Returns `true` when `stream` contains a Kitty Graphics Protocol `OK` reply
+/// for the startup probe query id `i=31` (`ESC _ G i=31 ; OK ST` or BEL-terminated).
+pub fn parse_kitty_graphics_ok(stream: &str) -> bool {
+    let mut rest = stream;
+    while let Some(start) = rest.find("\x1b_G") {
+        let after_intro = &rest[start + 3..];
+        let st_pos = after_intro.find("\x1b\\");
+        let bel_pos = after_intro.find('\x07');
+        let (term_pos, term_len) = match (st_pos, bel_pos) {
+            (Some(s), Some(b)) if s < b => (s, 2),
+            (Some(_), Some(b)) => (b, 1),
+            (Some(s), None) => (s, 2),
+            (None, Some(b)) => (b, 1),
+            (None, None) => break,
+        };
+
+        let payload = &after_intro[..term_pos];
+        if let Some((params, message)) = payload.split_once(';')
+            && message == "OK"
+            && params.split(',').any(|kv| kv == "i=31")
+        {
+            return true;
+        }
+        rest = &after_intro[term_pos + term_len..];
+    }
+    false
+}
+
+/// Parses a `CSI 16 t` cell-pixel-size reply (`ESC [ 6 ; <height_px> ; <width_px> t`)
+/// and returns `Some((width_px, height_px))` when both dimensions are non-zero.
+pub fn parse_csi_16t_cell_size(stream: &str) -> Option<(u16, u16)> {
+    let mut rest = stream;
+    while let Some(start) = rest.find("\x1b[6;") {
+        let after_intro = &rest[start + 4..];
+        let bytes = after_intro.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == b';') {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b't' {
+            let body = &after_intro[..idx];
+            let mut parts = body.split(';');
+            if let (Some(h_str), Some(w_str), None) = (parts.next(), parts.next(), parts.next())
+                && let (Ok(height_px), Ok(width_px)) = (h_str.parse::<u16>(), w_str.parse::<u16>())
+                && width_px > 0
+                && height_px > 0
+            {
+                return Some((width_px, height_px));
+            }
+            rest = &after_intro[idx + 1..];
+        } else {
+            rest = after_intro;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +423,38 @@ mod tests {
             blend(Rgb::new(10, 20, 30), Rgb::new(200, 200, 200), 1.5),
             Rgb::new(200, 200, 200)
         );
+    }
+
+    #[test]
+    fn parse_kitty_graphics_ok_handles_st_bel_and_rejects_errors() {
+        assert!(parse_kitty_graphics_ok("\x1b_Gi=31;OK\x1b\\"));
+        assert!(parse_kitty_graphics_ok("\x1b_Gi=31;OK\x07"));
+        assert!(parse_kitty_graphics_ok(
+            "\x1b]4;15;rgb:eaea/eaea/eaea\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[6;16;8t\x1b[?62;22c"
+        ));
+        assert!(parse_kitty_graphics_ok("\x1b_Gi=31,p=1;OK\x1b\\"));
+
+        assert!(!parse_kitty_graphics_ok("\x1b_Gi=31;EINVAL:bad\x1b\\"));
+        assert!(!parse_kitty_graphics_ok("\x1b_Gi=99;OK\x1b\\"));
+        assert!(!parse_kitty_graphics_ok("\x1b_Gi=31;OK"));
+        assert!(!parse_kitty_graphics_ok("\x1b[?62;22c"));
+    }
+
+    #[test]
+    fn parse_csi_16t_cell_size_swaps_height_and_width_to_width_height() {
+        assert_eq!(parse_csi_16t_cell_size("\x1b[6;16;8t"), Some((8, 16)));
+        assert_eq!(parse_csi_16t_cell_size("\x1b[6;30;16t"), Some((16, 30)));
+        assert_eq!(
+            parse_csi_16t_cell_size(
+                "\x1b]4;15;rgb:eaea/eaea/eaea\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[6;16;8t\x1b[?62;22c"
+            ),
+            Some((8, 16))
+        );
+
+        assert_eq!(parse_csi_16t_cell_size("\x1b[6;0;8t"), None);
+        assert_eq!(parse_csi_16t_cell_size("\x1b[6;16;0t"), None);
+        assert_eq!(parse_csi_16t_cell_size("\x1b[6;16;8;1t"), None);
+        assert_eq!(parse_csi_16t_cell_size("\x1b[6;16;8"), None);
+        assert_eq!(parse_csi_16t_cell_size("\x1b[?62;22c"), None);
     }
 }
