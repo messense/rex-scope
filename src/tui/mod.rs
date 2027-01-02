@@ -551,6 +551,26 @@ impl BinaryImageMeta {
     }
 }
 
+const MAX_FILE_TEXT_CACHE: usize = 64;
+const MAX_TRANSIENT_FILES: usize = 32;
+
+#[derive(Default)]
+struct QuickSearchCache {
+    file_key: Option<(String, usize, usize, usize)>,
+    file_hits: Vec<FileSearchHit>,
+    content_key: Option<(SearchMode, String, bool, bool, usize, usize, usize)>,
+    content_hits: Vec<ContentMatch>,
+}
+
+impl QuickSearchCache {
+    fn clear(&mut self) {
+        self.file_key = None;
+        self.file_hits.clear();
+        self.content_key = None;
+        self.content_hits.clear();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BinaryImageCacheKey {
     scope: DiffScope,
@@ -1002,6 +1022,7 @@ pub struct App {
 
     pub file_lines_cache: HashMap<String, Vec<String>>,
     pub file_highlights_cache: HashMap<String, FileHighlights>,
+    quick_search_cache: RefCell<QuickSearchCache>,
     browse: browse::Browser,
     checkout: Option<checkout::Picker>,
     pending_checkout: Option<std::path::PathBuf>,
@@ -1134,6 +1155,7 @@ impl App {
             collapsed_folders: BTreeSet::new(),
             file_lines_cache: HashMap::new(),
             file_highlights_cache: HashMap::new(),
+            quick_search_cache: RefCell::new(QuickSearchCache::default()),
             browse: browse::Browser::default(),
             checkout: None,
             pending_checkout: None,
@@ -1266,6 +1288,13 @@ impl App {
             if self.pending_hashes.remove(&path) {
                 self.diffs[self.active_file_idx].file_sha =
                     hex::encode(Sha256::digest(content.as_bytes()));
+            }
+            if self.file_lines_cache.len() >= MAX_FILE_TEXT_CACHE {
+                let keep_preview = self.preview.as_ref().map(|p| p.path().to_owned());
+                self.file_lines_cache
+                    .retain(|k, _| Some(k.as_str()) == keep_preview.as_deref());
+                self.file_highlights_cache
+                    .retain(|k, _| Some(k.as_str()) == keep_preview.as_deref());
             }
             let lines: Vec<String> = content.lines().map(str::to_string).collect();
             let highlights = FileHighlights::build(&path, &content);
@@ -3612,6 +3641,22 @@ impl App {
             return;
         }
 
+        if matches!(self.overlay, Overlay::CommitPicker { .. }) {
+            self.handle_commit_picker_key(key);
+            return;
+        }
+        if matches!(self.overlay, Overlay::BranchPicker { .. }) {
+            if let Overlay::BranchPicker {
+                selected,
+                filter,
+                branches,
+            } = std::mem::replace(&mut self.overlay, Overlay::None)
+            {
+                self.handle_branch_picker_key(key, selected, filter, branches);
+            }
+            return;
+        }
+
         match self.overlay.clone() {
             Overlay::Preview { scroll, edit } => {
                 self.handle_preview_key(key, scroll, edit);
@@ -4623,6 +4668,7 @@ impl App {
         if mode == SearchMode::Files {
             self.ensure_repo_files_cached();
         }
+        self.quick_search_cache.borrow_mut().clear();
         self.overlay = Overlay::QuickSearch(QuickSearchState {
             mode,
             query: TextInput::default(),
@@ -4633,6 +4679,23 @@ impl App {
     }
 
     pub fn quick_file_hits(&self, query: &str) -> Vec<FileSearchHit> {
+        let cache_key = (
+            query.to_owned(),
+            self.diffs.len(),
+            self.repo_files_cache.as_ref().map_or(0, Vec::len),
+            self.transient_paths.len(),
+        );
+        if let Some(cached) = self
+            .quick_search_cache
+            .borrow()
+            .file_key
+            .as_ref()
+            .filter(|k| **k == cache_key)
+        {
+            let _ = cached;
+            return self.quick_search_cache.borrow().file_hits.clone();
+        }
+
         use std::cmp::Reverse;
 
         // Stable ties follow traversal order. Only materialize the best hits.
@@ -4671,7 +4734,10 @@ impl App {
             if self.transient_paths.contains(&diff.path) {
                 continue;
             }
-            if let Some(score) = fuzzy_score(&diff.path.to_ascii_lowercase(), &q) {
+            hay.clear();
+            hay.push_str(&diff.path);
+            hay.make_ascii_lowercase();
+            if let Some(score) = fuzzy_score(&hay, &q) {
                 offer(score + 200, Hit::File(file_idx));
             }
             if q.is_empty() && diff_paths.len() >= LIMIT {
@@ -4696,15 +4762,18 @@ impl App {
 
         if let Some(repo_files) = &self.repo_files_cache {
             for path in repo_files {
-                if !diff_paths.contains(path.as_str())
-                    && let Some(score) = fuzzy_score(&path.to_ascii_lowercase(), &q)
-                {
-                    offer(score, Hit::Repo(path));
+                if !diff_paths.contains(path.as_str()) {
+                    hay.clear();
+                    hay.push_str(path);
+                    hay.make_ascii_lowercase();
+                    if let Some(score) = fuzzy_score(&hay, &q) {
+                        offer(score, Hit::Repo(path));
+                    }
                 }
             }
         }
 
-        best.into_values().map(|hit| match hit {
+        let hits: Vec<FileSearchHit> = best.into_values().map(|hit| match hit {
             Hit::File(file_idx) => {
                 let diff = &self.diffs[file_idx];
                 FileSearchHit::ChangedFile {
@@ -4726,10 +4795,49 @@ impl App {
                 }
             }
             Hit::Repo(path) => FileSearchHit::RepoFile { path: path.to_string() },
-        }).collect()
+        }).collect();
+
+        let mut cache = self.quick_search_cache.borrow_mut();
+        cache.file_key = Some(cache_key);
+        cache.file_hits = hits.clone();
+        hits
     }
 
     pub fn content_search_matches(
+        &self,
+        qs: &QuickSearchState,
+    ) -> Vec<ContentMatch> {
+        let needle = qs.query.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let cache_key = (
+            qs.mode,
+            qs.query.to_string(),
+            qs.case_sensitive,
+            qs.changed_only,
+            self.active_file_idx,
+            self.diffs.len(),
+            self.transient_paths.len(),
+        );
+        if self
+            .quick_search_cache
+            .borrow()
+            .content_key
+            .as_ref()
+            .is_some_and(|k| *k == cache_key)
+        {
+            return self.quick_search_cache.borrow().content_hits.clone();
+        }
+
+        let out = self.compute_content_search_matches(qs);
+        let mut cache = self.quick_search_cache.borrow_mut();
+        cache.content_key = Some(cache_key);
+        cache.content_hits = out.clone();
+        out
+    }
+
+    fn compute_content_search_matches(
         &self,
         qs: &QuickSearchState,
     ) -> Vec<ContentMatch> {
@@ -7979,16 +8087,20 @@ impl App {
         self.preview = None;
         self.file_lines_cache.clear();
         self.file_highlights_cache.clear();
+        self.quick_search_cache.borrow_mut().clear();
         self.active_image_cache.borrow_mut().take();
         self.markdown_image_cache.borrow_mut().clear();
         self.transient_paths.clear();
 
-        // Preserve any open unchanged repo files across background refreshes.
-        for rel_path in prev_transient {
+        // Preserve open unchanged repo files across background refreshes (capped, reusing one batch
+        // reader and deferring Tree-sitter highlight builds until a file becomes active).
+        let review_files = vcs::ReviewFiles::for_state(&self.repo, &self.state);
+        for rel_path in prev_transient.into_iter().take(MAX_TRANSIENT_FILES) {
             if self.diffs.iter().any(|d| d.path == rel_path) {
                 continue;
             }
-            if let Ok(bytes) = vcs::read_review_file_bytes(&self.repo, &self.state, &rel_path)
+            if let Ok(bytes) = review_files
+                .bytes(&rel_path)
                 .or_else(|_| vcs::read_working_file_bytes(&self.repo, &rel_path))
             {
                 let (importance, _muted) = classify_file(&rel_path);
@@ -8012,11 +8124,6 @@ impl App {
                     });
                 } else if let Ok(content) = String::from_utf8(bytes) {
                     let symbols = extract_symbols(&rel_path, &content, &[]);
-                    let lines: Vec<String> = content.lines().map(str::to_string).collect();
-                    let highlights = FileHighlights::build(&rel_path, &content);
-                    self.file_lines_cache.insert(rel_path.clone(), lines);
-                    self.file_highlights_cache
-                        .insert(rel_path.clone(), highlights);
                     self.transient_paths.insert(rel_path.clone());
                     self.diffs.push(FileDiff {
                         path: rel_path,

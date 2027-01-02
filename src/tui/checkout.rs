@@ -60,28 +60,37 @@ fn destinations(repo: &RepoContext) -> Result<Vec<Destination>> {
         }
     }
 
-    let index = vcs::run_cmd_raw("git", &["ls-files", "--stage", "-z"], &repo.root)?;
-    for item in index
-        .split(|&b| b == 0)
-        .filter(|s| s.starts_with(b"160000 "))
+    if repo.root.join(".gitmodules").is_file()
+        && let Ok(raw) = vcs::run_cmd_raw(
+            "git",
+            &[
+                "config",
+                "--file",
+                ".gitmodules",
+                "--get-regexp",
+                r"^submodule\..*\.path$",
+            ],
+            &repo.root,
+        )
     {
-        let Ok(item) = std::str::from_utf8(item) else {
-            continue;
-        };
-        let Some((_, path)) = item.split_once('\t') else {
-            continue;
-        };
-        let Ok(root) = repo.root.join(path).canonicalize() else {
-            continue;
-        };
-        if root.starts_with(&repo.root)
-            && root.join(".git").exists()
-            && !choices.iter().any(|c| c.root == root)
-        {
-            choices.push(Destination {
-                root,
-                label: format!("Submodule · {path}"),
-            });
+        let out = String::from_utf8_lossy(&raw);
+        for line in out.lines() {
+            let Some((_, path)) = line.split_once(' ') else {
+                continue;
+            };
+            let path = path.trim();
+            let Ok(root) = repo.root.join(path).canonicalize() else {
+                continue;
+            };
+            if root.starts_with(&repo.root)
+                && root.join(".git").exists()
+                && !choices.iter().any(|c| c.root == root)
+            {
+                choices.push(Destination {
+                    root,
+                    label: format!("Submodule · {path}"),
+                });
+            }
         }
     }
     Ok(choices)

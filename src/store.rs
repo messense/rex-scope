@@ -733,17 +733,28 @@ fn collect_changed_positions(diff: &FileDiff) -> Vec<u32> {
 /// Updates each thread's `drift` against `diffs` and re-anchors `start_line`/`end_line`
 /// when `anchor.symbol_path` matches a moved symbol or `anchor.snippet` is found nearby.
 pub fn recompute_drift(state: &mut ReviewState, diffs: &[FileDiff]) {
-    for thread in &mut state.threads {
-        let matching_diff = diffs.iter().find(|d| {
-            d.path == thread.anchor.file || d.old_path.as_deref() == Some(thread.anchor.file.as_str())
-        });
+    if state.threads.is_empty() {
+        return;
+    }
+    let mut diff_by_path: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(diffs.len());
+    for (idx, d) in diffs.iter().enumerate() {
+        diff_by_path.insert(d.path.as_str(), idx);
+        if let Some(old) = d.old_path.as_deref() {
+            diff_by_path.entry(old).or_insert(idx);
+        }
+    }
+    let mut changed_positions_cache: std::collections::HashMap<usize, Vec<u32>> =
+        std::collections::HashMap::new();
 
-        let Some(diff) = matching_diff else {
+    for thread in &mut state.threads {
+        let Some(&diff_idx) = diff_by_path.get(thread.anchor.file.as_str()) else {
             if thread.drift != Some(LineDrift::AppliedLocally) {
                 thread.drift = Some(LineDrift::NoChange);
             }
             continue;
         };
+        let diff = &diffs[diff_idx];
 
         if let Some(ref anchor_sha) = thread.anchor.file_sha
             && !diff.file_sha.is_empty()
@@ -821,7 +832,9 @@ pub fn recompute_drift(state: &mut ReviewState, diffs: &[FileDiff]) {
         // 3. Classify drift based on proximity of changed lines to the (possibly re-anchored) range.
         let start = thread.anchor.start_line;
         let end = thread.anchor.end_line;
-        let changed_positions = collect_changed_positions(diff);
+        let changed_positions = changed_positions_cache
+            .entry(diff_idx)
+            .or_insert_with(|| collect_changed_positions(diff));
 
         let lines_overlap = changed_positions.iter().any(|&p| p >= start && p <= end);
         let changed_nearby = changed_positions.iter().any(|&p| {

@@ -41,12 +41,129 @@ pub(super) struct RepoSearch {
     error: Option<String>,
 }
 
+fn make_match(path: String, line_no: u32, line: &str, pos: usize, needle_len: usize) -> Match {
+    let before = line[..pos].trim_start();
+    let context = before
+        .char_indices()
+        .rev()
+        .nth(18)
+        .map_or_else(|| before.into(), |(i, _)| format!("…{}", &before[i..]));
+    Match {
+        path,
+        line: line_no,
+        context,
+        term: line[pos..pos + needle_len].chars().take(150).collect(),
+        tail: line[pos + needle_len..].chars().take(150).collect(),
+    }
+}
+
+fn search_git_grep(
+    repo: &RepoContext,
+    query: &str,
+    exact_case: bool,
+    cancelled: &AtomicBool,
+) -> Option<Vec<Match>> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    if repo.vcs != crate::model::VcsKind::Git {
+        return None;
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["grep", "-n", "-I", "--no-color", "-F", "--untracked", "-z"]);
+    if !exact_case {
+        cmd.arg("-i");
+    }
+    cmd.args(["--", query])
+        .current_dir(&repo.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let mut reader = BufReader::new(stdout);
+    let needle = if exact_case {
+        query.to_string()
+    } else {
+        query.to_ascii_lowercase()
+    };
+    let mut matches = Vec::new();
+    let mut raw_line = Vec::new();
+    let mut lower_buf = String::new();
+    let mut stopped_early = false;
+
+    loop {
+        if cancelled.load(Ordering::Relaxed) || matches.len() >= LIMIT {
+            stopped_early = true;
+            break;
+        }
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if raw_line.ends_with(b"\n") {
+            raw_line.pop();
+        }
+        if raw_line.ends_with(b"\r") {
+            raw_line.pop();
+        }
+        let Ok(record) = std::str::from_utf8(&raw_line) else {
+            continue;
+        };
+        let Some((path, rest)) = record.split_once('\0') else {
+            continue;
+        };
+        let Some((line_str, line_text)) = rest.split_once('\0') else {
+            continue;
+        };
+        let Ok(line_no) = line_str.parse::<u32>() else {
+            continue;
+        };
+        let pos = if exact_case {
+            line_text.find(&needle)
+        } else {
+            lower_buf.clear();
+            lower_buf.push_str(line_text);
+            lower_buf.make_ascii_lowercase();
+            lower_buf.find(&needle)
+        };
+        let Some(pos) = pos else {
+            continue;
+        };
+        matches.push(make_match(
+            path.to_owned(),
+            line_no,
+            line_text,
+            pos,
+            needle.len(),
+        ));
+    }
+
+    if stopped_early {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Some(matches);
+    }
+    let status = child.wait().ok()?;
+    // git grep returns 0 for matches found, 1 for no matches, >1 for error.
+    match status.code() {
+        Some(0 | 1) => Some(matches),
+        _ => None,
+    }
+}
+
 fn search(
     repo: RepoContext,
     query: String,
     exact_case: bool,
     cancelled: &AtomicBool,
 ) -> Result<Vec<Match>> {
+    if let Some(matches) = search_git_grep(&repo, &query, exact_case, cancelled) {
+        return Ok(matches);
+    }
+
     let mut matches = Vec::new();
     let needle = if exact_case {
         query
@@ -54,18 +171,24 @@ fn search(
         query.to_ascii_lowercase()
     };
     let root = repo.root.canonicalize()?;
+    let mut lower_buf = String::new();
     for path in vcs::list_worktree_files(&repo)? {
         if cancelled.load(Ordering::Relaxed) || matches.len() >= LIMIT {
             break;
+        }
+        if path.contains("..") {
+            continue;
         }
         let file = root.join(&path);
         let Ok(meta) = file.symlink_metadata() else {
             continue;
         };
-        if !meta.is_file()
-            || meta.len() > 8 * 1024 * 1024
-            || !file.canonicalize().is_ok_and(|p| p.starts_with(&root))
-        {
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            if !file.canonicalize().is_ok_and(|p| p.starts_with(&root) && p.is_file()) {
+                continue;
+            }
+        } else if !ft.is_file() || meta.len() > 8 * 1024 * 1024 {
             continue;
         }
         let Ok(content) = std::fs::read_to_string(file) else {
@@ -78,22 +201,19 @@ fn search(
             let pos = if exact_case {
                 line.find(&needle)
             } else {
-                line.to_ascii_lowercase().find(&needle)
+                lower_buf.clear();
+                lower_buf.push_str(line);
+                lower_buf.make_ascii_lowercase();
+                lower_buf.find(&needle)
             };
             let Some(pos) = pos else { continue };
-            let before = line[..pos].trim_start();
-            let context = before
-                .char_indices()
-                .rev()
-                .nth(18)
-                .map_or_else(|| before.into(), |(i, _)| format!("…{}", &before[i..]));
-            matches.push(Match {
-                path: path.clone(),
-                line: idx as u32 + 1,
-                context,
-                term: line[pos..pos + needle.len()].chars().take(150).collect(),
-                tail: line[pos + needle.len()..].chars().take(150).collect(),
-            });
+            matches.push(make_match(
+                path.clone(),
+                idx as u32 + 1,
+                line,
+                pos,
+                needle.len(),
+            ));
             if matches.len() >= LIMIT {
                 break;
             }
