@@ -68,6 +68,40 @@ impl<'a> ReviewFiles<'a> {
         })
     }
 
+    pub(crate) fn hash_and_read_if_small(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(String, Option<Vec<u8>>)> {
+        use sha2::{Digest, Sha256};
+
+        self.read(path, |input| {
+            let mut hash = Sha256::new();
+            let mut out = Vec::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut over_cap = false;
+            loop {
+                match input.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hash.update(&buf[..n]);
+                        if !over_cap {
+                            if out.len().saturating_add(n) > max_bytes {
+                                out = Vec::new();
+                                over_cap = true;
+                            } else {
+                                out.extend_from_slice(&buf[..n]);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok((hex::encode(hash.finalize()), (!over_cap).then_some(out)))
+        })
+    }
+
     pub(crate) fn text(&self, path: &str) -> Result<String> {
         Ok(String::from_utf8(self.bytes(path)?)?)
     }

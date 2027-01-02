@@ -4,30 +4,49 @@ use crate::model::{AgentNote, AnchorKind};
 #[derive(Default)]
 pub(super) struct Notes(HashMap<usize, (String, Vec<Line<'static>>)>);
 
-pub(super) trait AnchorRow {
-    fn matches_note(&self, file: &FileDiff, note: &AgentNote) -> bool;
+pub(super) struct NoteMatcher<'a> {
+    note: &'a AgentNote,
+    removed_symbol: bool,
+    pure_deletion_hunk: bool,
 }
 
-fn matches_line(file: &FileDiff, note: &AgentNote, old: Option<u32>, new: Option<u32>) -> bool {
-    let anchor = &note.anchor;
-    if let Some(id) = &anchor.symbol_path
-        && file.symbols.iter().any(|s| s.is_removed() && s.id == *id)
-    {
+impl<'a> NoteMatcher<'a> {
+    fn new(file: &FileDiff, note: &'a AgentNote) -> Self {
+        let anchor = &note.anchor;
+        let removed_symbol = anchor
+            .symbol_path
+            .as_deref()
+            .is_some_and(|id| file.symbols.iter().any(|s| s.is_removed() && s.id == id));
+        let pure_deletion_hunk = anchor.kind == AnchorKind::Lines
+            && file
+                .hunks
+                .iter()
+                .any(|h| h.hash == anchor.hunk_hash && h.new_count == 0);
+        Self {
+            note,
+            removed_symbol,
+            pure_deletion_hunk,
+        }
+    }
+}
+
+pub(super) trait AnchorRow {
+    fn matches_note(&self, file: &FileDiff, matcher: &NoteMatcher<'_>) -> bool;
+}
+
+fn matches_line(matcher: &NoteMatcher<'_>, old: Option<u32>, new: Option<u32>) -> bool {
+    let anchor = &matcher.note.anchor;
+    if matcher.removed_symbol {
         return old == Some(anchor.end_line);
     }
     anchor.kind == AnchorKind::Lines
         && (new == Some(anchor.end_line)
-            || (new.is_none()
-                && old == Some(anchor.end_line)
-                && file
-                    .hunks
-                    .iter()
-                    .any(|h| h.hash == anchor.hunk_hash && h.new_count == 0)))
+            || (matcher.pure_deletion_hunk && new.is_none() && old == Some(anchor.end_line)))
 }
 
 impl AnchorRow for SymbolTreeRow {
-    fn matches_note(&self, file: &FileDiff, note: &AgentNote) -> bool {
-        let anchor = &note.anchor;
+    fn matches_note(&self, file: &FileDiff, matcher: &NoteMatcher<'_>) -> bool {
+        let anchor = &matcher.note.anchor;
         match self {
             Self::SymbolHeader { sym_idx, expanded } => {
                 let sym = &file.symbols[*sym_idx];
@@ -36,15 +55,15 @@ impl AnchorRow for SymbolTreeRow {
             }
             Self::CodeLine {
                 new_line, old_line, ..
-            } => matches_line(file, note, *old_line, *new_line),
+            } => matches_line(matcher, *old_line, *new_line),
             _ => false,
         }
     }
 }
 
 impl AnchorRow for DiffRow {
-    fn matches_note(&self, file: &FileDiff, note: &AgentNote) -> bool {
-        let anchor = &note.anchor;
+    fn matches_note(&self, file: &FileDiff, matcher: &NoteMatcher<'_>) -> bool {
+        let anchor = &matcher.note.anchor;
         match self {
             Self::HunkHeader { hunk_idx, .. } => file
                 .hunks
@@ -52,19 +71,18 @@ impl AnchorRow for DiffRow {
                 .is_some_and(|h| h.hash == anchor.hunk_hash && anchor.kind == AnchorKind::Hunk),
             Self::Line {
                 new_line, old_line, ..
-            } => matches_line(file, note, *old_line, *new_line),
+            } => matches_line(matcher, *old_line, *new_line),
             _ => false,
         }
     }
 }
 
 impl AnchorRow for SplitRow {
-    fn matches_note(&self, file: &FileDiff, note: &AgentNote) -> bool {
+    fn matches_note(&self, file: &FileDiff, matcher: &NoteMatcher<'_>) -> bool {
         match self {
-            Self::Full(row) => row.matches_note(file, note),
+            Self::Full(row) => row.matches_note(file, matcher),
             Self::Pair { left, right } => matches_line(
-                file,
-                note,
+                matcher,
                 left.as_ref().and_then(|s| s.line_no),
                 right.as_ref().and_then(|s| s.line_no),
             ),
@@ -107,7 +125,8 @@ impl Notes {
                 }
                 0
             } else {
-                let Some(i) = rows.iter().position(|r| r.matches_note(file, note)) else {
+                let matcher = NoteMatcher::new(file, note);
+                let Some(i) = rows.iter().position(|r| r.matches_note(file, &matcher)) else {
                     continue;
                 };
                 i

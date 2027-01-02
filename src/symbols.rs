@@ -1,7 +1,7 @@
 use crate::languages::{LangKind, detect_lang, ts_language};
 use crate::model::{DiffHunk, DiffLineKind, FileImportance, SymbolChange, SymbolNode};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use tree_sitter::{Node, Parser};
@@ -237,6 +237,10 @@ struct OldLine<'a> {
 /// The file before the change, rebuilt by reversing the hunks on the new text.
 struct OldFile<'a> {
     lines: Vec<OldLine<'a>>,
+    next_surviving: Vec<u32>,
+    deleted_prefix: Vec<usize>,
+    alnum_total_prefix: Vec<usize>,
+    alnum_survived_prefix: Vec<usize>,
 }
 
 impl<'a> OldFile<'a> {
@@ -273,25 +277,68 @@ impl<'a> OldFile<'a> {
         while let Some(text) = new_lines.get(next as usize - 1) {
             keep(&mut lines, text, &mut next);
         }
-        Some(Self { lines })
+
+        let n = lines.len();
+        let mut next_surviving = vec![u32::MAX; n];
+        let mut following = u32::MAX;
+        for i in (0..n).rev() {
+            if let Some(line_no) = lines[i].new {
+                following = line_no;
+            }
+            next_surviving[i] = following;
+        }
+        let mut deleted_prefix = Vec::with_capacity(n + 1);
+        let mut alnum_total_prefix = Vec::with_capacity(n + 1);
+        let mut alnum_survived_prefix = Vec::with_capacity(n + 1);
+        deleted_prefix.push(0);
+        alnum_total_prefix.push(0);
+        alnum_survived_prefix.push(0);
+        let (mut del, mut alnum_tot, mut alnum_surv) = (0usize, 0usize, 0usize);
+        for l in &lines {
+            if l.new.is_none() {
+                del += 1;
+            }
+            if l.text.contains(char::is_alphanumeric) {
+                alnum_tot += 1;
+                if l.new.is_some() {
+                    alnum_surv += 1;
+                }
+            }
+            deleted_prefix.push(del);
+            alnum_total_prefix.push(alnum_tot);
+            alnum_survived_prefix.push(alnum_surv);
+        }
+
+        Some(Self {
+            lines,
+            next_surviving,
+            deleted_prefix,
+            alnum_total_prefix,
+            alnum_survived_prefix,
+        })
+    }
+
+    fn bounds(&self, sym: &RawSymbol) -> (usize, usize) {
+        let end = (sym.end_line as usize).min(self.lines.len());
+        let start = (sym.start_line as usize).saturating_sub(1).min(end);
+        (start, end)
     }
 
     fn span(&self, sym: &RawSymbol) -> &[OldLine<'a>] {
-        let end = (sym.end_line as usize).min(self.lines.len());
-        &self.lines[(sym.start_line as usize - 1).min(end)..end]
+        let (start, end) = self.bounds(sym);
+        &self.lines[start..end]
     }
 
     fn deleted_in(&self, sym: &RawSymbol) -> usize {
-        self.span(sym).iter().filter(|l| l.new.is_none()).count()
+        let (start, end) = self.bounds(sym);
+        self.deleted_prefix[end] - self.deleted_prefix[start]
     }
 
     /// The new lines added in place of `sym`'s first line, empty when that line survived.
     fn replaced_by(&self, sym: &RawSymbol) -> Range<u32> {
-        let rest = &self.lines[sym.start_line as usize - 1..];
-        match rest.first() {
-            Some(first) if first.new.is_none() => {
-                first.next_new..rest.iter().find_map(|l| l.new).unwrap_or(u32::MAX)
-            }
+        let idx = sym.start_line as usize - 1;
+        match self.lines.get(idx) {
+            Some(first) if first.new.is_none() => first.next_new..self.next_surviving[idx],
             _ => 0..0,
         }
     }
@@ -303,51 +350,90 @@ impl<'a> OldFile<'a> {
         current: &[RawSymbol],
         changes: &HunkIndex,
     ) -> Vec<RawSymbol> {
-        let text = self.lines.iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        let total_bytes: usize = self
+            .lines
+            .iter()
+            .map(|l| l.text.len())
+            .sum::<usize>()
+            .saturating_add(self.lines.len().saturating_sub(1));
+        if total_bytes > crate::highlight::MAX_HIGHLIGHT_FILE_BYTES {
+            return Vec::new();
+        }
+        let mut text = String::with_capacity(total_bytes);
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(line.text);
+        }
         let mut old = parse_symbols(path, &text).unwrap_or_default();
         let first_line = |sym: &RawSymbol| self.span(sym).first().and_then(|l| l.new);
 
         // Symbols whose first line survived are still there. IDs can repeat, so pair those first.
-        let starts: HashSet<_> = current.iter().map(|s| (s.start_line, s.id.as_str())).collect();
-        let kept: HashSet<_> = old
-            .iter()
-            .filter_map(|s| Some((first_line(s)?, s.id.clone())))
-            .filter(|(line, id)| starts.contains(&(*line, id.as_str())))
-            .collect();
+        let mut starts: HashMap<u32, HashSet<&str>> = HashMap::new();
+        for sym in current {
+            starts.entry(sym.start_line).or_default().insert(sym.id.as_str());
+        }
+        let mut kept: HashMap<u32, HashSet<&str>> = HashMap::new();
+        for sym in &old {
+            if let Some(line) = first_line(sym)
+                && let Some(id) = starts.get(&line).and_then(|ids| ids.get(sym.id.as_str())).copied()
+            {
+                kept.entry(line).or_default().insert(id);
+            }
+        }
+        let is_kept = |line: u32, id: &str| kept.get(&line).is_some_and(|ids| ids.contains(id));
+
         // The other same-named symbols can each stand in for one old symbol. An added one does not
         // show the deletion, so it only counts where it replaced the old lines in place.
-        let mut rewritten: HashMap<&str, Vec<(u32, bool)>> = HashMap::new();
+        #[derive(Default)]
+        struct RewrittenBucket {
+            non_added: usize,
+            added: BTreeMap<u32, usize>,
+        }
+        let mut rewritten: HashMap<&str, RewrittenBucket> = HashMap::new();
         for sym in current {
-            if !kept.contains(&(sym.start_line, sym.id.clone())) {
+            if !is_kept(sym.start_line, &sym.id) {
                 let (added, deleted) = changes.overlap(sym.start_line, sym.end_line);
                 let is_added = changes.classify(sym, added, deleted) == SymbolChange::Added;
-                rewritten.entry(&sym.id).or_default().push((sym.start_line, is_added));
+                let bucket = rewritten.entry(&sym.id).or_default();
+                if is_added {
+                    *bucket.added.entry(sym.start_line).or_insert(0) += 1;
+                } else {
+                    bucket.non_added += 1;
+                }
             }
         }
 
         old.retain(|sym| {
             if self.deleted_in(sym) == 0
-                || first_line(sym).is_some_and(|line| kept.contains(&(line, sym.id.clone())))
+                || first_line(sym).is_some_and(|line| is_kept(line, &sym.id))
             {
                 return false;
             }
             let replacement = self.replaced_by(sym);
-            if let Some(candidates) = rewritten.get_mut(sym.id.as_str())
-                && let Some(i) = candidates
-                    .iter()
-                    .position(|(start, is_added)| !is_added || replacement.contains(start))
-            {
-                candidates.remove(i);
-                return false;
-            }
-            // A rename keeps most of the body.
-            let (mut survived, mut total) = (0, 0);
-            for line in self.span(sym).iter().skip(1) {
-                if line.text.contains(char::is_alphanumeric) {
-                    total += 1;
-                    survived += usize::from(line.new.is_some());
+            if let Some(bucket) = rewritten.get_mut(sym.id.as_str()) {
+                if !replacement.is_empty()
+                    && let Some((&line, _)) = bucket.added.range(replacement).next()
+                {
+                    if let Some(count) = bucket.added.get_mut(&line) {
+                        *count -= 1;
+                        if *count == 0 {
+                            bucket.added.remove(&line);
+                        }
+                    }
+                    return false;
+                }
+                if bucket.non_added > 0 {
+                    bucket.non_added -= 1;
+                    return false;
                 }
             }
+            // A rename keeps most of the body.
+            let (start, end) = self.bounds(sym);
+            let body_start = (start + 1).min(end);
+            let total = self.alnum_total_prefix[end] - self.alnum_total_prefix[body_start];
+            let survived = self.alnum_survived_prefix[end] - self.alnum_survived_prefix[body_start];
             survived * 2 <= total
         });
         old

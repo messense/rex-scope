@@ -877,10 +877,15 @@ fn enrich_diff(
         source.resolve_hash(diff);
         return;
     } else {
-        let Ok(bytes) = source.bytes(&diff.path) else {
+        let Ok((sha, maybe_bytes)) =
+            source.hash_and_read_if_small(&diff.path, crate::highlight::MAX_HIGHLIGHT_FILE_BYTES)
+        else {
             return;
         };
-        diff.file_sha = sha256_bytes(&bytes);
+        diff.file_sha = sha;
+        let Some(bytes) = maybe_bytes else {
+            return;
+        };
         let Ok(text) = String::from_utf8(bytes) else {
             return;
         };
@@ -961,7 +966,11 @@ pub(crate) fn snapshot_revision(repo: &RepoContext, snap: &str) -> String {
 pub(crate) fn read_revision(repo: &RepoContext, rev: &str, path: &str) -> Result<Vec<u8>> {
     match repo.vcs {
         VcsKind::Git => run_cmd_raw("git", &["cat-file", "blob", &format!("{rev}:{path}")], &repo.root),
-        VcsKind::Jj => run_cmd_raw("jj", &["file", "show", "-r", rev, "--", path], &repo.root),
+        VcsKind::Jj => run_cmd_raw(
+            "jj",
+            &["--ignore-working-copy", "file", "show", "-r", rev, "--", path],
+            &repo.root,
+        ),
     }
 }
 
