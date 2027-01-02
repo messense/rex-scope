@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/messense/rex-scope"
 
 [features]
-default = ["extra-languages", "kitty-images"]
+default = ["extra-languages", "kitty-images", "svg-preview"]
 kitty-images = ["dep:image"]
 svg-preview = ["kitty-images", "dep:resvg"]
 extra-languages = [
