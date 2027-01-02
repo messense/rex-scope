@@ -1496,6 +1496,15 @@ impl KittySession {
         Ok(())
     }
 
+    pub fn is_slot_live(&self, slot: ImageSlotId) -> bool {
+        let inner = self.inner.borrow();
+        inner.supported
+            && inner
+                .entries
+                .values()
+                .any(|e| e.slot == slot && e.uploaded)
+    }
+
     pub fn cached_slot_count(&self) -> usize {
         self.inner.borrow().entries.len()
     }

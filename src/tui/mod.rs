@@ -770,6 +770,7 @@ pub(crate) enum ResolvedMarkdownImage {
         rel_path: String,
         dims: Option<(u32, u32)>,
         byte_len: usize,
+        kitty_renderable: bool,
         placement: Option<crate::kitty::PreparedPlacement>,
     },
 }
@@ -2039,6 +2040,11 @@ impl App {
             let byte_len = entry.byte_len;
             let format = entry.format;
             let hash = entry.hash;
+            let kitty_renderable = entry.bytes.is_some()
+                && ((format.is_some_and(crate::kitty::ImageFormat::is_raster)
+                    && cfg!(feature = "kitty-images"))
+                    || (format == Some(crate::kitty::ImageFormat::Svg)
+                        && crate::kitty::svg_preview_compiled()));
             let mut placement = None;
 
             if allow_kitty
@@ -2094,6 +2100,7 @@ impl App {
                     .map(|p| (p.source_width, p.source_height))
                     .or(dims),
                 byte_len,
+                kitty_renderable,
                 placement,
             };
         }

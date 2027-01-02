@@ -2,7 +2,7 @@ use super::*;
 use crate::languages::{LangKind, detect_lang};
 use ratatui::Frame;
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, ListItem};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ struct Layout {
     width: u16,
     kitty_state: (bool, crate::kitty::CellPixelSize, u64),
     lines: Vec<Line<'static>>,
+    deferred_graphics: Vec<render::DeferredMarkdownGraphic>,
     // Each entry is the first visual row for the corresponding source line.
     starts: Vec<usize>,
     links: Vec<(usize, Range<u16>, Arc<str>)>,
@@ -150,12 +151,14 @@ impl Preview {
             layout.width = body.width;
             layout.kitty_state = kitty_state;
             layout.starts.clear();
+            let deferred = RefCell::new(Vec::new());
             let md_ctx = render::MarkdownRenderContext {
                 app,
                 base_doc_path: Some(&self.path),
                 max_image_rows: 14,
                 allow_kitty_graphics: app.kitty.is_supported(),
                 allow_svg_fences: true,
+                deferred: Some(&deferred),
             };
             layout.lines = render::markdown_rows_with_context(
                 source.iter().map(String::as_str),
@@ -165,6 +168,7 @@ impl Preview {
                 Some(&md_ctx),
                 |row| layout.starts.push(row),
             );
+            layout.deferred_graphics = deferred.into_inner();
             layout.selected = layout
                 .starts
                 .get(line.saturating_sub(1) as usize)
@@ -183,6 +187,60 @@ impl Preview {
             .border_style(Style::default().fg(t.border_active));
         frame.render_widget(block, area);
         let start = layout.start();
+        let visible_end = start.saturating_add(inline.visible_rows());
+
+        // Stage Kitty placements lazily only for graphics intersecting the visible viewport so
+        // documents with >16 images never thrash the Kitty LRU or rasterize off-screen assets.
+        if app.kitty.is_supported() && !layout.deferred_graphics.is_empty() {
+            let Layout {
+                lines,
+                deferred_graphics,
+                ..
+            } = &mut *layout;
+            for g in deferred_graphics.iter_mut() {
+                if g.row_start + g.placeholder_rows <= start || g.row_start >= visible_end {
+                    continue;
+                }
+                if g.uploaded_slot
+                    .is_some_and(|slot| app.kitty.is_slot_live(slot))
+                {
+                    continue;
+                }
+                let placement = match &g.kind {
+                    render::DeferredGraphicKind::LocalImage { target } => {
+                        match app.resolve_markdown_image(
+                            Some(&self.path),
+                            target,
+                            g.max_cols,
+                            g.max_rows,
+                            true,
+                        ) {
+                            ResolvedMarkdownImage::Loaded { placement, .. } => placement,
+                            _ => None,
+                        }
+                    }
+                    render::DeferredGraphicKind::SvgFence { source } => {
+                        app.prepare_markdown_svg_fence(source, g.max_cols, g.max_rows)
+                    }
+                };
+                if let Some(placement) = placement {
+                    let placeholders = placement.placeholder_lines();
+                    for offset in 0..g.placeholder_rows {
+                        if let Some(slot_line) = lines.get_mut(g.row_start + offset) {
+                            if let Some(pl) = placeholders.get(offset) {
+                                let mut spans = Vec::with_capacity(pl.spans.len() + 1);
+                                spans.push(Span::raw("  "));
+                                spans.extend(pl.spans.iter().cloned());
+                                *slot_line = Line::from(spans);
+                            } else {
+                                *slot_line = Line::default();
+                            }
+                        }
+                    }
+                    g.uploaded_slot = Some(placement.slot);
+                }
+            }
+        }
         let mut rows = Vec::new();
         for (i, line) in layout
             .lines

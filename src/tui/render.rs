@@ -1256,12 +1256,27 @@ fn wrap_styled_spans(
     lines.into_iter().map(Line::from).collect()
 }
 
+pub(super) enum DeferredGraphicKind {
+    LocalImage { target: String },
+    SvgFence { source: String },
+}
+
+pub(super) struct DeferredMarkdownGraphic {
+    pub(super) row_start: usize,
+    pub(super) max_cols: u16,
+    pub(super) max_rows: u16,
+    pub(super) placeholder_rows: usize,
+    pub(super) kind: DeferredGraphicKind,
+    pub(super) uploaded_slot: Option<crate::kitty::ImageSlotId>,
+}
+
 pub(super) struct MarkdownRenderContext<'a> {
     pub(super) app: &'a App,
     pub(super) base_doc_path: Option<&'a str>,
     pub(super) max_image_rows: u16,
     pub(super) allow_kitty_graphics: bool,
     pub(super) allow_svg_fences: bool,
+    pub(super) deferred: Option<&'a std::cell::RefCell<Vec<DeferredMarkdownGraphic>>>,
 }
 
 /// Renders multi-line Markdown (headings, bold/italic, inline code, links, lists, blockquotes,
@@ -1306,12 +1321,13 @@ fn render_standalone_local_image(
 ) {
     let max_cols = (total_w as u16).saturating_sub(4).max(1);
     let max_rows = ctx.max_image_rows.max(1);
+    let defer_upload = ctx.deferred.is_some();
     let resolved = ctx.app.resolve_markdown_image(
         ctx.base_doc_path,
         img.target,
         max_cols,
         max_rows,
-        ctx.allow_kitty_graphics,
+        ctx.allow_kitty_graphics && !defer_upload,
     );
     match resolved {
         super::ResolvedMarkdownImage::OutsideRepo => {
@@ -1340,6 +1356,7 @@ fn render_standalone_local_image(
             rel_path,
             dims,
             byte_len,
+            kitty_renderable,
             placement,
         } => {
             let label = image_display_label(img.alt, &rel_path);
@@ -1361,6 +1378,39 @@ fn render_standalone_local_image(
                     spans.extend(line.spans);
                     out.push(Line::from(spans));
                 }
+            } else if let Some(deferred) = ctx.deferred
+                && ctx.allow_kitty_graphics
+                && ctx.app.kitty.is_supported()
+                && kitty_renderable
+                && let Some((w, h)) = dims
+            {
+                let (_, rows) = crate::kitty::fit_image_cells(
+                    w,
+                    h,
+                    max_cols,
+                    max_rows,
+                    ctx.app.kitty.cell_pixel_size(),
+                );
+                let placeholder_rows = usize::from(rows.max(1));
+                let caption = truncate_ellipsis(&format!(" ▪ Image: {label} ({w}×{h})"), total_w);
+                out.push(Line::from(Span::styled(
+                    caption,
+                    Style::default().fg(t.text_dim),
+                )));
+                let row_start = out.len();
+                for _ in 0..placeholder_rows {
+                    out.push(Line::default());
+                }
+                deferred.borrow_mut().push(DeferredMarkdownGraphic {
+                    row_start,
+                    max_cols,
+                    max_rows,
+                    placeholder_rows,
+                    kind: DeferredGraphicKind::LocalImage {
+                        target: img.target.to_owned(),
+                    },
+                    uploaded_slot: None,
+                });
             } else {
                 let size_str = crate::kitty::format_byte_size(byte_len);
                 let fallback = match dims {
@@ -1429,7 +1479,38 @@ pub(super) fn markdown_rows_with_context<'a>(
                 if let (Some(svg_src), Some(c)) = (svg_fence_buf.take(), ctx) {
                     let max_cols = (total_w as u16).saturating_sub(4).max(1);
                     let max_rows = c.max_image_rows.max(1);
-                    if let Some(placement) =
+                    if let Some(deferred) = c.deferred {
+                        if let Some((w, h)) = crate::kitty::probe_svg_dimensions(svg_src.as_bytes()) {
+                            let (_, rows) = crate::kitty::fit_image_cells(
+                                w,
+                                h,
+                                max_cols,
+                                max_rows,
+                                c.app.kitty.cell_pixel_size(),
+                            );
+                            let placeholder_rows = usize::from(rows.max(1));
+                            let caption = truncate_ellipsis(
+                                &format!("  ▪ SVG preview ({w}×{h})"),
+                                total_w,
+                            );
+                            out.push(Line::from(Span::styled(
+                                caption,
+                                Style::default().fg(t.text_dim),
+                            )));
+                            let row_start = out.len();
+                            for _ in 0..placeholder_rows {
+                                out.push(Line::default());
+                            }
+                            deferred.borrow_mut().push(DeferredMarkdownGraphic {
+                                row_start,
+                                max_cols,
+                                max_rows,
+                                placeholder_rows,
+                                kind: DeferredGraphicKind::SvgFence { source: svg_src },
+                                uploaded_slot: None,
+                            });
+                        }
+                    } else if let Some(placement) =
                         c.app
                             .prepare_markdown_svg_fence(&svg_src, max_cols, max_rows)
                     {
@@ -1606,6 +1687,7 @@ fn build_expanded_brief_lines(
         max_image_rows: 8,
         allow_kitty_graphics: app.kitty.is_supported(),
         allow_svg_fences: true,
+        deferred: None,
     };
     let mut lines = markdown_rows_with_context(
         brief.summary.lines(),
