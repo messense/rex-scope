@@ -604,11 +604,17 @@ fn collect_rust(
     out: &mut Vec<RawSymbol>,
 ) {
     let mut cursor = node.walk();
+    let mut pending_attr_start: Option<u32> = None;
     for child in node.children(&mut cursor) {
-        let start_line = child.start_position().row as u32 + 1;
+        let decl_line = child.start_position().row as u32 + 1;
         let end_line = child.end_position().row as u32 + 1;
         match child.kind() {
+            "attribute_item" => {
+                pending_attr_start.get_or_insert(decl_line);
+            }
+            "line_comment" | "block_comment" => {}
             "struct_item" | "enum_item" | "trait_item" | "type_item" => {
+                let start_line = pending_attr_start.take().unwrap_or(decl_line);
                 let kind = match child.kind() {
                     "struct_item" => "struct",
                     "enum_item" => "enum",
@@ -623,7 +629,7 @@ fn collect_rust(
                         id: id.clone(),
                         kind: kind.to_string(),
                         name,
-                        signature: line_signature(lines, start_line),
+                        signature: line_signature(lines, decl_line),
                         start_line,
                         end_line,
                         depth,
@@ -636,6 +642,7 @@ fn collect_rust(
                 }
             }
             "impl_item" => {
+                let start_line = pending_attr_start.take().unwrap_or(decl_line);
                 let ty_name = child
                     .child_by_field_name("type")
                     .map(|n| node_text(n, src))
@@ -651,7 +658,7 @@ fn collect_rust(
                     id: id.clone(),
                     kind: "impl".to_string(),
                     name,
-                    signature: line_signature(lines, start_line),
+                    signature: line_signature(lines, decl_line),
                     start_line,
                     end_line,
                     depth,
@@ -661,6 +668,7 @@ fn collect_rust(
                 }
             }
             "function_item" | "function_signature_item" => {
+                let start_line = pending_attr_start.take().unwrap_or(decl_line);
                 if let Some(name_node) = child.child_by_field_name("name") {
                     let name = node_text(name_node, src).to_string();
                     let id = qualified_id(parent, &name);
@@ -668,7 +676,7 @@ fn collect_rust(
                         id,
                         kind: "fn".to_string(),
                         name,
-                        signature: line_signature(lines, start_line),
+                        signature: line_signature(lines, decl_line),
                         start_line,
                         end_line,
                         depth,
@@ -676,6 +684,7 @@ fn collect_rust(
                 }
             }
             "mod_item" => {
+                let start_line = pending_attr_start.take().unwrap_or(decl_line);
                 if let Some(name_node) = child.child_by_field_name("name") {
                     let name = node_text(name_node, src).to_string();
                     let id = qualified_id(parent, &name);
@@ -683,7 +692,7 @@ fn collect_rust(
                         id: id.clone(),
                         kind: "mod".to_string(),
                         name,
-                        signature: line_signature(lines, start_line),
+                        signature: line_signature(lines, decl_line),
                         start_line,
                         end_line,
                         depth,
@@ -693,7 +702,9 @@ fn collect_rust(
                     }
                 }
             }
-            _ => {}
+            _ => {
+                pending_attr_start = None;
+            }
         }
     }
 }
@@ -1499,6 +1510,73 @@ mod inner {
 
         let long_line_json = format!("{{\"blob\":\"{}\"}}", "x".repeat(20_000));
         assert!(extract_symbols("data/minified.json", &long_line_json, &[]).is_empty());
+    }
+
+    #[test]
+    fn rust_outer_attributes_attach_to_items_and_keep_declaration_signature() {
+        let src = r#"#![allow(dead_code)]
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+/// Status of a file in the diff.
+pub enum FileStatus {
+    Added,
+    Modified,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn checks_status() {}
+}
+"#;
+        let hunks = vec![make_hunk(
+            6,
+            3,
+            vec![
+                DiffLine {
+                    kind: DiffLineKind::Delete,
+                    old_line: Some(6),
+                    new_line: None,
+                    text: "#[derive(Debug, Clone, Copy, PartialEq, Eq)]".into(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Add,
+                    old_line: None,
+                    new_line: Some(6),
+                    text: "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]".into(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Context,
+                    old_line: Some(7),
+                    new_line: Some(7),
+                    text: "#[serde(rename_all = \"snake_case\")]".into(),
+                },
+            ],
+        )];
+
+        let syms = extract_symbols("src/model.rs", src, &hunks);
+        assert_eq!(syms.len(), 3, "unexpected symbols: {syms:?}");
+
+        assert_eq!(syms[0].id, "FileStatus");
+        assert_eq!(syms[0].start_line, 6);
+        assert_eq!(syms[0].end_line, 12);
+        assert_eq!(syms[0].signature, "pub enum FileStatus");
+        assert_eq!(syms[0].change, SymbolChange::Changed);
+        assert_eq!((syms[0].added, syms[0].deleted), (1, 1));
+
+        assert_eq!(syms[1].id, "tests");
+        assert_eq!(syms[1].start_line, 14);
+        assert_eq!(syms[1].signature, "mod tests");
+        assert_eq!(syms[1].change, SymbolChange::Unchanged);
+
+        assert_eq!(syms[2].id, "tests::checks_status");
+        assert_eq!(syms[2].start_line, 16);
+        assert_eq!(syms[2].signature, "fn checks_status() {}");
+        assert_eq!(syms[2].change, SymbolChange::Unchanged);
     }
 
     #[cfg(feature = "extra-languages")]

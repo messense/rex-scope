@@ -1877,7 +1877,7 @@ deleted file mode 100644
             ),
             ("edited", format!("{a}\n{b}"), format!("{a}\n{}", b.replace("b_2", "other")), vec![("b", changed, 7)]),
             // The remaining `d` keeps its ID, so the deleted one needs another.
-            ("first of two", format!("{}\n{}", dup(1), dup(2)), dup(2), vec![("d#2", removed, 2)]),
+            ("first of two", format!("{}\n{}", dup(1), dup(2)), dup(2), vec![("d#2", removed, 1)]),
             // The deletion is in another hunk than the added copy.
             (
                 "moved",

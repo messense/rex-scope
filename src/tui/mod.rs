@@ -1281,6 +1281,7 @@ impl App {
         }
 
         let has_symbols = self.active_file().is_some_and(|f| !f.symbols.is_empty());
+        let prefers_symbol_tree = self.active_file().is_some_and(file_prefers_symbol_tree);
 
         if let Some(sym_arg) = target_symbol
             && let Some(file) = self.active_file()
@@ -1294,10 +1295,13 @@ impl App {
             return;
         }
 
-        if has_symbols {
+        if prefers_symbol_tree {
             self.view_mode = ViewMode::SymbolTree;
             self.select_first_changed_symbol();
         } else {
+            if has_symbols {
+                self.select_first_changed_symbol();
+            }
             self.view_mode = ViewMode::FullFileDiff;
         }
 
@@ -1439,6 +1443,15 @@ impl App {
         self.active_file().is_some_and(|f| !f.symbols.is_empty())
             && self.active_binary_image_meta().is_none()
     }
+}
+
+fn file_prefers_symbol_tree(file: &FileDiff) -> bool {
+    file.symbols
+        .iter()
+        .any(|s| s.change != SymbolChange::Unchanged)
+}
+
+impl App {
 
     pub fn refresh_linked_agent_label(&mut self) {
         let Some(agent_id) = self.state.rex.agent_block_id.clone() else {
@@ -7277,14 +7290,19 @@ impl App {
         self.ensure_active_file_cached();
 
         let has_symbols = self.active_file().is_some_and(|f| !f.symbols.is_empty());
-        if has_symbols {
+        let prefers_symbol_tree = self.active_file().is_some_and(file_prefers_symbol_tree);
+        if prefers_symbol_tree {
             self.select_first_changed_symbol();
             if self.view_mode == ViewMode::SymbolDiff {
                 self.view_mode = ViewMode::SymbolTree;
             }
         } else {
-            self.symbol_index = 0;
-            self.symbol_row_cursor = 0;
+            if has_symbols {
+                self.select_first_changed_symbol();
+            } else {
+                self.symbol_index = 0;
+                self.symbol_row_cursor = 0;
+            }
             self.view_mode = ViewMode::FullFileDiff;
         }
         self.restore_position();
@@ -8651,6 +8669,11 @@ impl App {
             }
         } else {
             if !same_active_file_content {
+                if self.view_mode == ViewMode::SymbolTree
+                    && !self.active_file().is_some_and(file_prefers_symbol_tree)
+                {
+                    self.view_mode = ViewMode::FullFileDiff;
+                }
                 if let Some(ref sym_id) = prev_symbol_id
                     && let Some(new_idx) = self
                         .active_file()

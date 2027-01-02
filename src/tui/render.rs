@@ -13486,4 +13486,91 @@ EOF\n",
             "second frame after poll_graphics should show rasterized SVG comparison:\n{frame2}"
         );
     }
+
+    #[test]
+    fn rust_attribute_diff_tracks_symbol_and_zero_changed_symbol_files_open_in_full_diff() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/imports.rs"),
+            "use std::fmt;\n\npub struct ReviewId(pub String);\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/model.rs"),
+            "pub struct ReviewId(pub String);\n\n#[derive(Debug, Clone, Copy)]\npub enum FileStatus {\n    Modified,\n}\n",
+        )
+        .unwrap();
+        git_commit_all(root, "initial");
+
+        fs::write(
+            root.join("src/imports.rs"),
+            "use std::fmt;\nuse std::path::PathBuf;\n\npub struct ReviewId(pub String);\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/model.rs"),
+            "pub struct ReviewId(pub String);\n\n#[derive(Debug, Clone, Copy, Hash)]\npub enum FileStatus {\n    Modified,\n}\n",
+        )
+        .unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+
+        let imports_idx = diffs.iter().position(|d| d.path == "src/imports.rs").unwrap();
+        let model_idx = diffs.iter().position(|d| d.path == "src/model.rs").unwrap();
+        assert!(diffs[imports_idx]
+            .symbols
+            .iter()
+            .all(|s| s.change == SymbolChange::Unchanged));
+
+        // 1. Launching directly on a file with hunks outside any symbol opens FullFileDiff.
+        let mut app = App::new(
+            repo,
+            store,
+            state,
+            diffs,
+            None,
+            120,
+            &LaunchOptions {
+                file: Some("src/imports.rs".into()),
+                ..LaunchOptions::default()
+            },
+        );
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        assert!(app.active_file_has_symbols());
+        let imports_screen = render_to_string(&app, 120, 28);
+        assert!(
+            imports_screen.contains("use std::path::PathBuf;"),
+            "expected import hunk in FullFileDiff:\n{imports_screen}"
+        );
+        assert!(
+            !imports_screen.contains("No diff hunks overlap"),
+            "must not land on an empty symbol preview:\n{imports_screen}"
+        );
+
+        // 2. Switching to src/model.rs where only #[derive] changed marks FileStatus as changed.
+        app.select_file_by_idx(model_idx);
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.view_mode, ViewMode::SymbolTree);
+        assert_eq!(
+            app.active_symbol().map(|s| s.id.as_str()),
+            Some("FileStatus")
+        );
+        let model_screen = render_to_string(&app, 120, 28);
+        assert!(
+            model_screen.contains("Preview · FileStatus")
+                && model_screen.contains("#[derive(Debug, Clone, Copy, Hash)]"),
+            "expected FileStatus preview to include edited attribute:\n{model_screen}"
+        );
+
+        // 3. Switching back from SymbolTree to src/imports.rs falls back to FullFileDiff.
+        app.select_file_by_idx(imports_idx);
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+    }
 }
