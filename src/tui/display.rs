@@ -412,22 +412,22 @@ pub(super) fn select(
     text
 }
 
-fn digits(line: Option<u32>) -> usize {
-    line.unwrap_or_default()
+pub(super) fn line_num_width(max_line: u32) -> usize {
+    max_line
         .checked_ilog10()
         .map_or(4, |n| (n as usize + 1).max(4))
 }
 
-pub(super) fn unified_gutter(width: usize, old: Option<u32>, new: Option<u32>) -> usize {
+pub(super) fn unified_gutter(width: usize, old_w: usize, new_w: usize) -> usize {
     if width < 72 {
-        digits(new.or(old)) + 4
+        old_w.max(new_w) + 4
     } else {
-        digits(old) + digits(new) + 7
+        old_w + new_w + 7
     }
 }
 
-pub(super) fn split_gutter(line: Option<u32>) -> usize {
-    digits(line) + 4
+pub(super) fn split_gutter(ln_w: usize) -> usize {
+    ln_w + 4
 }
 
 pub(super) fn continuation_indent(width: usize) -> usize {

@@ -10,7 +10,7 @@ mod footer;
 mod header;
 mod help;
 
-use super::display::{CodeRow, split_gutter, unified_gutter, wrap_spans};
+use super::display::{CodeRow, line_num_width, split_gutter, unified_gutter, wrap_spans};
 use crate::highlight::{self, StyledSpan, TokenKind};
 use crate::lsp::{HoverInfo, LspLocation};
 use crate::model::{
@@ -496,6 +496,39 @@ fn draw_file_rail(
     let scroll = keep_visible(&app.display.rail_top, app.rail_index, entries.len(), visible_height);
     let total_w = inner.width as usize;
 
+    // Align diff-stat and thread-badge columns across visible rail rows.
+    let (mut rail_added_w, mut rail_deleted_w, mut rail_thread_w) = (0usize, 0usize, 0usize);
+    for entry in entries.iter().skip(scroll).take(visible_height) {
+        match entry {
+            RailEntry::MutedHeader(_) => {}
+            RailEntry::Folder { added, deleted, .. } => {
+                if *added > 0 {
+                    rail_added_w = rail_added_w.max(decimal_digits(*added) + 1);
+                }
+                if *deleted > 0 {
+                    rail_deleted_w = rail_deleted_w.max(decimal_digits(*deleted) + 1);
+                }
+            }
+            RailEntry::File { file_idx, .. } => {
+                let file = &app.diffs[*file_idx];
+                if file.added > 0 {
+                    rail_added_w = rail_added_w.max(decimal_digits(file.added) + 1);
+                }
+                if file.deleted > 0 {
+                    rail_deleted_w = rail_deleted_w.max(decimal_digits(file.deleted) + 1);
+                }
+                let open_t = app
+                    .threads_for_file(&file.path)
+                    .into_iter()
+                    .filter(|tr| tr.status != ThreadStatus::Resolved)
+                    .count();
+                if open_t > 0 {
+                    rail_thread_w = rail_thread_w.max(decimal_digits(open_t) + 3);
+                }
+            }
+        }
+    }
+
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(entries.len()));
 
     for (vis_idx, (entry_idx, entry)) in entries
@@ -554,11 +587,17 @@ fn draw_file_rail(
                 };
 
                 let mut stat_parts: Vec<(String, Style)> = Vec::new();
-                if *added > 0 {
-                    stat_parts.push((format!("+{added}"), Style::default().fg(t.added_fg)));
-                }
-                if *deleted > 0 {
-                    stat_parts.push((format!("-{deleted}"), Style::default().fg(t.deleted_fg)));
+                if *added > 0 || *deleted > 0 {
+                    push_aligned_rail_counts(
+                        &mut stat_parts,
+                        t,
+                        *added,
+                        *deleted,
+                        rail_added_w,
+                        rail_deleted_w,
+                        0,
+                        rail_thread_w,
+                    );
                 }
 
                 let prefix_spans = vec![
@@ -619,21 +658,20 @@ fn draw_file_rail(
                 if is_transient {
                     stat_parts.push(("[repo]".to_string(), Style::default().fg(t.text_dim)));
                 }
-                if file.added > 0 {
+                if file.added > 0 || file.deleted > 0 {
+                    push_aligned_rail_counts(
+                        &mut stat_parts,
+                        t,
+                        file.added,
+                        file.deleted,
+                        rail_added_w,
+                        rail_deleted_w,
+                        open_t,
+                        rail_thread_w,
+                    );
+                } else if open_t > 0 {
                     stat_parts.push((
-                        format!("+{}", file.added),
-                        Style::default().fg(t.added_fg),
-                    ));
-                }
-                if file.deleted > 0 {
-                    stat_parts.push((
-                        format!("-{}", file.deleted),
-                        Style::default().fg(t.deleted_fg),
-                    ));
-                }
-                if open_t > 0 {
-                    stat_parts.push((
-                        format!("[{open_t}T]"),
+                        format!("{:>w$}", format!("[{open_t}T]"), w = rail_thread_w),
                         Style::default().fg(t.thread_fg),
                     ));
                 }
@@ -645,7 +683,16 @@ fn draw_file_rail(
                 if !stat_parts.is_empty()
                     && prefix_w + name.width() + stat_parts_width(&stat_parts) + 2 > total_w
                 {
-                    stat_parts.retain(|(label, _)| label.starts_with('['));
+                    stat_parts.clear();
+                    if is_transient {
+                        stat_parts.push(("[repo]".to_string(), Style::default().fg(t.text_dim)));
+                    }
+                    if open_t > 0 {
+                        stat_parts.push((
+                            format!("[{open_t}T]"),
+                            Style::default().fg(t.thread_fg),
+                        ));
+                    }
                     if !stat_parts.is_empty()
                         && prefix_w + name.width() + stat_parts_width(&stat_parts) + 2 > total_w
                     {
@@ -717,6 +764,56 @@ fn draw_file_rail(
     }
 
     frame.render_widget(List::new(items), inner);
+}
+
+fn decimal_digits(n: usize) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
+
+fn symbol_line_span_width(start: u32, end: u32) -> usize {
+    let base = 1 + decimal_digits(start as usize);
+    if end > start {
+        base + 1 + decimal_digits(end as usize)
+    } else {
+        base
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_aligned_rail_counts(
+    parts: &mut Vec<(String, Style)>,
+    t: &Theme,
+    added: usize,
+    deleted: usize,
+    added_w: usize,
+    deleted_w: usize,
+    open_t: usize,
+    thread_w: usize,
+) {
+    if added_w > 0 {
+        let cell = if added > 0 {
+            format!("{:>w$}", format!("+{added}"), w = added_w)
+        } else {
+            " ".repeat(added_w)
+        };
+        parts.push((cell, Style::default().fg(t.added_fg)));
+    }
+    if deleted_w > 0 {
+        let cell = if deleted > 0 {
+            format!("{:>w$}", format!("-{deleted}"), w = deleted_w)
+        } else {
+            " ".repeat(deleted_w)
+        };
+        parts.push((cell, Style::default().fg(t.deleted_fg)));
+    }
+    if thread_w > 0 {
+        let cell = if open_t > 0 {
+            format!("{:>w$}", format!("[{open_t}T]"), w = thread_w)
+        } else {
+            " ".repeat(thread_w)
+        };
+        parts.push((cell, Style::default().fg(t.thread_fg)));
+    }
 }
 
 fn stat_parts_width(parts: &[(String, Style)]) -> usize {
@@ -2153,15 +2250,34 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     } else {
         visible_height.max(1)
     };
+    let (old_w, new_w) = file_gutter_widths(app);
     let mut row_heights = viewport_heights(&rows, cursor, visible_height, |r| match r {
-            SymbolTreeRow::CodeLine { old_line, new_line, text, .. } => {
-                let gutter = unified_gutter(total_w, *old_line, *new_line) + 2;
+            SymbolTreeRow::CodeLine { text, .. } => {
+                let gutter = unified_gutter(total_w, old_w, new_w) + 2;
                 app.code_height(text, total_w.saturating_sub(gutter), visible_height)
             }
             _ => symbol_tree_row_visual_height(r, total_w),
         });
     let mut notes = notes::Notes::prepare(app, &rows, 0, Some(cursor), tree_area);
     let scroll = notes.scroll(app, 0, cursor, &mut row_heights, scroll_budget);
+
+    // Align diff-stat and line-span columns across visible symbol headers.
+    let compact = total_w < 72;
+    let (mut sym_added_w, mut sym_deleted_w, mut sym_line_w) = (0usize, 0usize, 0usize);
+    for row in rows.iter().skip(scroll).take(visible_height) {
+        if let SymbolTreeRow::SymbolHeader { sym_idx, .. } = row {
+            let sym = &file.symbols[*sym_idx];
+            if sym.added > 0 {
+                sym_added_w = sym_added_w.max(decimal_digits(sym.added) + 1);
+            }
+            if sym.deleted > 0 {
+                sym_deleted_w = sym_deleted_w.max(decimal_digits(sym.deleted) + 1);
+            }
+            if !compact {
+                sym_line_w = sym_line_w.max(symbol_line_span_width(sym.start_line, sym.end_line));
+            }
+        }
+    }
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
@@ -2231,14 +2347,26 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                         thread_status_style(t, tr.status),
                     )]);
                 }
-                right_groups.push(change_stat(t, sym.change, sym.added, sym.deleted));
+                right_groups.push(aligned_change_stat(
+                    t,
+                    sym.change,
+                    sym.added,
+                    sym.deleted,
+                    sym_added_w,
+                    sym_deleted_w,
+                ));
                 if !compact || selected {
                     let line_span = if sym.end_line > sym.start_line {
                         format!("L{}–{}", sym.start_line, sym.end_line)
                     } else {
                         format!("L{}", sym.start_line)
                     };
-                    right_groups.push(vec![(line_span, Style::default().fg(t.text_muted))]);
+                    let aligned_span = if !compact && sym_line_w > 0 {
+                        format!("{line_span:>sym_line_w$}")
+                    } else {
+                        line_span
+                    };
+                    right_groups.push(vec![(aligned_span, Style::default().fg(t.text_muted))]);
                 }
 
                 let is_focus = salience == Some(ReviewSalience::Focus);
@@ -2353,7 +2481,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
             } => {
                 item_h = row_heights[row_idx].min(remaining_h);
                 let code_rect = Rect { height: item_h as u16, ..row_rect };
-                let gutter_w = unified_gutter(total_w, *old_line, *new_line) as u16 + 2;
+                let gutter_w = unified_gutter(total_w, old_w, new_w) as u16 + 2;
                 {
                     let mut map = app.hit_map.borrow_mut();
                     map.push(code_rect, ClickTarget::SymbolCodeLineSelect { row_idx });
@@ -2379,6 +2507,8 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     *kind,
                     *old_line,
                     *new_line,
+                    old_w,
+                    new_w,
                     text,
                     emphasis,
                     selected,
@@ -3263,6 +3393,57 @@ fn change_stat(t: &Theme, change: SymbolChange, added: usize, deleted: usize) ->
     parts
 }
 
+/// Tabular version of [`change_stat`] with right-aligned `+added` and `-deleted` columns.
+fn aligned_change_stat(
+    t: &Theme,
+    change: SymbolChange,
+    added: usize,
+    deleted: usize,
+    added_w: usize,
+    deleted_w: usize,
+) -> Vec<(String, Style)> {
+    let style = |color| Style::default().fg(color);
+    let mut parts = vec![(change.code().to_string(), style(change_color(t, change)))];
+    if added_w > 0 {
+        if added > 0 {
+            parts.push((
+                format!(" {:>w$}", format!("+{added}"), w = added_w),
+                style(t.added_fg),
+            ));
+        } else {
+            parts.push((" ".repeat(1 + added_w), Style::default()));
+        }
+    }
+    if deleted_w > 0 {
+        if deleted > 0 {
+            parts.push((
+                format!(" {:>w$}", format!("-{deleted}"), w = deleted_w),
+                style(t.deleted_fg),
+            ));
+        } else {
+            parts.push((" ".repeat(1 + deleted_w), Style::default()));
+        }
+    }
+    parts
+}
+
+fn file_gutter_widths(app: &App) -> (usize, usize) {
+    let Some(file) = app.active_file() else {
+        return (4, 4);
+    };
+    let (mut max_old, mut max_new) = (0u32, 0u32);
+    for h in &file.hunks {
+        max_old = max_old.max(h.old_start.saturating_add(h.old_count));
+        max_new = max_new.max(h.new_start.saturating_add(h.new_count));
+    }
+    if let Some(lines) = app.file_lines_cache.get(&file.path) {
+        let len = lines.len() as u32;
+        max_old = max_old.max(len);
+        max_new = max_new.max(len);
+    }
+    (line_num_width(max_old), line_num_width(max_new))
+}
+
 fn draw_diff_row_slice(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -3288,9 +3469,10 @@ fn draw_diff_row_slice(
     } else {
         visible_height.max(1)
     };
+    let (old_w, new_w) = file_gutter_widths(app);
     let mut row_heights = viewport_heights(rows, cursor.unwrap_or(first) - first, visible_height, |r| match r {
-            DiffRow::Line { old_line, new_line, text, .. } => {
-                let gutter = unified_gutter(total_w, *old_line, *new_line);
+            DiffRow::Line { text, .. } => {
+                let gutter = unified_gutter(total_w, old_w, new_w);
                 app.code_height(text, total_w.saturating_sub(gutter), visible_height)
             }
             _ => diff_row_visual_height(r, total_w)
@@ -3376,7 +3558,7 @@ fn draw_diff_row_slice(
             } => {
                 item_h = row_heights[idx].min(remaining_h);
                 let code_rect = Rect { height: item_h as u16, ..row_rect };
-                let gutter_w = unified_gutter(total_w, *old_line, *new_line) as u16;
+                let gutter_w = unified_gutter(total_w, old_w, new_w) as u16;
                 if record_hits {
                     let mut map = app.hit_map.borrow_mut();
                     map.push(code_rect, ClickTarget::DiffLineSelect { row_idx });
@@ -3404,6 +3586,8 @@ fn draw_diff_row_slice(
                     *kind,
                     *old_line,
                     *new_line,
+                    old_w,
+                    new_w,
                     text,
                     emphasis,
                     selected,
@@ -3554,19 +3738,20 @@ fn draw_split_diff_rows(
     } else {
         visible_height.max(1)
     };
+    let (old_w, new_w) = file_gutter_widths(app);
     let mut row_heights = viewport_heights(rows, cursor - first, visible_height, |r| match r {
             SplitRow::Full(inner) => {
                 diff_row_visual_height(inner, total_w)
                     + usize::from(space_hunks && matches!(inner, DiffRow::HunkHeader { .. }))
             }
             SplitRow::Pair { left, right } => {
-                let height = |side: &Option<SplitSide>, width: usize| {
+                let height = |side: &Option<SplitSide>, width: usize, ln_w: usize| {
                     side.as_ref().map_or(1, |s| {
-                        let budget = width.saturating_sub(split_gutter(s.line_no));
+                        let budget = width.saturating_sub(split_gutter(ln_w));
                         app.code_height(&s.text, budget, visible_height)
                     })
                 };
-                height(left, left_w).max(height(right, right_w))
+                height(left, left_w, old_w).max(height(right, right_w, new_w))
             }
         });
     let mut notes = notes::Notes::prepare(app, rows, first, Some(cursor), area);
@@ -3713,8 +3898,8 @@ fn draw_split_diff_rows(
                 {
                     let mut map = app.hit_map.borrow_mut();
                     map.push(Rect { height: item_h as u16, ..row_rect }, ClickTarget::DiffLineSelect { row_idx });
-                    if let Some(side) = left {
-                        let gutter = split_gutter(side.line_no).min(left_w) as u16;
+                    if left.is_some() {
+                        let gutter = split_gutter(old_w).min(left_w) as u16;
                         map.push(
                             Rect::new(area.x, row_y, gutter, item_h as u16),
                             ClickTarget::DiffLineGutter {
@@ -3723,8 +3908,8 @@ fn draw_split_diff_rows(
                             },
                         );
                     }
-                    if let Some(side) = right {
-                        let gutter = split_gutter(side.line_no).min(right_w) as u16;
+                    if right.is_some() {
+                        let gutter = split_gutter(new_w).min(right_w) as u16;
                         let rx = area.x.saturating_add((left_w + sep_w) as u16);
                         map.push(
                             Rect::new(rx, row_y, gutter, item_h as u16),
@@ -3740,6 +3925,7 @@ fn draw_split_diff_rows(
                     app,
                     file_path,
                     left.as_ref(),
+                    old_w,
                     Rect::new(area.x, row_y, left_w as u16, item_h as u16),
                     selected,
                     in_range,
@@ -3763,6 +3949,7 @@ fn draw_split_diff_rows(
                     app,
                     file_path,
                     right.as_ref(),
+                    new_w,
                     Rect::new(area.x + (left_w + sep_w) as u16, row_y, right_code_w as u16, item_h as u16),
                     selected,
                     in_range,
@@ -3838,6 +4025,8 @@ fn render_unified_code_line(
     kind: DiffLineKind,
     old_line: Option<u32>,
     new_line: Option<u32>,
+    old_w: usize,
+    new_w: usize,
     text: &str,
     emphasis: &[Range<usize>],
     selected: bool,
@@ -3882,9 +4071,10 @@ fn render_unified_code_line(
     let compact_gutter = total_w < 72;
 
     let spans = if compact_gutter {
+        let ln_w = old_w.max(new_w);
         let ln_s = new_line
             .or(old_line)
-            .map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
+            .map_or_else(|| " ".repeat(ln_w), |n| format!("{n:>ln_w$}"));
         vec![
             Span::styled(lead_indent.to_string(), gutter_style),
             Span::styled(pointer.to_string(), ptr_style),
@@ -3892,8 +4082,8 @@ fn render_unified_code_line(
             Span::styled(format!("{sigil} "), sigil_style),
         ]
     } else {
-        let old_s = old_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
-        let new_s = new_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
+        let old_s = old_line.map_or_else(|| " ".repeat(old_w), |n| format!("{n:>old_w$}"));
+        let new_s = new_line.map_or_else(|| " ".repeat(new_w), |n| format!("{n:>new_w$}"));
         vec![
             Span::styled(lead_indent.to_string(), gutter_style),
             Span::styled(pointer.to_string(), ptr_style),
@@ -3901,7 +4091,7 @@ fn render_unified_code_line(
             Span::styled(format!("{sigil} "), sigil_style),
         ]
     };
-    let gutter_chars = lead_indent.width() + unified_gutter(total_w, old_line, new_line);
+    let gutter_chars = lead_indent.width() + unified_gutter(total_w, old_w, new_w);
 
     let chip_w = if chips.is_some() {
         inline_actions_width(INLINE_ACTION_LABELS)
@@ -3966,6 +4156,7 @@ fn render_split_side(
     app: &App,
     file_path: &str,
     side: Option<&SplitSide>,
+    ln_w: usize,
     area: Rect,
     selected: bool,
     in_range: bool,
@@ -3997,7 +4188,7 @@ fn render_split_side(
     };
     let ln_str = s
         .line_no
-        .map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
+        .map_or_else(|| " ".repeat(ln_w), |n| format!("{n:>ln_w$}"));
     let (sigil, sigil_fg) = match s.kind {
         DiffLineKind::Add => ("+", t.added_fg),
         DiffLineKind::Delete => ("-", t.deleted_fg),
@@ -4017,7 +4208,7 @@ fn render_split_side(
     }
     let ptr_style = with_opt_bg(Style::default().fg(t.accent), base_bg);
 
-    let gutter_w = split_gutter(s.line_no);
+    let gutter_w = split_gutter(ln_w);
     let code_w = width.saturating_sub(gutter_w);
 
     let line_for_hl = if s.kind == DiffLineKind::Delete {
@@ -7572,6 +7763,112 @@ mod tests {
             let screen = render_to_string(&app, 140, 36);
             assert!(screen.contains(&format!("{marker}  L1")), "{screen}");
         }
+    }
+
+    #[test]
+    fn symbol_rail_and_gutter_columns_right_align_across_rows() {
+        let (_tmp, mut app) = sample_app(120);
+        app.state.threads.clear();
+        let template = app.diffs[0].clone();
+        let mut f1 = template.clone();
+        f1.path = "src/alpha.rs".into();
+        f1.added = 33;
+        f1.deleted = 9;
+        let mut f2 = template.clone();
+        f2.path = "Cargo.toml".into();
+        f2.added = 1;
+        f2.deleted = 0;
+        app.diffs = vec![f1, f2];
+
+        let make_sym = |id: &str, name: &str, change: SymbolChange, added: usize, deleted: usize, start: u32, end: u32| {
+            crate::model::SymbolNode {
+                id: id.into(),
+                name: name.into(),
+                kind: "fn".into(),
+                signature: format!("fn {name}()"),
+                start_line: start,
+                end_line: end,
+                depth: 0,
+                change,
+                added,
+                deleted,
+                span_hash: id.into(),
+            }
+        };
+        app.diffs[0].symbols = vec![
+            make_sym("s1", "short_fn", SymbolChange::Changed, 12, 2, 189, 200),
+            make_sym("s2", "mid_fn", SymbolChange::Changed, 6, 5, 960, 1242),
+            make_sym("s3", "added_fn", SymbolChange::Added, 1, 0, 1110, 1146),
+            make_sym("s4", "removed_fn", SymbolChange::Removed, 0, 14, 1200, 1215),
+        ];
+        app.active_file_idx = 0;
+        app.view_mode = ViewMode::SymbolTree;
+        app.focus = Focus::Main;
+
+        let screen = render_to_string(&app, 120, 36);
+        let sym_lines: Vec<&str> = ["short_fn", "mid_fn", "added_fn", "removed_fn"]
+            .into_iter()
+            .map(|name| screen.lines().find(|l| l.contains(name)).expect(name))
+            .collect();
+        // Every symbol row's right-side column starts at the same display column and ends flush right.
+        let marker_cols: Vec<usize> = [
+            (sym_lines[0], "M +12  -2    L189–200"),
+            (sym_lines[1], "M  +6  -5   L960–1242"),
+            (sym_lines[2], "A  +1      L1110–1146"),
+            (sym_lines[3], "D     -14  L1200–1215"),
+        ]
+        .into_iter()
+        .map(|(line, needle)| {
+            let idx = line
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing `{needle}` in `{line}`\n{screen}"));
+            line[..idx].chars().count()
+        })
+        .collect();
+        assert!(
+            marker_cols.windows(2).all(|w| w[0] == w[1]),
+            "symbol stat columns misaligned: {marker_cols:?}\n{screen}"
+        );
+
+        // Files rail aligns +added across rows even when deleted == 0 on Cargo.toml.
+        let alpha_row = screen.lines().find(|l| l.contains("alpha.rs")).unwrap();
+        let cargo_row = screen.lines().find(|l| l.contains("Cargo.toml")).unwrap();
+        let rail_w = app.hit_map.borrow().rail_area.unwrap().width as usize;
+        let alpha_rail: String = alpha_row.chars().take(rail_w).collect();
+        let cargo_rail: String = cargo_row.chars().take(rail_w).collect();
+        let alpha_plus_end = alpha_rail.find("+33").unwrap() + 3;
+        let cargo_plus_end = cargo_rail.find("+1").unwrap() + 2;
+        assert_eq!(
+            alpha_rail[..alpha_plus_end].chars().count(),
+            cargo_rail[..cargo_plus_end].chars().count(),
+            "rail +added columns misaligned:\n{alpha_rail}\n{cargo_rail}"
+        );
+
+        // Code diff gutters keep the separator aligned when crossing 9999 -> 10000 lines.
+        app.diffs[0].hunks = vcs::parse_unified_diff(
+            "diff --git a/src/alpha.rs b/src/alpha.rs\n--- a/src/alpha.rs\n+++ a/src/alpha.rs\n\
+             @@ -9999,2 +9999,2 @@\n keep();\n-old_ten_k();\n+new_ten_k();\n",
+        )
+        .remove(0)
+        .hunks;
+        app.view_mode = ViewMode::FullFileDiff;
+        app.diff_layout = DiffLayout::Unified;
+        let diff_screen = render_to_string(&app, 120, 36);
+        let pipe_cols: Vec<usize> = ["keep();", "old_ten_k();", "new_ten_k();"]
+            .into_iter()
+            .map(|code| {
+                let line = diff_screen.lines().find(|l| l.contains(code)).expect(code);
+                let after_rail: String = line.chars().skip(rail_w).collect();
+                after_rail
+                    .chars()
+                    .position(|c| c == '│')
+                    .unwrap_or_else(|| panic!("missing gutter bar in `{after_rail}`\n{diff_screen}"))
+            })
+            .collect();
+        assert!(
+            pipe_cols.windows(2).all(|w| w[0] == w[1]),
+            "unified gutter bar shifted at 10k lines: {pipe_cols:?}\n{diff_screen}"
+        );
     }
 
     #[test]
