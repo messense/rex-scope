@@ -206,8 +206,8 @@ pub(super) const BINDINGS: &[Binding] = {
         bind(Files, NarrowRail, &["<"], "Resize the file rail"),
         bind(Files, WidenRail, &[">"], "Resize the file rail"),
         bind(Files, FilterPaths, &["g/"], "Filter paths, !exclude"),
-        bind(Files, ToggleFocusFiles, &["I"], "Only Focus files"),
-        bind(Files, ToggleMuted, &["M"], "Show or hide muted files"),
+        bind(Files, ToggleFocusFiles, &["I"], "Only files to start with"),
+        bind(Files, ToggleMuted, &["M"], "Show or hide generated files"),
         bind(Files, ToggleTests, &["gt"], "Show or hide tests, saved per repository"),
         bind(Symbols, SymbolTree, &["1"], "Symbol tree"),
         bind(Symbols, SymbolDiff, &["2"], "Diff of the selected symbol"),
@@ -307,9 +307,10 @@ pub(super) const OTHER_KEYS: &[(&str, &[(&str, &str)])] = &[
         "In the draft preview",
         &[
             ("Space A", "Include or exclude, select all"),
-            ("Enter D", "Details, delete draft"),
-            ("e @", "Overall note, choose agent"),
-            ("s S Q", "Paste, submit, queue if busy"),
+            ("Enter", "Send, or choose an agent first"),
+            ("l D", "Details, delete draft"),
+            ("e @", "Note for the batch, choose agent"),
+            ("s Q", "Paste without submitting, queue if busy"),
             ("y", "Copy without sending"),
         ],
     ),
@@ -443,6 +444,7 @@ impl App {
             Command::PullRequest => self.open_pr(),
             Command::Help => {
                 self.overlay = Overlay::Help {
+                    all: false,
                     scroll: 0,
                     filter: None,
                 };
@@ -511,8 +513,7 @@ impl App {
             }
             Command::ToggleMuted => {
                 self.show_muted = !self.show_muted;
-                let max = self.rail_entries().len().saturating_sub(1);
-                self.rail_index = self.rail_index.min(max);
+                self.clamp_rail_index();
                 self.refresh_natural_rail_width();
             }
             Command::ToggleUnchangedSymbols => {

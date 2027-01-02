@@ -55,11 +55,11 @@ impl FileTree {
 
         // Auto rail width caps at 42 cols (`DisplayState::rail_width`), so stop scanning early.
         const MAX_AUTO_RAIL: usize = 42;
-        let mut max_w = UnicodeWidthStr::width(" All Files [4]") + 2;
+        let mut max_w = UnicodeWidthStr::width("  All Files [4]") + 2;
         for row in &self.rows {
             let depth = row.path.matches('/').count();
             let name = row.path.rsplit('/').next().unwrap_or_default();
-            let w = depth * 2 + 2 + name.width() + usize::from(row.directory) + 2;
+            let w = depth * 2 + 4 + name.width() + usize::from(row.directory) + 2;
             max_w = max_w.max(w);
             if max_w >= MAX_AUTO_RAIL {
                 max_w = MAX_AUTO_RAIL;
@@ -102,7 +102,7 @@ impl FileTree {
             usize::from(inner.width).saturating_sub(1)
         };
         frame.render_widget(
-            Paragraph::new(render::truncate_ellipsis(" All Files [4]", header_budget))
+            Paragraph::new(render::truncate_ellipsis("  All Files [4]", header_budget))
                 .style(Style::default().fg(t.accent)),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
@@ -119,7 +119,7 @@ impl FileTree {
         }
         if self.rows.is_empty() {
             frame.render_widget(
-                Paragraph::new("\n No files").style(Style::default().fg(t.text_muted)),
+                Paragraph::new("\n  No files").style(Style::default().fg(t.text_muted)),
                 inner,
             );
             return;
@@ -144,7 +144,7 @@ impl FileTree {
             let indent = "  ".repeat(depth.min(inner.width.saturating_sub(10) as usize / 2));
             let name = row.path.rsplit('/').next().unwrap_or_default();
             let suffix = if row.directory { "/" } else { "" };
-            let label = render::truncate_ellipsis(&format!("{indent}{icon} {name}{suffix}"), max_label_w);
+            let label = render::truncate_ellipsis(&format!("  {indent}{icon} {name}{suffix}"), max_label_w);
             let style = render::list_selection_style(t, self.selected == i, focused);
             frame.render_widget(
                 Paragraph::new(label).style(style),

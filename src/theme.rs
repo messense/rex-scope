@@ -338,9 +338,10 @@ pub struct Theme {
     pub deleted_bg: Color,
     pub deleted_word_bg: Color,
     pub changed_fg: Color,
-    pub focus_fg: Color,
-    pub thread_fg: Color,
-    pub thread_bg: Color,
+    /// The reviewer's own words and controls. The agent's use `accent`.
+    pub you_fg: Color,
+    /// Text on a filled button in `accent` or `you_fg`.
+    pub button_fg: Color,
     syn_keyword: Color,
     syn_type: Color,
     syn_function: Color,
@@ -431,7 +432,10 @@ impl Theme {
             fg,
         );
 
-        let accent_rgb = cyan;
+        // Names and warnings are text, so they must stay readable in any palette.
+        let accent_rgb = readable(cyan, bg, fg);
+        let you_rgb = readable(magenta, bg, fg);
+        let warn_rgb = readable(yellow, bg, fg);
         let number_rgb = blend(yellow, red, 0.45);
 
         let surface_alpha = if is_light { 0.05 } else { 0.06 };
@@ -443,7 +447,6 @@ impl Theme {
         let added_word_alpha = if is_light { 0.28 } else { 0.30 };
         let deleted_bg_alpha = if is_light { 0.12 } else { 0.15 };
         let deleted_word_alpha = if is_light { 0.28 } else { 0.32 };
-        let thread_bg_alpha = if is_light { 0.14 } else { 0.13 };
 
         Self {
             source: palette.source,
@@ -453,7 +456,7 @@ impl Theme {
             text: to_color(fg),
             text_dim: to_color(dim_rgb),
             text_muted: to_color(muted_rgb),
-            border_active: to_color(accent_rgb),
+            border_active: to_color(dim_rgb),
             border_inactive: to_color(blend(bg, fg, border_inactive_alpha)),
             accent: to_color(accent_rgb),
             accent_soft_bg: to_color(blend(bg, accent_rgb, accent_soft_alpha)),
@@ -466,10 +469,14 @@ impl Theme {
             deleted_fg: to_color(red),
             deleted_bg: to_color(blend(bg, red, deleted_bg_alpha)),
             deleted_word_bg: to_color(blend(bg, red, deleted_word_alpha)),
-            changed_fg: to_color(yellow),
-            focus_fg: to_color(magenta),
-            thread_fg: to_color(yellow),
-            thread_bg: to_color(blend(bg, yellow, thread_bg_alpha)),
+            changed_fg: to_color(warn_rgb),
+            you_fg: to_color(you_rgb),
+            button_fg: to_color(
+                [bg, fg]
+                    .into_iter()
+                    .max_by(|a, b| contrast(*a, accent_rgb).total_cmp(&contrast(*b, accent_rgb)))
+                    .unwrap_or(bg),
+            ),
             syn_keyword: to_color(magenta),
             syn_type: to_color(yellow),
             syn_function: to_color(blue),
@@ -514,9 +521,8 @@ impl Theme {
             deleted_bg: Color::Reset,
             deleted_word_bg: Color::Reset,
             changed_fg: Color::Reset,
-            focus_fg: Color::Reset,
-            thread_fg: Color::Reset,
-            thread_bg: Color::Reset,
+            you_fg: Color::Reset,
+            button_fg: Color::Reset,
             syn_keyword: Color::Reset,
             syn_type: Color::Reset,
             syn_function: Color::Reset,
@@ -545,7 +551,7 @@ impl Theme {
                 text: Color::Reset,
                 text_dim: Color::DarkGray,
                 text_muted: Color::DarkGray,
-                border_active: Color::Blue,
+                border_active: Color::DarkGray,
                 border_inactive: Color::Gray,
                 accent: Color::Blue,
                 accent_soft_bg: Color::Reset,
@@ -559,9 +565,8 @@ impl Theme {
                 deleted_bg: Color::Reset,
                 deleted_word_bg: Color::Gray,
                 changed_fg: Color::Yellow,
-                focus_fg: Color::Magenta,
-                thread_fg: Color::Yellow,
-                thread_bg: Color::Reset,
+                you_fg: Color::Magenta,
+                button_fg: Color::White,
                 syn_keyword: Color::Magenta,
                 syn_type: Color::Yellow,
                 syn_function: Color::Blue,
@@ -579,7 +584,7 @@ impl Theme {
             text: Color::Reset,
             text_dim: Color::Gray,
             text_muted: Color::DarkGray,
-            border_active: Color::Cyan,
+            border_active: Color::Gray,
             border_inactive: Color::DarkGray,
             accent: Color::Cyan,
             accent_soft_bg: Color::Reset,
@@ -593,9 +598,8 @@ impl Theme {
             deleted_bg: Color::Reset,
             deleted_word_bg: Color::DarkGray,
             changed_fg: Color::Yellow,
-            focus_fg: Color::Magenta,
-            thread_fg: Color::Yellow,
-            thread_bg: Color::Reset,
+            you_fg: Color::Magenta,
+            button_fg: Color::Black,
             syn_keyword: Color::Magenta,
             syn_type: Color::Yellow,
             syn_function: Color::Blue,
@@ -861,7 +865,6 @@ mod tests {
         assert_eq!(theme.added_fg, Color::Rgb(0x7c, 0xbf, 0xa0));
         assert_eq!(theme.deleted_fg, Color::Rgb(0xdd, 0x7a, 0x72));
         assert_eq!(theme.changed_fg, Color::Rgb(0xd2, 0xb0, 0x71));
-        assert_eq!(theme.focus_fg, Color::Rgb(0xa6, 0x8f, 0xc0));
 
         // Surface & diff backgrounds are blended true-color tints, distinct from pure reset.
         assert!(matches!(theme.surface_bg, Color::Rgb(_, _, _)));
@@ -1004,9 +1007,8 @@ mod tests {
             theme.deleted_bg,
             theme.deleted_word_bg,
             theme.changed_fg,
-            theme.focus_fg,
-            theme.thread_fg,
-            theme.thread_bg,
+            theme.you_fg,
+            theme.button_fg,
         ] {
             assert_eq!(color, Color::Reset);
         }

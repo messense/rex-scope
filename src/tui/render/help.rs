@@ -1,5 +1,5 @@
 use super::super::input::TextInput;
-use super::super::keymap::{self, Binding, Group};
+use super::super::keymap::{self, Binding, Command::*, Group, key_for};
 use super::*;
 
 const KEY_COLUMN: usize = 22;
@@ -122,6 +122,82 @@ fn columns(sections: Vec<Section>, count: usize) -> Vec<Section> {
         .filter(|parts| !parts.is_empty())
         .map(|parts| parts.join(&Line::default()))
         .collect()
+}
+
+/// The keys that matter for the row under the cursor. `?` again lists every shortcut.
+pub(super) fn draw_short(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let t = &app.theme;
+    let explain = format!("ask {} to explain", app.agent_name());
+    let explain = explain.as_str();
+    let files = app.focus == Focus::FileRail && app.is_rail_visible(app.last_width);
+    let (title, act) = if files {
+        ("Keys for this file", [
+            (key_for(Activate), "open"),
+            (key_for(MarkReviewed), "mark reviewed"),
+            (key_for(FilterPaths), "filter by path"),
+            (key_for(ToggleTests), "hide tests"),
+            (key_for(ToggleHideReviewed), "hide reviewed files"),
+            (key_for(AllFiles), "browse all files"),
+        ])
+    } else if app.thread_under_cursor().is_some() {
+        ("Keys for this thread", [
+            (key_for(Resolve), "resolve"),
+            (key_for(Reopen), "reply"),
+            (key_for(ApplySuggestion), "apply the suggestion"),
+            (key_for(MarkReviewed), "mark reviewed"),
+            (key_for(ToggleThreads), "hide threads"),
+            (key_for(Threads), "list all threads"),
+        ])
+    } else if app.view_mode == ViewMode::SymbolTree {
+        ("Keys for this symbol", [
+            (key_for(Activate), "show or hide code"),
+            (key_for(MarkReviewed), "mark reviewed"),
+            (key_for(Comment), "comment"),
+            (key_for(Explain), explain),
+            (key_for(ToggleUnchangedSymbols), "show unchanged"),
+            (key_for(FileDiff), "open the file diff"),
+        ])
+    } else {
+        ("Keys for this line", [
+            (key_for(Comment), "comment"),
+            (key_for(Question), "ask a question"),
+            (key_for(Explain), explain),
+            (key_for(MarkReviewed), "mark reviewed"),
+            (key_for(ExpandGap), "show more lines"),
+            (key_for(Hover), "docs and references"),
+        ])
+    };
+    let pair = |a, b| format!("{} {}", key_for(a), key_for(b));
+    let (threads, hunks) = (pair(NextThread, PreviousThread), pair(PreviousHunk, NextHunk));
+    let (names, unreviewed) =
+        (pair(PreviousFile, NextFile), pair(PreviousUnreviewed, NextUnreviewed));
+    let go = [
+        (threads.as_str(), "next, previous thread"),
+        (hunks.as_str(), "previous, next change"),
+        (names.as_str(), "previous, next file"),
+        (unreviewed.as_str(), "not yet reviewed"),
+        (key_for(QuickOpen), "open any file"),
+        (key_for(ScopeMenu), "choose what to review"),
+    ];
+    let popup = Popup::picker(area, 80);
+    let width = popup.capacity().width;
+    let columns = if width >= 64 { 2 } else { 1 };
+    let rows = if columns == 2 { 7 } else { 15 };
+    let inner = popup.draw(frame, app, title, "? all keys   / find   Esc close", rows);
+    let heading = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    for (i, (title, keys)) in [("Act", act), ("Move", go)].into_iter().enumerate() {
+        let (x, y) = if columns == 2 { (i as u16 * (width / 2), 0) } else { (0, i as u16 * 8) };
+        let mut lines = vec![Line::styled(title, heading)];
+        lines.extend(keys.into_iter().map(|(key, label)| {
+            let bold = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
+            Line::from(vec![
+                Span::styled(format!("{key:<8}"), bold),
+                Span::styled(label.to_owned(), Style::default().fg(t.text_dim)),
+            ])
+        }));
+        let rect = Rect::new(inner.x + x, inner.y + y, inner.width.saturating_sub(x), 7);
+        frame.render_widget(Paragraph::new(lines), rect.intersection(inner));
+    }
 }
 
 pub(super) fn draw(

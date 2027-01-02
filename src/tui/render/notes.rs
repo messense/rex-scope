@@ -135,16 +135,12 @@ impl Notes {
             if out.0.contains_key(&index) && Some(&note.id) != app.guidance.selected.as_ref() {
                 continue;
             }
-            let (prefix, right) = if area.width >= 32 {
-                ("  │  ", 2)
-            } else {
-                (" │ ", 1)
-            };
-            let width = usize::from(area.width).saturating_sub(prefix.width() + right);
-            // Keep at least three body rows available before spending rows on padding.
+            let indent = if area.width >= 50 { gutter_width(line_num_width(0)) } else { 0 };
+            let card = cards::Card::new(t, indent, area.width.into());
+            let width = card.text_width();
             let budget = usize::from(area.height / 2);
             let padded = budget >= 6;
-            let limit = budget - if padded { 3 } else { 1 };
+            let limit = budget - if padded { 2 } else { 1 };
             let body = wrap_display_text(&note.body, width, width);
             let max = body.len().saturating_sub(limit);
             let offset = if selected && Some(&note.id) == app.guidance.selected.as_ref() {
@@ -152,34 +148,27 @@ impl Notes {
             } else {
                 0
             };
-            let label = if stale { "Outdated" } else { note.kind.label() };
-            let accent = if stale { t.changed_fg } else { t.thread_fg };
-            let mut title = format!("Agent · {label}");
-            if note.anchor.kind == AnchorKind::File {
-                title.push_str(" · File");
-            } else if stale {
-                title.push_str(&format!(" · L{}", note.anchor.start_line));
-            }
+            let color = if stale { t.changed_fg } else { t.accent };
+            let dim = Style::default().fg(t.text_dim);
+            let mut right = Vec::new();
             if max > 0 {
-                title.push_str(&format!("   {}/{}", offset + 1, max + 1));
+                right.push((format!("{}/{}", offset + 1, max + 1), dim));
             }
-            let mut lines = Vec::new();
-            if padded {
-                lines.push(Line::default());
+            if note.anchor.kind == AnchorKind::File {
+                right.push(("whole file".into(), dim));
+            } else if stale {
+                right.push((format!("line {}", note.anchor.start_line), dim));
             }
-            lines.push(Line::styled(
-                format!("{prefix}{}", truncate_ellipsis(&title, width)),
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            ));
-            lines.extend(body.into_iter().skip(offset).take(limit).map(|s| {
-                Line::from(vec![
-                    Span::styled(prefix, Style::default().fg(accent)),
-                    Span::styled(
-                        s,
-                        Style::default().fg(if stale { t.text_muted } else { t.text }),
-                    ),
-                ])
-            }));
+            right.push(if stale {
+                ("outdated".into(), Style::default().fg(color))
+            } else {
+                (note.kind.label().to_lowercase(), dim)
+            });
+            let mut lines = vec![card.speaker(cards::AGENT, &app.agent_name(), color, right)];
+            let style = if stale { dim } else { Style::default().fg(t.text) };
+            for text in body.iter().skip(offset).take(limit) {
+                lines.extend(card.text(color, text, style));
+            }
             if padded {
                 lines.push(Line::default());
             }
@@ -240,7 +229,7 @@ impl Notes {
             lines
                 .into_iter()
                 .take(height)
-                .map(|l| ListItem::new(l).style(modal_block_style(&app.theme))),
+                .map(ListItem::new),
         );
         *row += height;
     }

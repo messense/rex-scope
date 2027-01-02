@@ -134,7 +134,7 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
         (changes.classify(sym, added, deleted), added, deleted)
     });
     let Some(old) = old.filter(|_| !removed.is_empty()) else {
-        return nodes;
+        return with_loose_changes(nodes, if pure_deletion_diff { &[] } else { hunks });
     };
     let old_lines: Vec<&str> = old.lines.iter().map(|l| l.text).collect();
     let removed = build_nodes(removed, &old_lines, |sym| {
@@ -150,7 +150,93 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
         out.push(node);
     }
     out.extend(removed.map(|(_, gone)| gone));
-    out
+    with_loose_changes(out, hunks)
+}
+
+/// The kind of entry that stands for changed lines outside every symbol, such as imports.
+pub const LOOSE_KIND: &str = "lines";
+
+/// Adds one entry per hunk for its changed lines that no symbol covers, so every change is listed
+/// and counts toward progress.
+fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<SymbolNode> {
+    let covers = |removed: bool, line: u32| {
+        symbols
+            .iter()
+            .any(|s| s.is_removed() == removed && (s.start_line..=s.end_line).contains(&line))
+    };
+    // Same rule as `HunkIndex::overlap`: a deletion right before a symbol is part of it only if
+    // the next added line replaces the symbol's first line.
+    let owns_deletion = |next_new: u32, replaced: bool| {
+        symbols.iter().filter(|s| !s.is_removed()).any(|s| {
+            (s.start_line < next_new && next_new <= s.end_line)
+                || (replaced && s.start_line == next_new)
+        })
+    };
+    let mut loose = Vec::new();
+    for hunk in hunks {
+        let (mut added, mut deleted) = (Vec::new(), Vec::new());
+        let mut next_new = hunk.new_start;
+        for (i, line) in hunk.lines.iter().enumerate() {
+            let text = line.text.trim();
+            match (line.kind, line.old_line, line.new_line) {
+                (DiffLineKind::Add, _, Some(new)) if !covers(false, new) => added.push((new, text)),
+                (DiffLineKind::Delete, Some(old), _) => {
+                    let replaced = hunk.lines[i..]
+                        .iter()
+                        .find(|l| l.kind != DiffLineKind::Delete)
+                        .is_some_and(|l| l.kind == DiffLineKind::Add);
+                    if !covers(true, old) && !owns_deletion(next_new, replaced) {
+                        deleted.push((old, text));
+                    }
+                }
+                _ => {}
+            }
+            if let Some(new) = line.new_line {
+                next_new = new + 1;
+            }
+        }
+        let change = match (added.is_empty(), deleted.is_empty()) {
+            (false, true) => SymbolChange::Added,
+            (true, _) => SymbolChange::Removed,
+            (false, false) => SymbolChange::Changed,
+        };
+        let shown = if added.is_empty() { &deleted } else { &added };
+        let Some((_, name)) = shown.iter().find(|(_, text)| !text.is_empty()) else {
+            continue;
+        };
+        let mut hasher = Sha256::new();
+        for (_, text) in deleted.iter().chain(&added) {
+            hasher.update(text.as_bytes());
+            hasher.update(b"\n");
+        }
+        let id = match loose.len() {
+            0 => LOOSE_KIND.to_string(),
+            n => format!("{LOOSE_KIND}#{}", n + 1),
+        };
+        let signature: String = name.chars().take(120).collect();
+        let node = SymbolNode {
+            id,
+            kind: LOOSE_KIND.into(),
+            name: signature.clone(),
+            signature,
+            start_line: shown[0].0,
+            end_line: shown[shown.len() - 1].0,
+            depth: 0,
+            change,
+            added: added.len(),
+            deleted: deleted.len(),
+            span_hash: hex::encode(hasher.finalize()),
+        };
+        loose.push((added.first().map_or(hunk.new_start, |(line, _)| *line), node));
+    }
+    for (at, node) in loose {
+        let place = symbols
+            .iter()
+            .position(|s| !s.is_removed() && s.start_line > at)
+            .unwrap_or(symbols.len());
+        symbols.insert(place, node);
+    }
+    symbols
 }
 
 /// Parses `content` into symbols whose IDs can still repeat, or returns `None` when it is not parsable.
@@ -613,13 +699,17 @@ fn collect_rust(
                 pending_attr_start.get_or_insert(decl_line);
             }
             "line_comment" | "block_comment" => {}
-            "struct_item" | "enum_item" | "trait_item" | "type_item" => {
+            "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item" | "static_item"
+            | "macro_definition" => {
                 let start_line = pending_attr_start.take().unwrap_or(decl_line);
                 let kind = match child.kind() {
                     "struct_item" => "struct",
                     "enum_item" => "enum",
                     "trait_item" => "trait",
                     "type_item" => "type",
+                    "const_item" => "const",
+                    "static_item" => "static",
+                    "macro_definition" => "macro",
                     _ => unreachable!(),
                 };
                 if let Some(name_node) = child.child_by_field_name("name") {
@@ -1094,6 +1184,42 @@ mod tests {
             hash: "h".into(),
             lines,
         }
+    }
+
+    #[test]
+    fn changes_outside_every_symbol_are_listed_once_per_hunk() {
+        let patch = "diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,3 +1,4 @@
+-use std::fs;
++use std::env;
++use std::path::Path;
+ 
+ fn kept() {}
+@@ -8,3 +9,4 @@
+ fn changed() {
+-    old();
++    new();
+ }
++
+";
+        let hunks = crate::vcs::parse_unified_diff(patch).remove(0).hunks;
+        let src = "use std::env;\nuse std::path::Path;\n\nfn kept() {}\n\n\n\n\nfn changed() {\n    new();\n}\n\n";
+        let symbols = extract_symbols("a.rs", src, &hunks);
+        let listed: Vec<_> = symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.start_line, s.end_line, s.added, s.deleted))
+            .collect();
+        // The added blank line at the end is not worth an entry.
+        assert_eq!(
+            listed,
+            [
+                ("use std::env;", 1, 2, 2, 1),
+                ("kept", 4, 4, 0, 0),
+                ("changed", 9, 11, 1, 1),
+            ]
+        );
     }
 
     #[test]

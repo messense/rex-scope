@@ -1,6 +1,5 @@
 use super::super::input;
 use super::*;
-use crossterm::event::KeyCode;
 
 pub(super) fn draw(
     frame: &mut Frame<'_>,
@@ -10,25 +9,28 @@ pub(super) fn draw(
     edit: Option<&TextInput>,
 ) {
     let t = &app.theme;
-    let popup = Popup::picker(area, 96);
+    let popup = Popup::picker(area, if edit.is_some() { 80 } else { 96 });
     let width = popup.capacity().width as usize;
     let selected = app.selected_drafts().count();
     let count = app.pending_send_count();
+    let linked = app.preview_agent().is_some();
     let title = if edit.is_some() {
-        format!("Overall note · {selected} selected")
+        "Note for the whole batch".to_owned()
+    } else if linked {
+        format!("Send to {}", app.agent_name())
     } else {
-        format!("Review preview · {selected}/{count} selected")
+        "Send your drafts".to_owned()
     };
     let mut lines = Vec::new();
     let mut targets = Vec::new();
     let mut focus = 0;
-    let muted = Style::default().fg(t.text_dim);
+    let dim = Style::default().fg(t.text_dim);
     let text = Style::default().fg(t.text);
-    let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let you = Style::default().fg(t.you_fg).add_modifier(Modifier::BOLD);
     let detail = |body: &str, style| {
-        wrap_display_text(body, width - 4, width - 4)
+        wrap_display_text(body, width - 6, width - 6)
             .into_iter()
-            .map(move |s| Line::styled(format!("    {s}"), style))
+            .map(move |s| Line::styled(format!("   {s}"), style))
     };
     let mut edit_cursor: Option<(usize, usize)> = None;
     if let Some(input_text) = edit {
@@ -39,120 +41,130 @@ pub(super) fn draw(
         if input_text.is_empty()
             && let Some(last) = lines.last_mut()
         {
-            last.push_span(Span::styled(
-                "Write an overall note…",
-                Style::default().fg(t.text_muted),
-            ));
+            last.push_span(Span::styled("What should the agent know about all of them?", dim));
         }
         edit_cursor = Some((cursor_col, cursor_row));
     } else {
-        let mut notes = std::collections::HashSet::new();
-        for note in app
-            .selected_drafts()
-            .filter_map(|tr| tr.review_note.as_deref())
-        {
-            if notes.insert(note) {
-                lines.push(Line::styled("Overall note", accent));
-                lines.extend(detail(note, text));
-            }
-        }
-        for tr in app
-            .state
-            .threads
-            .iter()
-            .filter(|tr| tr.status.is_pending_send())
-        {
+        for tr in app.state.threads.iter().filter(|tr| tr.status.is_pending_send()) {
             let included = app.batch.includes(&tr.id);
             let active = app.batch.focus.as_ref() == Some(&tr.id);
-            let expanded = app.batch.expanded.contains(&tr.id);
-            if !lines.is_empty() && area.height >= 16 {
-                lines.push(Line::default());
-            }
             let start = lines.len();
             if active {
                 focus = start;
             }
-            let marker = if included { "✓" } else { "·" };
-            let arrow = if active { "›" } else { " " };
-            let location = tr.anchor.location();
-            let heading = format!(
-                "{arrow} {marker} {}  {}  ·  {location}",
-                tr.id,
-                tr.intent.label()
-            );
-            let style = if active {
-                list_selection_style(t, true, true)
-            } else if included {
-                accent
+            let body = if tr.status == ThreadStatus::Reopened {
+                tr.replies.last().map_or(tr.body.as_str(), |r| r.body.as_str())
             } else {
-                muted
+                &tr.body
             };
-            lines.push(Line::styled(truncate_ellipsis(&heading, width), style));
-            let body_style = if included { text } else { muted };
-            if expanded {
-                if heading.width() > width {
-                    lines.extend(detail(&location, muted));
-                }
-                if let Some(symbol) = &tr.anchor.symbol_path {
-                    lines.extend(detail(symbol, muted));
-                }
-                lines.extend(detail(&tr.body, body_style));
+            let mut left = vec![
+                Span::styled(if included { "✓  " } else { "·  " }, if included {
+                    Style::default().fg(t.added_fg)
+                } else {
+                    dim
+                }),
+                Span::styled(format!("{:<12}", tr.intent.label()), if included { you } else { dim }),
+            ];
+            let name = tr.anchor.file.rsplit('/').next().unwrap_or_default();
+            let place = match tr.anchor.kind {
+                crate::model::AnchorKind::File => name.to_owned(),
+                _ => format!("{name}:{}", tr.anchor.start_line),
+            };
+            let place_w = if width >= 64 { place.width() + 2 } else { 0 };
+            let first = body.lines().next().unwrap_or_default();
+            left.push(Span::styled(
+                truncate_ellipsis(first, width.saturating_sub(15 + place_w)),
+                if included { text } else { dim },
+            ));
+            let right = if place_w > 0 { vec![(place, dim)] } else { Vec::new() };
+            lines.push(spread(left, right, width).style(list_selection_style(t, active, true)));
+            if app.batch.expanded.contains(&tr.id) {
+                lines.extend(detail(&format!("{}  {}", tr.id, tr.anchor.location()), dim));
+                lines.extend(detail(&tr.body, text));
                 if let Some(change) = &tr.suggestion {
-                    lines.extend(detail(change, Style::default().fg(t.added_fg)));
+                    lines.extend(detail(&format!("+ {change}"), Style::default().fg(t.added_fg)));
                 }
                 for reply in &tr.replies {
-                    let author = if reply.author == ReplyAuthor::Human {
-                        "You"
-                    } else {
-                        "Agent"
+                    let author = match reply.author {
+                        ReplyAuthor::Human => "You".to_owned(),
+                        ReplyAuthor::Agent => app.agent_name(),
                     };
-                    lines.extend(detail(&format!("{author} · {}", reply.body), body_style));
+                    lines.extend(detail(&format!("{author}: {}", reply.body), text));
                 }
                 if !tr.anchor.snippet.is_empty() {
-                    lines.extend(detail(&tr.anchor.snippet, muted));
+                    lines.extend(detail(&tr.anchor.snippet, dim));
                 }
-            } else {
-                let body = if tr.status == ThreadStatus::Reopened {
-                    tr.replies
-                        .last()
-                        .map_or(tr.body.as_str(), |r| r.body.as_str())
-                } else {
-                    &tr.body
-                };
-                let summary = body.lines().next().unwrap_or_default();
-                lines.push(Line::styled(
-                    format!("    {}", truncate_ellipsis(summary, width - 4)),
-                    body_style,
-                ));
+                lines.push(Line::default());
             }
             targets.push((start..lines.len(), &tr.id));
         }
+        lines.push(Line::default());
+        let mut notes: Vec<&str> =
+            app.selected_drafts().filter_map(|tr| tr.review_note.as_deref()).collect();
+        notes.dedup();
+        for note in &notes {
+            lines.extend(detail(note, text));
+        }
+        if notes.is_empty() {
+            lines.push(Line::styled("   e adds a note for the batch", dim));
+        }
     }
-    let linked = app.preview_agent();
-    let controls_width =
-        45 + usize::from(app.rex.is_some()) * 10 + usize::from(linked.is_some()) * 20;
-    let footer_height = if edit.is_none() && width < controls_width {
-        2
-    } else {
-        1
-    };
+
     let gap = u16::from(area.height >= 16);
     let header = if edit.is_some() { 0 } else { 1 + gap };
+    let buttons: Vec<(KeyCode, String)> = if edit.is_some() {
+        vec![(KeyCode::Enter, " Enter  Save note ".into()), (KeyCode::Esc, "Esc cancel".into())]
+    } else {
+        let mut buttons = Vec::new();
+        if app.batch.offer.is_some() {
+            buttons.push((KeyCode::Char('Q'), " Q  Send when idle ".into()));
+        } else if selected == 0 {
+            buttons.push((KeyCode::Char('A'), " A  Include all ".into()));
+        } else if linked {
+            buttons.push((KeyCode::Enter, format!(" Enter  Send {selected} ")));
+        } else if app.rex.is_some() {
+            buttons.push((KeyCode::Enter, " Enter  Choose agent ".into()));
+        } else {
+            buttons.push((KeyCode::Enter, format!(" Enter  Copy {selected} ")));
+        }
+        buttons.push((KeyCode::Char(' '), "Space include".into()));
+        if selected > 0 {
+            buttons.push((KeyCode::Char('e'), "e note".into()));
+            buttons.push((KeyCode::Char('y'), "y copy".into()));
+        }
+        if app.rex.is_some() {
+            buttons.push((KeyCode::Char('@'), "@ agent".into()));
+        }
+        if linked && selected > 0 {
+            buttons.push((KeyCode::Char('s'), "s paste only".into()));
+        }
+        buttons
+    };
+    // Buttons that do not fit wrap to a second row.
+    let mut rows = 1;
+    let mut x = 0;
+    for (_, label) in &buttons {
+        if x > 0 && x + label.width() > width {
+            (rows, x) = (rows + 1, 0);
+        }
+        x += label.width() + 3;
+    }
+    let footer_height = if rows > 1 { 2 } else { 1 };
     if edit.is_some() {
-        let min_rows = 4.min(usize::from(
-            popup
-                .capacity()
-                .height
-                .saturating_sub(header + footer_height + gap),
-        ));
-        lines.resize_with(lines.len().max(min_rows), Line::default);
+        let room = popup.capacity().height.saturating_sub(header + footer_height + gap);
+        lines.resize_with(lines.len().max(4.min(room.into())), Line::default);
     }
     let hint = if edit.is_some() {
-        "Shift+Enter newline"
+        "Shift+Enter new line"
     } else if width < 58 {
-        "j/k move · Enter details · A all"
+        "l details   Esc close"
     } else {
-        "j/k move · Enter details · A all · D delete · PgUp/Dn scroll"
+        "j/k move   l details   A all   D delete   Esc close"
+    };
+    let popup = if edit.is_some() {
+        popup
+    } else {
+        popup.note(format!("{selected} of {count} selected"))
     };
     let inner = popup.draw(
         frame,
@@ -169,31 +181,32 @@ pub(super) fn draw(
     ])
     .areas(inner);
     if edit.is_none() {
-        let recipient = match &linked {
-            Some(label) => format!("To  {label}"),
-            None if app.rex.is_some() => "No agent selected · @ choose".into(),
-            None => "Local drafts · y copies only".into(),
-        };
+        let agent = Style::default().fg(t.accent);
+        let warn = Style::default().fg(t.changed_fg);
         let line = if let Some(offer) = &app.batch.offer {
-            format!(
-                "Busy · Q queue {} → #{}",
-                if offer.submit { "submit" } else { "paste" },
-                crate::rex::short_block_id(&offer.block)
-            )
+            let how = if offer.submit { "sends" } else { "pastes" };
+            let name = app.agent_name();
+            Line::styled(format!("!  {name} is busy. Q {how} this when it is idle."), warn)
+        } else if linked {
+            let label = app.linked_agent_display().unwrap_or_default();
+            let about = match label.split_once(" · ") {
+                Some((_, about)) => about,
+                None if label.starts_with('#') => &label,
+                None => "",
+            };
+            let about = truncate_ellipsis(about, width.saturating_sub(9 + app.agent_name().width()));
+            Line::from(vec![
+                Span::styled("To  ", dim),
+                Span::styled(format!("{} ", cards::AGENT), agent),
+                Span::styled(app.agent_name(), agent.add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  {about}"), dim),
+            ])
+        } else if app.rex.is_some() {
+            Line::styled("No agent linked yet", dim)
         } else {
-            recipient
+            Line::styled("Not connected to Rex, so you can only copy them", dim)
         };
-        frame.render_widget(
-            Line::styled(
-                truncate_ellipsis(&line, width),
-                if app.batch.offer.is_some() {
-                    Style::default().fg(t.changed_fg)
-                } else {
-                    muted
-                },
-            ),
-            to,
-        );
+        frame.render_widget(line, to);
     }
     let max = lines.len().saturating_sub(body.height as usize);
     let start = if let Some((_, cursor_row)) = edit_cursor {
@@ -226,13 +239,8 @@ pub(super) fn draw(
         }
     }
     drop(map);
-    for (row, line) in lines
-        .into_iter()
-        .skip(start)
-        .take(body.height as usize)
-        .enumerate()
-    {
-        frame.render_widget(line, Rect::new(body.x, body.y + row as u16, body.width, 1));
+    for (line, row) in lines.into_iter().skip(start).zip(body.rows()) {
+        frame.render_widget(line, row);
     }
     if let Some((cursor_col, cursor_row)) = edit_cursor
         && (start..start + body.height as usize).contains(&cursor_row)
@@ -244,58 +252,19 @@ pub(super) fn draw(
             body.y.saturating_add((cursor_row - start) as u16),
         );
     }
-    let mut spans = Vec::new();
-    let mut row = Rect::new(footer.x, footer.y, footer.width, 1);
-    let mut x = row.x;
-    let mut button = |code, label: &str, style| {
-        if x + label.width() as u16 > footer.right() {
-            if row.bottom() == footer.bottom() {
-                return;
-            }
-            frame.render_widget(Paragraph::new(Line::from(std::mem::take(&mut spans))), row);
-            row.y += 1;
-            x = row.x;
+    let (mut x, mut y) = (footer.x, footer.y);
+    for (code, label) in buttons {
+        let size = label.width() as u16;
+        if x > footer.x && x + size > footer.right() {
+            (x, y) = (footer.x, y + 1);
         }
-        push_header_span(
-            &mut spans,
-            &mut x,
-            row,
-            label.to_owned(),
-            style,
-            app,
-            Some(ClickTarget::PreviewAction(code)),
-        );
-        push_header_span(&mut spans, &mut x, row, " ".into(), muted, app, None);
-    };
-    if edit.is_some() {
-        button(KeyCode::Enter, " Enter Save ", chip_primary_style(t));
-        button(KeyCode::Esc, " Esc Cancel ", chip_accent_style(t));
-    } else {
-        let action = chip_accent_style(t);
-        let compact = width < 44;
-        button(
-            KeyCode::Char(' '),
-            if compact {
-                " Space ± "
-            } else {
-                " Space toggle "
-            },
-            action,
-        );
-        if selected > 0 {
-            button(KeyCode::Char('e'), " e Note ", action);
-            button(KeyCode::Char('y'), " y Copy ", action);
-        } else {
-            button(KeyCode::Char('A'), " A All ", action);
+        if y >= footer.bottom() {
+            break;
         }
-        if selected > 0 && linked.is_some() {
-            button(KeyCode::Char('s'), " s Paste ", action);
-            button(KeyCode::Char('S'), " S Submit ", chip_primary_style(t));
-        }
-        if app.rex.is_some() {
-            button(KeyCode::Char('@'), " @ Agent ", action);
-        }
-        button(KeyCode::Esc, " Esc Close ", muted);
+        let rect = Rect::new(x, y, size, 1).intersection(footer);
+        let style = if label.starts_with(' ') { button_style(t, t.accent) } else { dim };
+        app.hit_map.borrow_mut().push(rect, ClickTarget::PreviewAction(code));
+        frame.render_widget(key_label(t, &label, style), rect);
+        x += size + 3;
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), row);
 }

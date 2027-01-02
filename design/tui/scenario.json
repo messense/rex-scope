@@ -1,0 +1,66 @@
+{
+  "agent": "codex · Delete key",
+  "round": 2,
+  "brief": {
+    "summary": "Delete acts like Backspace. ← and → switch panes when there is nothing left to fold.",
+    "steps": [
+      {"file": "src/tui/keymap.rs", "note": "New keys for folding and switching panes"},
+      {"file": "src/tui/mod.rs", "note": "Left and Right move focus"}
+    ],
+    "annotations": [
+      {"file": "CHANGELOG.md", "priority": "low", "reason": "Release notes"},
+      {"file": "Cargo.toml", "priority": "low", "reason": "Version bump"}
+    ],
+    "checks_run": ["cargo test"]
+  },
+  "files": [
+    {"path": "src/tui/keymap.rs", "added": 3, "deleted": 2},
+    {"path": "src/tui/mod.rs", "added": 27, "deleted": 5, "changes": 5},
+    {"path": "src/tui/browse.rs", "added": 12, "deleted": 2, "changes": 2},
+    {"path": "src/tui/folds.rs", "added": 5, "deleted": 1, "reviewed": true},
+    {"path": "src/tui/render.rs", "added": 59, "deleted": 0, "changes": 2},
+    {"path": "src/tui/rounds.rs", "added": 1, "deleted": 1, "reviewed": true},
+    {"path": "src/kitty.rs", "added": 1, "deleted": 0, "reviewed": true},
+    {"path": "CHANGELOG.md", "added": 6, "deleted": 2},
+    {"path": "Cargo.toml", "added": 1, "deleted": 1},
+    {"path": "Cargo.lock", "added": 1, "deleted": 1, "muted": true}
+  ],
+  "open": {
+    "line_count": 760,
+    "unchanged_symbols": 13,
+    "symbols": [
+      {"kind": "const", "name": "BINDINGS", "signature": "pub(super) const BINDINGS: &[Binding]", "start_line": 186, "end_line": 290, "added": 2, "deleted": 2},
+      {"kind": "fn", "name": "chord", "signature": "fn chord(key: KeyEvent) -> Option<String>", "start_line": 364, "end_line": 399, "added": 1, "deleted": 0}
+    ],
+    "hunks": [
+      {
+        "header": "@@ -197,4 +197,4 @@ pub(super) const BINDINGS: &[Binding] = {",
+        "lines": [
+          " bind(Move, Activate, &[\"Enter\"], \"Open, or expand and collapse\"),",
+          ["-bind(Move, Collapse, &[\"h\", \"Left\", \"Backspace\"], \"Collapse or expand\"),", "expand"],
+          ["-bind(Move, Expand, &[\"l\", \"Right\"], \"Collapse or expand\"),", "expand"],
+          ["+bind(Move, Collapse, &[\"h\", \"Left\", \"Backspace\", \"Delete\"], \"Collapse, expand, or switch pane\"),", ", \"Delete\"", ", expand, ", "switch pane"],
+          ["+bind(Move, Expand, &[\"l\", \"Right\"], \"Collapse, expand, or switch pane\"),", ", expand, ", "switch pane"],
+          " bind(Move, SwitchPane, &[\"Tab\"], \"Switch pane, or view when the rail is hidden\"),"
+        ]
+      },
+      {
+        "header": "@@ -374,2 +374,3 @@ fn chord(key: KeyEvent) -> Option<String> {",
+        "lines": [
+          "     | KeyCode::Backspace",
+          "+    | KeyCode::Delete",
+          "     | KeyCode::Left"
+        ]
+      }
+    ]
+  },
+  "threads": [
+    {
+      "intent": "question",
+      "line": 198,
+      "body": "Does this steal Left from folding?",
+      "reply": "No. Left folds first, and only moves to the file list when there is nothing left to fold."
+    },
+    {"intent": "fix", "line": 375, "body": "Cover Delete in the key test.", "reply": "Added it."}
+  ]
+}

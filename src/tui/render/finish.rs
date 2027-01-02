@@ -1,0 +1,120 @@
+//! Shown in place of the code once everything is reviewed.
+
+use super::*;
+
+/// What is left open, in the words of the summary people copy.
+fn open_items(app: &App) -> Vec<(String, &'static str)> {
+    let count = |matches: fn(ThreadStatus) -> bool| {
+        app.state.threads.iter().filter(|tr| matches(tr.status)).count()
+    };
+    let drafts = count(ThreadStatus::is_pending_send);
+    let open = count(|s| s != ThreadStatus::Resolved) - drafts;
+    let mut items = Vec::new();
+    if drafts > 0 {
+        items.push((format!("{} not sent", plural(drafts, "draft")), "p reviews and sends them"));
+    }
+    if open > 0 {
+        items.push((format!("{} still open", plural(open, "thread")), "d lists them"));
+    }
+    items
+}
+
+fn reviewed(app: &App) -> String {
+    let (_, total, _) = app.review_progress();
+    let files = app
+        .diffs
+        .iter()
+        .filter(|f| !f.muted && !app.transient_paths.contains(&f.path))
+        .count();
+    format!("{} in {}", plural(total, "change"), plural(files, "file"))
+}
+
+fn checks(app: &App) -> Option<String> {
+    let checks = &app.state.brief.as_ref()?.checks_run;
+    (!checks.is_empty()).then(|| checks.join(", "))
+}
+
+pub(crate) fn summary(app: &App) -> String {
+    let mut out = format!("Reviewed {}.\n", reviewed(app));
+    for tr in &app.state.threads {
+        let body = tr.body.lines().next().unwrap_or_default();
+        let status = tr.status.label().replace('_', " ");
+        out.push_str(&format!("- {} ({status}) {}: {body}\n", tr.id, tr.anchor.location()));
+    }
+    if let Some(checks) = checks(app) {
+        out.push_str(&format!("{} reported these checks: {checks}\n", app.agent_name()));
+    }
+    out
+}
+
+pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let t = &app.theme;
+    let dim = Style::default().fg(t.text_dim);
+    let bold = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
+    let warn = Style::default().fg(t.changed_fg).add_modifier(Modifier::BOLD);
+    let agent = app.agent_name();
+    let mut lines = vec![
+        Line::styled("That’s everything.", bold),
+        Line::styled(reviewed(app), dim),
+        Line::default(),
+    ];
+
+    let replies = app.state.threads.iter().flat_map(|tr| &tr.replies);
+    let replied = replies.filter(|r| r.author == ReplyAuthor::Agent).count();
+    let name_w = agent.width().max(3) + 2;
+    let mut person = |icon: &str, name: &str, color, what: String| {
+        let style = Style::default().fg(color);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{icon} "), style),
+            Span::styled(format!("{name:<name_w$}"), style.add_modifier(Modifier::BOLD)),
+            Span::styled(what, Style::default().fg(t.text)),
+        ]));
+    };
+    let asked = app.state.threads.len();
+    let resolved = app.state.threads.iter().filter(|tr| tr.status == ThreadStatus::Resolved).count();
+    person(cards::YOU, "You", t.you_fg, match (asked, resolved) {
+        (0, _) => "had no comments".into(),
+        (1, 1) => "left 1 comment, resolved".into(),
+        (2, 2) => "left 2 comments, both resolved".into(),
+        (n, r) if n == r => format!("left {n} comments, all resolved"),
+        (n, r) => format!("left {}, {r} resolved", plural(n, "comment")),
+    });
+    if replied > 0 {
+        let times = plural(replied, "time");
+        person(cards::AGENT, &agent, t.accent, format!("replied {times} in {}", plural(app.state.round as usize, "round")));
+    }
+    lines.push(Line::default());
+
+    let mut notes: Vec<(String, String)> =
+        open_items(app).into_iter().map(|(what, how)| (what, how.into())).collect();
+    if let Some(checks) = checks(app) {
+        notes.push((
+            format!("Not checked here: {checks}"),
+            format!("{agent} reported it. Run it yourself to be sure."),
+        ));
+    }
+    for (what, how) in notes {
+        lines.push(Line::from(vec![Span::styled("!  ", warn), Span::styled(what, warn)]));
+        lines.push(Line::styled(format!("   {how}"), dim));
+        lines.push(Line::default());
+    }
+
+    let y = area.y + (lines.len() as u16).min(area.height.saturating_sub(1));
+    frame.render_widget(Paragraph::new(lines), area);
+    let row = Rect { y, height: 1, ..area }.intersection(area);
+    let buttons = [
+        (" Enter  Close review ", KeyCode::Enter, button_style(t, t.accent)),
+        ("y copy summary", KeyCode::Char('y'), dim),
+        ("Esc keep looking", KeyCode::Esc, dim),
+    ];
+    let mut x = row.x;
+    for (label, key, style) in buttons {
+        let rect = Rect::new(x, row.y, label.len() as u16, 1);
+        if rect.right() > row.right() {
+            break;
+        }
+        app.hit_map.borrow_mut().push(rect, ClickTarget::FinishAction(key));
+        frame.render_widget(key_label(t, label, style), rect);
+        x += label.len() as u16 + 3;
+    }
+}

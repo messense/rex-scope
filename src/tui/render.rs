@@ -5,31 +5,36 @@ mod notes;
 mod threads;
 pub(super) mod popup;
 use popup::Popup;
+mod cards;
 mod composer;
+mod finish;
+pub(super) use finish::summary as finish_summary;
 mod footer;
 mod header;
 mod help;
 
-use super::display::{CodeRow, line_num_width, split_gutter, unified_gutter, wrap_spans};
+use super::display::{CodeRow, gutter_width, line_num_width, pane_padding, wrap_spans};
 use crate::highlight::{self, StyledSpan, TokenKind};
 use crate::lsp::{HoverInfo, LspLocation};
 use crate::model::{
     DiffLineKind, FileDiff, ReplyAuthor, ReviewBrief, ReviewSalience, ReviewThread, SymbolChange,
-    ThreadIntent, ThreadStatus, review_key,
+    SymbolNode, ThreadIntent, ThreadStatus, review_key,
 };
 use crate::rex::{AgentActivity, AgentPane};
+use crate::symbols::LOOSE_KIND;
 use crate::theme::Theme;
 use crate::tui::{
     App, ClickTarget, ComposerField, ComposerMode, ComposerState, ContentMatch, DiffLayout,
     DiffRow, FileSearchHit, Focus, NARROW_WIDTH_THRESHOLD, Overlay, QuickSearchState, RailEntry,
-    ScopeMenuItem, SearchMode, SplitRow, SplitSide, SymbolTreeRow, ViewMode,
+    ScopeMenuItem, SearchMode, SplitRow, SplitSide, SymbolTreeRow, ViewMode, rail_grouped, rail_indent,
 };
 use crate::vcs::{BranchInfo, CommitInfo};
+use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -47,75 +52,110 @@ fn with_opt_bg(style: Style, bg: Option<Color>) -> Style {
     }
 }
 
-fn chip_accent_style(t: &Theme) -> Style {
-    if t.uses_no_color() {
-        return Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+
+
+
+
+
+/// A choice in a row of tabs or switches.
+fn tab_style(t: &Theme, active: bool) -> Style {
+    if !active {
+        return Style::default().fg(t.text_dim);
     }
-    let bg = opt_bg(t.accent_soft_bg).unwrap_or(t.selected_bg);
-    let fg = if opt_bg(t.accent_soft_bg).is_some() {
-        t.accent
-    } else {
-        t.selected_fg
-    };
-    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+    let style = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    if t.uses_no_color() { style.add_modifier(Modifier::UNDERLINED) } else { style }
 }
 
-fn chip_thread_style(t: &Theme) -> Style {
+/// The one filled button of a card or popup.
+fn button_style(t: &Theme, color: Color) -> Style {
+    let style = Style::default().add_modifier(Modifier::BOLD);
     if t.uses_no_color() {
-        return Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-    }
-    let bg = opt_bg(t.thread_bg).unwrap_or(t.selected_bg);
-    let fg = if opt_bg(t.thread_bg).is_some() {
-        t.thread_fg
+        style.add_modifier(Modifier::REVERSED)
     } else {
-        t.selected_fg
-    };
-    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+        style.fg(t.button_fg).bg(color)
+    }
 }
 
-fn chip_primary_style(t: &Theme) -> Style {
-    if t.uses_no_color() {
-        return Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+/// `key label`, with the key in bold text. A label that starts with a space is a button.
+fn key_label(t: &Theme, text: &str, style: Style) -> Line<'static> {
+    match text.split_once(' ') {
+        Some((key, label)) if !key.is_empty() => Line::from(vec![
+            Span::styled(key.to_owned(), Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {label}"), style),
+        ]),
+        _ => Line::styled(text.to_owned(), style),
     }
-    Style::default()
-        .fg(t.selected_fg)
-        .bg(t.selected_bg)
-        .add_modifier(Modifier::BOLD)
-}
-
-fn chip_positive_style(t: &Theme) -> Style {
-    if t.uses_no_color() {
-        return Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-    }
-    let bg = opt_bg(t.added_bg).unwrap_or(t.selected_bg);
-    let fg = if opt_bg(t.added_bg).is_some() {
-        t.added_fg
-    } else {
-        t.selected_fg
-    };
-    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
 }
 
 pub(super) fn list_selection_style(t: &Theme, selected: bool, focused: bool) -> Style {
-    if t.uses_no_color() {
-        return if selected && focused {
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else if selected {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-    }
-    if selected && focused {
-        Style::default()
-            .bg(t.selected_bg)
-            .fg(t.selected_fg)
-            .add_modifier(Modifier::BOLD)
-    } else if selected {
-        Style::default().bg(t.selected_unfocused_bg).fg(t.text)
-    } else {
+    if !selected {
         Style::default().fg(t.text)
+    } else if t.uses_no_color() {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else if focused {
+        Style::default().bg(t.selected_bg).fg(t.selected_fg)
+    } else {
+        Style::default().bg(t.selected_unfocused_bg).fg(t.text)
     }
+}
+
+/// `left`, then `right` against the right edge with two spaces between its parts. Drops parts of
+/// `right` from its start until the row fits.
+fn spread(
+    mut left: Vec<Span<'static>>,
+    mut right: Vec<(String, Style)>,
+    width: usize,
+) -> Line<'static> {
+    let used: usize = left.iter().map(Span::width).sum();
+    let size = |right: &[(String, Style)]| {
+        right.iter().map(|(s, _)| s.width()).sum::<usize>() + right.len().saturating_sub(1) * 2
+    };
+    while !right.is_empty() && used + 2 + size(&right) > width {
+        right.remove(0);
+    }
+    left.push(Span::raw(" ".repeat(width.saturating_sub(used + size(&right)))));
+    for (i, (text, style)) in right.into_iter().enumerate() {
+        if i > 0 {
+            left.push(Span::raw("  "));
+        }
+        left.push(Span::styled(text, style));
+    }
+    Line::from(left)
+}
+
+/// `+added` and `−deleted`, each right-aligned to `width` cells.
+fn counts(t: &Theme, added: usize, deleted: usize, width: usize) -> [Span<'static>; 2] {
+    [("+", added, t.added_fg), ("−", deleted, t.deleted_fg)].map(|(sign, count, color)| {
+        let text = if count > 0 { format!("{sign}{count}") } else { String::new() };
+        Span::styled(format!("{text:>width$}"), Style::default().fg(color))
+    })
+}
+
+pub(super) fn counts_width(added: usize, deleted: usize) -> usize {
+    (decimal_digits(added.max(deleted)) + 1).max(4)
+}
+
+/// Shows that an item was reviewed, or else whether it was added, deleted or renamed.
+fn review_mark(t: &Theme, reviewed: bool, change: &'static str) -> Span<'static> {
+    let (mark, color) = match change {
+        _ if reviewed => ("✓", t.added_fg),
+        "A" => ("A", t.added_fg),
+        "D" => ("D", t.deleted_fg),
+        "R" => ("R", t.changed_fg),
+        _ => ("·", t.text_dim),
+    };
+    Span::styled(mark, Style::default().fg(color))
+}
+
+/// Who spoke last in the open threads, if anyone.
+fn thread_icon<'a>(threads: impl Iterator<Item = &'a ReviewThread>) -> Option<Span<'static>> {
+    let mut open = threads.filter(|tr| tr.status != ThreadStatus::Resolved).peekable();
+    open.peek()?;
+    Some(if open.any(|tr| tr.status.is_waiting_on_human()) {
+        Span::raw(cards::AGENT)
+    } else {
+        Span::raw(cards::YOU)
+    })
 }
 
 pub(super) fn modal_block_style(t: &Theme) -> Style {
@@ -140,25 +180,20 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         return;
     }
 
-    let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(if area.height >= 24 { 2 } else { 1 }),
-            Constraint::Min(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(header::height(area)),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(area);
 
-    draw_header(frame, root[0], app);
-    let mut body = root[1];
-    if area.height >= 32 {
-        body.height -= 1;
-    }
+    app.refresh_natural_rail_width();
+    header::draw(frame, header, app, area.width);
     draw_body(frame, body, app, area.width);
     app.highlight_drag(frame);
-    footer::draw(frame, root[2], app);
+    footer::draw(frame, footer, app);
 
-    if app.has_blocking_modal() {
+    if app.has_blocking_modal() && app.overlay != Overlay::Finish {
         app.hit_map.borrow_mut().clear_for_modal();
     } else if app.composer.is_some() {
         app.hit_map.borrow_mut().regions.retain(|(_, target)| {
@@ -172,11 +207,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         search.draw(frame, area, app);
     } else {
         match &app.overlay {
-            Overlay::None => {}
+            Overlay::None | Overlay::Finish => {}
             Overlay::Preview { scroll, edit } => batch::draw(frame, area, app, *scroll, edit.as_ref()),
             Overlay::PullRequest => super::pr::draw(frame, area, app),
             Overlay::Threads { selected, scroll } => threads::draw(frame, area, app, *selected, *scroll),
-            Overlay::Help { scroll, filter } => help::draw(frame, area, app, *scroll, filter.as_ref()),
+            Overlay::Help { all: false, .. } => help::draw_short(frame, area, app),
+            Overlay::Help { scroll, filter, .. } => help::draw(frame, area, app, *scroll, filter.as_ref()),
             Overlay::ScopeMenu { selected, commits } => {
                 draw_scope_menu_overlay(frame, area, app, *selected, commits);
             }
@@ -218,204 +254,41 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     }
 }
 
-fn push_header_span(
-    spans: &mut Vec<Span<'static>>,
-    x: &mut u16,
-    area: Rect,
-    text: String,
-    style: Style,
-    app: &App,
-    target: Option<ClickTarget>,
-) {
-    let w = text.width() as u16;
-    if let Some(t) = target
-        && *x < area.x.saturating_add(area.width)
-    {
-        let clamped_w = w.min(area.x.saturating_add(area.width).saturating_sub(*x));
-        app.hit_map
-            .borrow_mut()
-            .push(Rect::new(*x, area.y, clamped_w, 1), t);
-    }
-    *x = x.saturating_add(w);
-    spans.push(Span::styled(text, style));
-}
 
-fn view_tab_icon(mode: ViewMode) -> &'static str {
-    match mode {
-        ViewMode::SymbolTree => "1 ├",
-        ViewMode::SymbolDiff => "2 Δ",
-        ViewMode::FullFileDiff => "3 ≡",
-    }
-}
 
-fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let t = &app.theme;
-    let (reviewed, total, _) = app.review_progress();
-    let open_threads = app
-        .state
-        .threads
-        .iter()
-        .filter(|tr| tr.status != ThreadStatus::Resolved)
-        .count();
-    let pending_drafts = app.pending_send_count();
-    let rail_visible = app.is_rail_visible(area.width);
-    let has_symbols = app.active_file_has_symbols();
-    let is_image_view = app.active_binary_image_meta().is_some();
-
-    let bar_style = Style::default().fg(t.text);
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut x = area.x;
-
-    push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
-
-    if !rail_visible {
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            "[Files z]".into(),
-            bar_style.fg(t.accent),
-            app,
-            Some(ClickTarget::ToggleRail),
-        );
-        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
-
-        let file_pos = if app.diffs.is_empty() {
-            String::new()
-        } else {
-            format!("{}/{}", app.active_file_idx + 1, app.diffs.len())
-        };
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            file_pos,
-            bar_style.fg(t.text_muted),
-            app,
-            None,
-        );
-        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
-
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            format!("[{}]", truncate_ellipsis(&app.scope_pill_label(), 12)),
-            bar_style.fg(t.text_dim),
-            app,
-            Some(ClickTarget::OpenScopeMenu),
-        );
-        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
-
-        let view_click = has_symbols.then_some(ClickTarget::SetView(match app.view_mode {
-            ViewMode::SymbolTree => ViewMode::FullFileDiff,
-            ViewMode::SymbolDiff | ViewMode::FullFileDiff => ViewMode::SymbolTree,
-        }));
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            view_tab_icon(app.view_mode).into(),
-            bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
-            app,
-            view_click,
-        );
-        let split_label = " [Split→Unified]";
-        if !is_image_view
-            && matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
-            && app.is_split_degraded(area.width)
-            && split_label.width() <= usize::from(area.right().saturating_sub(x))
-        {
-            push_header_span(
-                &mut spans,
-                &mut x,
-                area,
-                split_label.into(),
-                bar_style.fg(t.text_dim),
-                app,
-                Some(ClickTarget::ToggleDiffLayout),
-            );
-        }
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            format!(" {reviewed}/{total}"),
-            bar_style.fg(t.text_dim),
-            app,
-            None,
-        );
-        let remaining = usize::from(area.right().saturating_sub(x));
-        let draft_label = format!("[{pending_drafts} drafts · Preview]");
-        if app.store.is_some() && pending_drafts > 0 && remaining > draft_label.width() {
-            push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
-            push_header_span(
-                &mut spans,
-                &mut x,
-                area,
-                draft_label,
-                chip_thread_style(t),
-                app,
-                Some(ClickTarget::SendAllPending),
-            );
-        } else if pending_drafts == 0 && app.pending_paste_submit.is_some() && remaining > "[Submit pasted (S)]".len() {
-            push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
-            push_header_span(
-                &mut spans,
-                &mut x,
-                area,
-                "[Submit pasted (S)]".into(),
-                chip_thread_style(t),
-                app,
-                Some(ClickTarget::SendAllPending),
-            );
-        } else if open_threads > 0 {
-            push_header_span(
-                &mut spans,
-                &mut x,
-                area,
-                format!(" {open_threads}T"),
-                bar_style.fg(t.thread_fg).add_modifier(Modifier::BOLD),
-                app,
-                Some(ClickTarget::OpenThreadsOverlay),
-            );
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)).style(bar_style), area);
-        return;
-    }
-
-    header::draw_wide(frame, area, app);
-}
 
 fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
+    // Lines up with the last header row, so the divider meets the rule above it.
+    let inset = |area: Rect| {
+        let top = u16::from(area.height >= 20);
+        let bottom = u16::from(area.height >= 28);
+        Rect { y: area.y + top, height: area.height - top - bottom, ..area }
+    };
     if app.is_rail_visible(area.width) {
-        let (entries, natural) = if let Some(tree) = &app.browse.tree {
-            (None, tree.natural_width())
-        } else {
-            let (entries, natural) = app.cached_rail_entries_and_width();
-            (Some(entries), natural)
-        };
-        app.display.set_natural_width(natural);
         let rail_width = app.display.rail_width(area.width);
-        let panes = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(rail_width), Constraint::Min(24)])
-            .split(area);
-
-        draw_file_rail(frame, panes[0], app, frame_width, entries.as_deref());
-        draw_main_pane(frame, panes[1], app, frame_width);
+        let [rail, main] =
+            Layout::horizontal([Constraint::Length(rail_width), Constraint::Min(24)]).areas(area);
+        let color = if app.focus == Focus::FileRail {
+            app.theme.border_active
+        } else {
+            app.theme.border_inactive
+        };
+        let divider = Block::default()
+            .borders(Borders::RIGHT)
+            .border_style(Style::default().fg(color));
+        frame.render_widget(divider, rail);
+        draw_file_rail(frame, inset(rail), app, frame_width);
+        draw_main_pane(frame, inset(main), app, frame_width);
     } else {
-        draw_main_pane(frame, area, app, frame_width);
+        draw_main_pane(frame, inset(area), app, frame_width);
     }
 }
 
-fn draw_file_rail(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    app: &App,
-    frame_width: u16,
-    precomputed: Option<&[RailEntry]>,
-) {
+pub(super) fn muted_label(count: usize, shown: bool) -> String {
+    format!("{}{}", plural(count, "generated file"), if shown { "" } else { " hidden" })
+}
+
+fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
     let t = &app.theme;
     app.hit_map.borrow_mut().rail_area = Some(area);
     if let Some(tree) = &app.browse.tree {
@@ -423,139 +296,75 @@ fn draw_file_rail(
         return;
     }
 
-    let focused = app.focus == Focus::FileRail;
-    let border_style = if focused {
-        Style::default().fg(t.border_active)
-    } else {
-        Style::default().fg(t.border_inactive)
-    };
-    let filter = filter_label(app);
-    let rail_title = if !filter.is_empty() {
-        format!(" Files · {filter} ")
-    } else if app.focus_only {
-        format!(" Files ({}) [Focus] ", app.diffs.len())
-    } else {
-        format!(" Files ({}) ", app.diffs.len())
-    };
+    let dim = Style::default().fg(t.text_dim);
+    let title_style = dim.add_modifier(Modifier::BOLD);
+    let entries = app.rail_entries();
+    let grouped = rail_grouped(&entries);
+    let mut inner = Rect { width: area.width.saturating_sub(1), ..area };
     let show_close = frame_width < NARROW_WIDTH_THRESHOLD && area.width >= 10 && area.height >= 4;
-    let has_header_row = area.height >= 22 || show_close;
-    let mut block = Block::default()
-        .title(rail_title)
-        .title_style(if focused {
-            Style::default().fg(t.text).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.text_dim)
-        })
-        .borders(Borders::RIGHT)
-        .padding(Padding::new(1, 0, u16::from(has_header_row), 0))
-        .border_style(border_style)
-        .style(Style::default().fg(t.text).bg(t.canvas_bg));
-
-    if show_close {
-        block = block.title_top(
-            Line::from(Span::styled("[×] ", Style::default().fg(t.text_muted))).right_aligned(),
-        );
-    }
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if show_close {
-        let close_x = area.right().saturating_sub(5);
-        app.hit_map
-            .borrow_mut()
-            .push(Rect::new(close_x, area.y, 3, 1), ClickTarget::ToggleRail);
-    }
-
-    let owned_entries;
-    let entries = match precomputed {
-        Some(entries) => entries,
-        None => {
-            owned_entries = app.rail_entries();
-            &owned_entries
-        }
+    let mut title = match filter_label(app) {
+        filter if !filter.is_empty() => format!("  Files · {filter}"),
+        _ if app.focus_only => "  Only where to start".into(),
+        _ if grouped && !show_close => String::new(),
+        _ => format!("  Files ({})", app.diffs.len()),
     };
+    if !title.is_empty() {
+        let row = Rect { height: 1, ..inner };
+        let mut close = Vec::new();
+        if show_close {
+            close.push(("× ".to_owned(), dim));
+            title = truncate_ellipsis(&title, usize::from(row.width).saturating_sub(4));
+            app.hit_map
+                .borrow_mut()
+                .push(Rect::new(row.right().saturating_sub(3), row.y, 3, 1), ClickTarget::ToggleRail);
+        }
+        let title = Span::styled(truncate_ellipsis(&title, row.width.into()), title_style);
+        frame.render_widget(spread(vec![title], close, row.width.into()), row);
+        inner.y += 1;
+        inner.height = inner.height.saturating_sub(1);
+    }
     if entries.is_empty() {
-        let msg = if app.nav.hide_tests { " gt show tests" } else if app.nav.filtered() {
-            " No matches · g/ paths"
+        let msg = if app.nav.hide_tests {
+            "  gt show tests"
+        } else if app.nav.filtered() {
+            "  No matches · g/ paths"
         } else if app.focus_only {
-            " No Focus files (I: all)"
+            "  Nothing marked · I shows all"
         } else {
-            " No changed files"
+            "  No changed files"
         };
-        frame.render_widget(
-            Paragraph::new(msg).style(Style::default().fg(t.text_muted)),
-            inner,
-        );
+        frame.render_widget(Paragraph::new(msg).style(dim), inner);
         return;
     }
 
-    let visible_height = inner.height as usize;
-    let scroll = keep_visible(&app.display.rail_top, app.rail_index, entries.len(), visible_height);
-    let total_w = inner.width as usize;
-    app.hit_map.borrow_mut().active_rail_entry = entries.get(app.rail_index).cloned();
-
-    // Align diff-stat and thread-badge columns across visible rail rows.
-    let (mut rail_added_w, mut rail_deleted_w, mut rail_thread_w) = (0usize, 0usize, 0usize);
-    for entry in entries.iter().skip(scroll).take(visible_height) {
-        match entry {
-            RailEntry::MutedHeader(_) => {}
-            RailEntry::Folder { added, deleted, .. } => {
-                if *added > 0 {
-                    rail_added_w = rail_added_w.max(decimal_digits(*added) + 1);
-                }
-                if *deleted > 0 {
-                    rail_deleted_w = rail_deleted_w.max(decimal_digits(*deleted) + 1);
-                }
-            }
-            RailEntry::File { file_idx, .. } => {
-                let file = &app.diffs[*file_idx];
-                if file.added > 0 {
-                    rail_added_w = rail_added_w.max(decimal_digits(file.added) + 1);
-                }
-                if file.deleted > 0 {
-                    rail_deleted_w = rail_deleted_w.max(decimal_digits(file.deleted) + 1);
-                }
-                let open_t = app
-                    .threads_for_file(&file.path)
-                    .into_iter()
-                    .filter(|tr| tr.status != ThreadStatus::Resolved)
-                    .count();
-                if open_t > 0 {
-                    rail_thread_w = rail_thread_w.max(decimal_digits(open_t) + 3);
-                }
-            }
-        }
-    }
-
-    let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(entries.len()));
-
-    for (vis_idx, (entry_idx, entry)) in entries
+    let visible = entries
         .iter()
         .enumerate()
-        .skip(scroll)
-        .take(visible_height)
-        .enumerate()
-    {
-        let row_y = inner.y.saturating_add(vis_idx as u16);
-        let row_rect = Rect::new(inner.x, row_y, inner.width, 1);
-        let selected = entry_idx == app.rail_index;
-        let row_style = list_selection_style(t, selected, focused);
+        .skip(keep_visible(&app.display.rail_top, app.rail_index, entries.len(), inner.height.into()))
+        .take(inner.height.into());
+    app.hit_map.borrow_mut().active_rail_entry = entries.get(app.rail_index).cloned();
+    let count_w = visible
+        .clone()
+        .map(|(_, entry)| match entry {
+            RailEntry::File { file_idx, .. } => {
+                counts_width(app.diffs[*file_idx].added, app.diffs[*file_idx].deleted)
+            }
+            RailEntry::Folder { added, deleted, .. } if !grouped => counts_width(*added, *deleted),
+            _ => 4,
+        })
+        .max()
+        .unwrap_or(4);
+    // One cell stays free before the divider.
+    let width = usize::from(inner.width).saturating_sub(1);
 
-        match entry {
+    for (row, (entry_idx, entry)) in inner.rows().zip(visible) {
+        let selected = entry_idx == app.rail_index;
+        let (left, right) = match entry {
+            RailEntry::Gap => continue,
             RailEntry::MutedHeader(count) => {
-                let caret = if app.show_muted { "▾" } else { "▸" };
-                app.hit_map
-                    .borrow_mut()
-                    .push(row_rect, ClickTarget::RailMutedToggle { entry_idx });
-                items.push(
-                    ListItem::new(Line::from(vec![Span::styled(
-                        format!(" {caret} Muted ({count}) [M]"),
-                        Style::default()
-                            .fg(t.text_muted)
-                            .add_modifier(Modifier::ITALIC),
-                    )]))
-                    .style(row_style),
-                );
+                app.hit_map.borrow_mut().push(row, ClickTarget::RailMutedToggle { entry_idx });
+                let label = muted_label(*count, app.show_muted);
+                (vec![Span::styled(format!("  {label}"), dim)], Vec::new())
             }
             RailEntry::Folder {
                 key,
@@ -567,265 +376,97 @@ fn draw_file_rail(
                 reviewed_count,
                 total_count,
             } => {
-                app.hit_map.borrow_mut().push(
-                    row_rect,
-                    ClickTarget::RailFolder {
-                        entry_idx,
-                        key: key.clone(),
-                    },
-                );
-
-                let indent = "  ".repeat(*depth);
-                let caret = if *collapsed { "▸" } else { "▾" };
-                let all_done = *total_count > 0 && reviewed_count == total_count;
-                let (rev_icon, rev_style) = if all_done {
-                    ("✓", Style::default().fg(t.added_fg))
-                } else {
-                    ("○", Style::default().fg(t.text_muted))
-                };
-
-                let mut stat_parts: Vec<(String, Style)> = Vec::new();
-                if *added > 0 || *deleted > 0 {
-                    push_aligned_rail_counts(
-                        &mut stat_parts,
-                        t,
-                        *added,
-                        *deleted,
-                        rail_added_w,
-                        rail_deleted_w,
-                        0,
-                        rail_thread_w,
-                    );
-                }
-
-                let prefix_spans = vec![
-                    Span::raw(format!(" {indent}")),
-                    Span::styled(caret, Style::default().fg(t.accent)),
-                    Span::raw(" "),
-                    Span::styled(rev_icon, rev_style),
-                    Span::raw(" "),
-                ];
-                let prefix_w: usize = prefix_spans.iter().map(Span::width).sum();
-                if !stat_parts.is_empty()
-                    && prefix_w + label.width() + stat_parts_width(&stat_parts) + 2 > total_w
-                {
-                    stat_parts.clear();
-                }
-                let right_len = stat_parts_width(&stat_parts);
-                let min_gap = usize::from(right_len > 0);
-                let avail_label = total_w
-                    .saturating_sub(prefix_w + right_len + min_gap + 1)
-                    .max(3);
-                let display_label = truncate_ellipsis(label, avail_label);
-                let used = prefix_w + display_label.width() + right_len + 1;
-                let pad = total_w.saturating_sub(used).max(min_gap);
-
-                let mut spans = prefix_spans;
-                spans.push(Span::styled(
-                    display_label,
-                    Style::default()
-                        .fg(t.accent)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                spans.push(Span::raw(" ".repeat(pad)));
-                push_stat_spans(&mut spans, stat_parts);
-                spans.push(Span::raw(" "));
-                items.push(ListItem::new(Line::from(spans)).style(row_style));
-            }
-            RailEntry::File {
-                file_idx,
-                depth,
-                name,
-            } => {
-                let file = &app.diffs[*file_idx];
-                let indent = "  ".repeat(*depth);
-                let (rev_icon, rev_style) = if app.is_file_reviewed(file) {
-                    ("✓", Style::default().fg(t.added_fg))
-                } else {
-                    ("○", Style::default().fg(t.text_muted))
-                };
-                let salience = app.file_salience(&file.path).map(|(p, _)| p);
-                let open_t = app
-                    .threads_for_file(&file.path)
-                    .into_iter()
-                    .filter(|tr| tr.status != ThreadStatus::Resolved)
-                    .count();
-
-                let is_transient = app.transient_paths.contains(&file.path);
-                let mut stat_parts: Vec<(String, Style)> = Vec::new();
-                if is_transient {
-                    stat_parts.push(("[repo]".to_string(), Style::default().fg(t.text_dim)));
-                }
-                if file.added > 0 || file.deleted > 0 {
-                    push_aligned_rail_counts(
-                        &mut stat_parts,
-                        t,
-                        file.added,
-                        file.deleted,
-                        rail_added_w,
-                        rail_deleted_w,
-                        open_t,
-                        rail_thread_w,
-                    );
-                } else if open_t > 0 {
-                    stat_parts.push((
-                        format!("{:>w$}", format!("[{open_t}T]"), w = rail_thread_w),
-                        Style::default().fg(t.thread_fg),
+                app.hit_map
+                    .borrow_mut()
+                    .push(row, ClickTarget::RailFolder { entry_idx, key: key.clone() });
+                let done = reviewed_count == total_count;
+                let mut left = vec![Span::raw(" ".repeat(2 + rail_indent(&entries, *depth)))];
+                let mut right = Vec::new();
+                if *collapsed || !grouped {
+                    let caret = if *collapsed { "▸ " } else { "▾ " };
+                    left.push(Span::styled(
+                        caret,
+                        if done { dim.fg(t.added_fg) } else { dim },
                     ));
+                    right.extend(counts(t, *added, *deleted, count_w));
                 }
-
-                let is_focus = salience == Some(ReviewSalience::Focus);
-                let focus_prefix_w = if is_focus { 2 } else { 0 };
-                let indent_w = indent.width();
-                let prefix_w = 5 + indent_w + focus_prefix_w;
-                if !stat_parts.is_empty()
-                    && prefix_w + name.width() + stat_parts_width(&stat_parts) + 2 > total_w
-                {
-                    stat_parts.clear();
-                    if is_transient {
-                        stat_parts.push(("[repo]".to_string(), Style::default().fg(t.text_dim)));
-                    }
-                    if open_t > 0 {
-                        stat_parts.push((
-                            format!("[{open_t}T]"),
-                            Style::default().fg(t.thread_fg),
-                        ));
-                    }
-                    if !stat_parts.is_empty()
-                        && prefix_w + name.width() + stat_parts_width(&stat_parts) + 2 > total_w
-                    {
-                        stat_parts.retain(|(label, _)| label != "[repo]");
-                    }
-                    if total_w < 14 {
-                        stat_parts.clear();
-                    }
-                }
-                let right_len = stat_parts_width(&stat_parts);
-                let min_gap = usize::from(right_len > 0);
-                let avail_name = total_w
-                    .saturating_sub(prefix_w + right_len + min_gap + 1)
-                    .max(3);
-                let display_name = truncate_ellipsis(name, avail_name);
-                let used = prefix_w + display_name.width() + right_len + 1;
-                let pad = total_w.saturating_sub(used).max(min_gap);
-
-                // Register full file row click first, then specific checkmark column on top.
+                left.push(Span::styled(label.clone(), title_style));
+                (left, right)
+            }
+            RailEntry::File { file_idx, depth, name } => {
+                let file_idx = *file_idx;
+                let file = &app.diffs[file_idx];
+                let indent = 2 + rail_indent(&entries, *depth);
                 {
                     let mut map = app.hit_map.borrow_mut();
-                    map.push(
-                        row_rect,
-                        ClickTarget::RailFileSelect {
-                            entry_idx,
-                            file_idx: *file_idx,
-                        },
-                    );
-                    let rev_x = inner.x.saturating_add((1 + indent_w) as u16);
-                    if rev_x < inner.x.saturating_add(inner.width) {
-                        map.push(
-                            Rect::new(rev_x, row_y, 2.min(inner.x + inner.width - rev_x), 1),
-                            ClickTarget::RailFileToggleReviewed {
-                                entry_idx,
-                                file_idx: *file_idx,
-                            },
-                        );
+                    map.push(row, ClickTarget::RailFileSelect { entry_idx, file_idx });
+                    let mark = Rect { x: row.x + indent as u16, width: 2, ..row };
+                    map.push(mark.intersection(row), ClickTarget::RailFileToggleReviewed { entry_idx, file_idx });
+                }
+                let reviewed = app.is_file_reviewed(file);
+                let mut right = Vec::new();
+                if let Some(icon) = thread_icon(app.threads_for_file(&file.path).into_iter()) {
+                    right.extend([icon, Span::raw(" ")]);
+                }
+                if app.transient_paths.contains(&file.path) {
+                    right.push(Span::styled("repo", dim));
+                } else {
+                    right.extend(counts(t, file.added, file.deleted, count_w));
+                }
+                let (dir, base) = name.rfind('/').map_or(("", name.as_str()), |i| name.split_at(i + 1));
+                let room = width.saturating_sub(indent + 2);
+                let size = |spans: &[Span<'_>]| 1 + spans.iter().map(Span::width).sum::<usize>();
+                // The name matters most, then who is waiting, then the counts, then the folder.
+                let dir = if name.width() + size(&right) > room { "" } else { dir };
+                if base.width() + size(&right) > room {
+                    let keep = usize::from(right.len() == 4) * 2;
+                    right.truncate(keep);
+                    if base.width() + size(&right) > room {
+                        right.clear();
                     }
                 }
-
-                let name_style = match salience {
-                    Some(ReviewSalience::Focus) => Style::default().add_modifier(Modifier::BOLD),
-                    Some(ReviewSalience::Low) if !selected => Style::default().fg(t.text_muted),
-                    _ => Style::default(),
+                let base_style = if reviewed {
+                    dim
+                } else if file_idx == app.active_file_idx {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
                 };
-
-                let mut spans = vec![
-                    Span::raw(format!(" {indent}")),
-                    Span::styled(rev_icon, rev_style),
+                let base = truncate_ellipsis(base, room.max(3));
+                let left = vec![
+                    Span::raw(" ".repeat(indent)),
+                    review_mark(t, reviewed, file.status.marker()),
                     Span::raw(" "),
-                    Span::styled(file.status.marker(), status_file_style(t, file)),
-                    Span::raw(" "),
+                    Span::styled(dir.to_owned(), dim),
+                    Span::styled(base, base_style),
                 ];
-                if is_focus {
-                    spans.push(Span::styled(
-                        "★ ",
-                        Style::default()
-                            .fg(t.focus_fg)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
-                spans.push(Span::styled(display_name, name_style));
-                spans.push(Span::raw(" ".repeat(pad)));
-                push_stat_spans(&mut spans, stat_parts);
-                spans.push(Span::raw(" "));
-                items.push(ListItem::new(Line::from(spans)).style(row_style));
+                (left, right)
             }
-        }
+        };
+        let used: usize = left.iter().chain(&right).map(Span::width).sum();
+        let mut line = left;
+        line.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+        line.extend(right);
+        let style = list_selection_style(t, selected, app.focus == Focus::FileRail);
+        frame.render_widget(Block::default().style(style), row);
+        frame.render_widget(Line::from(line).style(style), row);
     }
-
-    frame.render_widget(List::new(items), inner);
 }
 
 fn decimal_digits(n: usize) -> usize {
     n.checked_ilog10().map_or(1, |d| d as usize + 1)
 }
 
-fn symbol_line_span_width(start: u32, end: u32) -> usize {
-    let base = 1 + decimal_digits(start as usize);
-    if end > start {
-        base + 1 + decimal_digits(end as usize)
+fn line_span(sym: &SymbolNode) -> String {
+    if sym.end_line > sym.start_line {
+        format!("{}–{}", sym.start_line, sym.end_line)
     } else {
-        base
+        sym.start_line.to_string()
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_aligned_rail_counts(
-    parts: &mut Vec<(String, Style)>,
-    t: &Theme,
-    added: usize,
-    deleted: usize,
-    added_w: usize,
-    deleted_w: usize,
-    open_t: usize,
-    thread_w: usize,
-) {
-    if added_w > 0 {
-        let cell = if added > 0 {
-            format!("{:>w$}", format!("+{added}"), w = added_w)
-        } else {
-            " ".repeat(added_w)
-        };
-        parts.push((cell, Style::default().fg(t.added_fg)));
-    }
-    if deleted_w > 0 {
-        let cell = if deleted > 0 {
-            format!("{:>w$}", format!("-{deleted}"), w = deleted_w)
-        } else {
-            " ".repeat(deleted_w)
-        };
-        parts.push((cell, Style::default().fg(t.deleted_fg)));
-    }
-    if thread_w > 0 {
-        let cell = if open_t > 0 {
-            format!("{:>w$}", format!("[{open_t}T]"), w = thread_w)
-        } else {
-            " ".repeat(thread_w)
-        };
-        parts.push((cell, Style::default().fg(t.thread_fg)));
-    }
-}
 
-fn stat_parts_width(parts: &[(String, Style)]) -> usize {
-    parts.iter().map(|(s, _)| s.chars().count()).sum::<usize>() + parts.len().saturating_sub(1)
-}
 
-fn push_stat_spans(spans: &mut Vec<Span<'static>>, parts: Vec<(String, Style)>) {
-    for (i, (text, style)) in parts.into_iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::raw(" "));
-        }
-        spans.push(Span::styled(text, style));
-    }
-}
 
 fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
     if app.nav.hide_tests && app.active_file().is_none() && !app.diffs.is_empty() {
@@ -833,40 +474,69 @@ fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16
             .style(Style::default().fg(app.theme.text_dim)),area);
         return;
     }
-    let area = if area.width >= 80 {
-        area.inner(ratatui::layout::Margin::new(1, 0))
-    } else {
-        area
+    let (left, right) = pane_padding(app.is_rail_visible(frame_width), area.width);
+    let area = Rect {
+        x: area.x + left,
+        width: area.width.saturating_sub(left + right),
+        ..area
     };
+    if app.overlay == Overlay::Finish {
+        finish::draw(frame, area, app);
+        return;
+    }
     let mut prebuilt_brief = None;
+    let width = usize::from(area.width);
     let brief_height = app.state.brief.as_ref().map_or(0, |brief| {
         if area.height < 12 && (app.composer.is_some() || (app.guidance.visible && !app.brief_expanded)) {
             return 0;
         }
         if app.brief_expanded {
             let max_h = (area.height * 55 / 100).max(6).min(area.height.saturating_sub(5));
-            let inner_w = area.width.saturating_sub(2).max(12) as usize;
-            let built = build_expanded_brief_lines(app, brief, inner_w);
+            let built = build_expanded_brief_lines(app, brief, brief_text_width(width));
             let content_rows = built.0.len();
             prebuilt_brief = Some(built);
             ((content_rows + 2) as u16).clamp(5, max_h.max(5))
         } else {
-            3
+            brief_summary(&app.theme, brief, width, area.height).len() as u16 + 2
         }
     });
 
-    if brief_height > 0 {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(brief_height), Constraint::Min(3)])
-            .split(area);
-        if let Some(brief) = &app.state.brief {
-            draw_brief_banner(frame, chunks[0], app, brief, app.brief_expanded, prebuilt_brief);
-        }
-        draw_viewport(frame, chunks[1], app, frame_width);
-    } else {
-        draw_viewport(frame, area, app, frame_width);
+    let [top, rest] =
+        Layout::vertical([Constraint::Length(brief_height), Constraint::Min(3)]).areas(area);
+    if brief_height > 0 && let Some(brief) = &app.state.brief {
+        draw_brief_banner(frame, top, app, brief, app.brief_expanded, prebuilt_brief);
     }
+    draw_viewport(frame, rest, app, frame_width);
+}
+
+/// Brief text lines up with the agent's name, after its icon.
+const BRIEF_INDENT: u16 = 3;
+
+fn brief_text_width(width: usize) -> usize {
+    width.saturating_sub(usize::from(BRIEF_INDENT) + 2).clamp(12, 100)
+}
+
+/// The first summary line in at most two rows.
+fn brief_summary(t: &Theme, brief: &ReviewBrief, width: usize, room: u16) -> Vec<Line<'static>> {
+    let first = brief
+        .summary
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("```"))
+        .unwrap_or(brief.summary.as_str())
+        .trim_start_matches('#')
+        .trim();
+    let width = brief_text_width(width);
+    let limit = if room >= 18 { 2 } else { 1 };
+    let spans = parse_inline_markdown(first, Style::default().fg(t.text), t);
+    let mut lines = wrap_styled_spans(spans, Vec::new(), Vec::new(), width);
+    if lines.len() > limit {
+        lines.truncate(limit);
+        let text: String = lines[limit - 1].iter().map(|s| s.content.as_ref()).collect();
+        let cut = truncate_ellipsis(&format!("{text}…"), width);
+        lines[limit - 1] = Line::styled(cut, Style::default().fg(t.text));
+    }
+    lines
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1697,6 +1367,14 @@ fn build_expanded_brief_lines(
         Some(&md_ctx),
         |_| {},
     );
+    // Markdown indents by a cell, which the brief's own indent already covers.
+    for line in &mut lines {
+        if let Some(first) = line.spans.first_mut()
+            && let Some(text) = first.content.strip_prefix(' ')
+        {
+            first.content = text.to_owned().into();
+        }
+    }
     let mut step_ranges: Vec<(usize, usize, usize)> = Vec::new();
     let section_gap = |lines: &mut Vec<Line<'static>>| {
         if inner_w >= 80 && lines.last().is_some_and(|line| line.width() > 0) {
@@ -1719,11 +1397,11 @@ fn build_expanded_brief_lines(
             Some(sym) => format!("{}:{sym}", step.file),
             None => step.file.clone(),
         };
-        let prefix = format!(" {}. ", i + 1);
+        let prefix = format!("{}  ", i + 1);
         let cont_pad = " ".repeat(UnicodeWidthStr::width(prefix.as_str()));
         let mut step_spans = vec![
-            Span::styled(loc, Style::default().fg(t.focus_fg)),
-            Span::styled(" — ", Style::default().fg(t.text_muted)),
+            Span::styled(loc, Style::default().fg(t.accent)),
+            Span::raw("  "),
         ];
         step_spans.extend(parse_inline_markdown(
             &step.note,
@@ -1742,38 +1420,20 @@ fn build_expanded_brief_lines(
         step_ranges.push((start_row, lines.len(), i));
     }
 
-    if !brief.risks.is_empty() {
-        section_gap(&mut lines);
-        lines.push(Line::from(Span::styled(
-            " Risks:",
-            Style::default()
-                .fg(t.deleted_fg)
-                .add_modifier(Modifier::BOLD),
-        )));
-        for risk in &brief.risks {
-            let spans = parse_inline_markdown(risk, Style::default().fg(t.text), t);
-            lines.extend(wrap_styled_spans(
-                spans,
-                vec![Span::styled("  ! ", Style::default().fg(t.deleted_fg))],
-                vec![Span::raw("    ")],
-                inner_w,
-            ));
+    for (items, title, sign, color) in [
+        (&brief.risks, "Risks", "!  ", t.changed_fg),
+        (&brief.checks_run, "Checks the agent ran", "✓  ", t.added_fg),
+    ] {
+        if items.is_empty() {
+            continue;
         }
-    }
-    if !brief.checks_run.is_empty() {
         section_gap(&mut lines);
-        lines.push(Line::from(Span::styled(
-            " Checks:",
-            Style::default()
-                .fg(t.added_fg)
-                .add_modifier(Modifier::BOLD),
-        )));
-        for chk in &brief.checks_run {
-            let spans = parse_inline_markdown(chk, Style::default().fg(t.text), t);
+        lines.push(Line::styled(title, Style::default().fg(t.text_dim).add_modifier(Modifier::BOLD)));
+        for item in items {
             lines.extend(wrap_styled_spans(
-                spans,
-                vec![Span::styled("  ✓ ", Style::default().fg(t.added_fg))],
-                vec![Span::raw("    ")],
+                parse_inline_markdown(item, Style::default().fg(t.text), t),
+                vec![Span::styled(sign, Style::default().fg(color))],
+                vec![Span::raw("   ")],
                 inner_w,
             ));
         }
@@ -1785,7 +1445,7 @@ fn build_expanded_brief_lines(
 pub(super) fn step_scroll(app: &App, step: usize) -> usize {
     let Some(brief) = app.state.brief.as_ref() else { return 0 };
     let Some(area) = app.hit_map.borrow().brief_area else { return 0 };
-    let width = usize::from(area.width.saturating_sub(2)).max(12);
+    let width = brief_text_width(area.width.into());
     build_expanded_brief_lines(app, brief, width).1.get(step)
         .map_or(0, |(start, _, _)| start.saturating_sub(1))
 }
@@ -1801,153 +1461,86 @@ fn draw_brief_banner(
     prebuilt: Option<ExpandedBriefLayout>,
 ) {
     let t = &app.theme;
+    let width = usize::from(area.width);
+    let title_row = Rect { height: 1, ..area };
     {
         let mut map = app.hit_map.borrow_mut();
         map.brief_area = Some(area);
-        map.push(
-            Rect::new(area.x, area.y, area.width, 1),
-            ClickTarget::ToggleBrief,
-        );
+        map.push(title_row, ClickTarget::ToggleBrief);
     }
-
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let inner_h = area.height.saturating_sub(2) as usize;
+    let dim = Style::default().fg(t.text_dim);
+    let agent = Style::default().fg(t.accent);
+    let title = vec![
+        Span::styled(format!("{} ", cards::AGENT), agent),
+        Span::styled(
+            format!("{}’s brief", app.agent_name()),
+            agent.add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let body = Rect {
+        x: area.x + BRIEF_INDENT,
+        y: area.y + 1,
+        width: area.width.saturating_sub(BRIEF_INDENT),
+        height: area.height.saturating_sub(2),
+    };
+    let mut right = Vec::new();
 
     if !expanded {
-        let block = Block::default()
-            .title(" Agent Review Brief [b: expand] ")
-            .padding(Padding::new(1, 1, 0, 1))
-            .title_style(Style::default().fg(t.text_dim));
-
-        // First non-empty summary line (stripping leading `#` heading markers) with inline Markdown.
-        let first_line = brief
-            .summary
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with("```"))
-            .unwrap_or(brief.summary.as_str())
-            .trim_start_matches('#')
-            .trim();
-        let mut meta = String::new();
-        for (count, label) in [(brief.steps.len(), "step"), (brief.risks.len(), "risk"),
-            (brief.checks_run.len(), "check")] {
-            if count > 0 {
-                let plural = if count == 1 { "" } else { "s" };
-                let part = format!(" · {count} {label}{plural}");
-                if meta.width() + part.width() + 12 <= inner_w {
-                    meta.push_str(&part);
-                }
-            }
+        if !brief.risks.is_empty() {
+            let count = plural(brief.risks.len(), "risk");
+            right.push((count, Style::default().fg(t.changed_fg)));
         }
-        let meta_w = UnicodeWidthStr::width(meta.as_str());
-        let summary_budget = inner_w.saturating_sub(meta_w + 2).max(10);
-        let mut spans = vec![Span::raw(" ")];
-        let parsed = parse_inline_markdown(
-            first_line,
-            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            t,
+        match (app.guidance.step, brief.steps.len()) {
+            (_, 0) => {}
+            (Some(step), count) => right.push((format!("step {} of {count}", step + 1), dim)),
+            (None, count) => right.push((plural(count, "step"), dim)),
+        }
+        right.push(("b open".into(), dim));
+        frame.render_widget(spread(title, right, width), title_row);
+        frame.render_widget(
+            Paragraph::new(brief_summary(t, brief, width, if area.height > 3 { u16::MAX } else { 0 })),
+            body,
         );
-        // Clip parsed spans cleanly to summary_budget so meta counts stay visible.
-        let mut used = 0usize;
-        let mut clipped = false;
-        for sp in parsed {
-            let sw = UnicodeWidthStr::width(sp.content.as_ref());
-            if used + sw <= summary_budget {
-                used += sw;
-                spans.push(sp);
-            } else {
-                let rem = summary_budget.saturating_sub(used + 1);
-                if rem > 0 {
-                    let mut piece = String::new();
-                    let mut pw = 0usize;
-                    for ch in sp.content.chars() {
-                        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-                        if pw + cw > rem {
-                            break;
-                        }
-                        piece.push(ch);
-                        pw += cw;
-                    }
-                    if !piece.is_empty() {
-                        spans.push(Span::styled(piece, sp.style));
-                    }
-                }
-                clipped = true;
-                break;
-            }
-        }
-        if clipped {
-            spans.push(Span::styled("…", Style::default().fg(t.text_muted)));
-        }
-        spans.push(Span::styled(meta, Style::default().fg(t.text_muted)));
-        frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
         return;
     }
 
     let (mut all_lines, step_ranges) =
-        prebuilt.unwrap_or_else(|| build_expanded_brief_lines(app, brief, inner_w.max(12)));
+        prebuilt.unwrap_or_else(|| build_expanded_brief_lines(app, brief, brief_text_width(width)));
     if let Some((start, end, _)) = app.guidance.step.and_then(|idx| step_ranges.get(idx)) {
         for line in &mut all_lines[*start..*end] {
-            line.style = if t.uses_no_color() {
-                line.style.add_modifier(Modifier::REVERSED)
-            } else {
-                line.style.bg(t.selected_unfocused_bg)
-            };
+            line.style = list_selection_style(t, true, false);
         }
     }
+    let inner_h = usize::from(body.height);
     let max_scroll = all_lines.len().saturating_sub(inner_h);
     let scroll = app.brief_scroll.min(max_scroll);
     app.hit_map.borrow_mut().brief_max_scroll = max_scroll;
 
-    let title = if max_scroll > 0 {
-        if brief.steps.is_empty() {
-            format!(
-                " Agent Review Brief [b: collapse · wheel/Ctrl+↑↓: scroll {}/{}] ",
-                scroll + 1,
-                max_scroll + 1
-            )
-        } else {
-            format!(
-                " Agent Review Brief [b: collapse · 1-9/click: jump · scroll {}/{}] ",
-                scroll + 1,
-                max_scroll + 1
-            )
-        }
-    } else if brief.steps.is_empty() {
-        " Agent Review Brief [b: collapse] ".to_string()
-    } else {
-        " Agent Review Brief [b: collapse · 1-9/click step: jump] ".to_string()
-    };
+    if max_scroll > 0 {
+        right.push((format!("Ctrl+↑↓ scroll {}/{}", scroll + 1, max_scroll + 1), dim));
+    }
+    if !brief.steps.is_empty() {
+        right.push(("1-9 go to step".into(), dim));
+    }
+    right.push(("b close".into(), dim));
+    frame.render_widget(spread(title, right, width), title_row);
 
-    let block = Block::default()
-        .title(title)
-        .padding(Padding::new(1, 1, 0, 1))
-        .title_style(Style::default().fg(t.text_dim));
-    let inner = block.inner(area);
-
-    // Register exact scrolled hit-rects for clickable Brief steps.
-    {
-        let mut map = app.hit_map.borrow_mut();
-        for (start_row, end_row, step_idx) in step_ranges {
-            let vis_start = start_row.max(scroll);
-            let vis_end = end_row.min(scroll + inner_h);
-            if vis_start < vis_end {
-                let y = inner.y.saturating_add((vis_start - scroll) as u16);
-                let h = (vis_end - vis_start) as u16;
-                map.push(
-                    Rect::new(inner.x, y, inner.width, h),
-                    ClickTarget::JumpBriefStep(step_idx),
-                );
-            }
+    for (start_row, end_row, step_idx) in step_ranges {
+        let vis_start = start_row.max(scroll);
+        let vis_end = end_row.min(scroll + inner_h);
+        if vis_start < vis_end {
+            let y = body.y.saturating_add((vis_start - scroll) as u16);
+            app.hit_map.borrow_mut().push(
+                Rect::new(body.x, y, body.width, (vis_end - vis_start) as u16),
+                ClickTarget::JumpBriefStep(step_idx),
+            );
         }
     }
+    frame.render_widget(Paragraph::new(all_lines).scroll((scroll as u16, 0)), body);
+}
 
-    frame.render_widget(
-        Paragraph::new(all_lines)
-            .block(block)
-            .scroll((scroll as u16, 0)),
-        area,
-    );
+pub(super) fn plural(count: usize, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
 fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
@@ -1959,148 +1552,115 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
     }
 
     let focused = app.focus == Focus::Main;
-    let layout_tag = if matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff) {
-        if app.is_split_degraded(frame_width) {
-            " · Split→Unified"
-        } else if app.effective_diff_layout(frame_width) == DiffLayout::Split {
-            " · Split"
-        } else {
-            ""
-        }
-    } else {
-        ""
-    };
-
-    let title = match (app.view_mode, app.active_file(), app.active_symbol()) {
-        (_, None, _) => format!(" Scope · {} ", app.scope_pill_label()),
-        (ViewMode::SymbolTree, Some(file), _) => {
-            let changed = file.changed_symbol_count();
-            format!(
-                " Symbols · {} ({changed} changed, {} +{} -{}) ",
-                file.path,
-                file.status.marker(),
-                file.added,
-                file.deleted
-            )
-        }
-        (ViewMode::SymbolDiff, Some(file), Some(sym)) => format!(
-            " {} · {} ({} +{} -{}, L{}–{}){layout_tag} [Esc: tree] ",
-            file.path,
-            sym.id,
-            sym.change.code(),
-            sym.added,
-            sym.deleted,
-            sym.start_line,
-            sym.end_line
-        ),
-        (ViewMode::FullFileDiff, Some(file), _) => {
-            if let Some(meta) = app.active_binary_image_meta() {
-                if meta.format == crate::kitty::ImageFormat::Svg {
-                    format!(" SVG Preview · {} · m/Esc XML diff · Tab mode ", file.path)
-                } else if meta.transient {
-                    format!(" Image · {} ({}) ", file.path, meta.format.label())
-                } else {
-                    format!(" Image Diff · {} ({}) ", file.path, meta.format.label())
-                }
-            } else if app.transient_paths.contains(&file.path) {
-                format!(" Repo File · {} (read-only) ", file.path)
-            } else {
-                format!(
-                    " Full Diff · {} ({} +{} -{}){layout_tag} ",
-                    file.path,
-                    file.status.marker(),
-                    file.added,
-                    file.deleted
-                )
-            }
-        }
-        _ => " Review ".to_string(),
-    };
-
-    let title = if app.nav.filtered() && !app.is_rail_visible(frame_width) {
-        format!(" {} ·{}", truncate_ellipsis(&filter_label(app), 16), title)
-    } else { title };
-    let title = if let Some(folded) = app.file_folded() {
-        app.hit_map.borrow_mut().push(
-            Rect::new(area.x, area.y, area.width, 1),
-            ClickTarget::ToggleFileFold,
-        );
-        let caret = if folded { "▸" } else { "▾" };
-        format!(" {caret}{title}")
-    } else {
-        title
-    };
-
-    let block = Block::default()
-        .title(title)
-        .title_style(if focused {
-            Style::default().fg(t.text).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.text_dim)
-        })
-        .padding(Padding::horizontal(1))
-        .style(Style::default().fg(t.text).bg(t.canvas_bg));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let [title_row, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    frame.render_widget(file_title(app, title_row, frame_width), title_row);
 
     if app.diffs.is_empty() {
         if app.composer.is_some() {
-            InlineLayout::new(app, inner).draw(frame, app, Vec::new());
+            InlineLayout::new(app, body).draw(frame, app, Vec::new());
             return;
         }
-        draw_empty_state_card(frame, inner, app);
+        draw_empty_state_card(frame, body, app);
         return;
     }
 
-    let content_area = if let Some((prio, reason)) = app.active_salience_banner()
-        && inner.height >= 4 && app.composer.is_none()
-    {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(3)])
-            .split(inner);
-        let strip_style = Style::default();
-        let banner_line = match prio {
-            ReviewSalience::Focus => {
-                let mut spans = vec![Span::styled(
-                    " ★ Focus: ",
-                    strip_style.fg(t.focus_fg).add_modifier(Modifier::BOLD),
-                )];
-                spans.extend(parse_inline_markdown(&reason, strip_style.fg(t.text), t));
-                Line::from(spans)
-            }
-            ReviewSalience::Low => {
-                let mut spans = vec![Span::styled(
-                    " · Low salience: ",
-                    strip_style.fg(t.text_muted).add_modifier(Modifier::ITALIC),
-                )];
-                spans.extend(parse_inline_markdown(
-                    &reason,
-                    strip_style.fg(t.text_muted),
-                    t,
-                ));
-                Line::from(spans)
-            }
-            ReviewSalience::Normal => Line::raw(""),
+    // White space goes first when the pane is short, and the reason goes while writing in it.
+    let gap = u16::from(body.height >= 18);
+    let reason = app
+        .active_salience_banner()
+        .filter(|_| body.height >= 4 && (gap > 0 || app.composer.is_none()));
+    let [reason_row, _, content_area] = Layout::vertical([
+        Constraint::Length(reason.is_some().into()),
+        Constraint::Length(gap),
+        Constraint::Min(0),
+    ])
+    .areas(body);
+    if let Some((priority, reason)) = reason {
+        let (label, color) = if priority == ReviewSalience::Focus {
+            ("Start here  ", t.accent)
+        } else {
+            ("Skim  ", t.text_dim)
         };
-        frame.render_widget(Paragraph::new(banner_line).style(strip_style), chunks[0]);
-        chunks[1]
-    } else {
-        inner
-    };
-
-    // Leave a gap after the file heading and any focus banner, never between code rows.
-    let content_area = if content_area.height >= 18 && app.composer.is_none() {
-        Rect::new(content_area.x, content_area.y + 1, content_area.width, content_area.height - 1)
-    } else {
-        content_area
-    };
+        let mut spans = vec![Span::styled(
+            label,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )];
+        let reason = truncate_ellipsis(&reason, usize::from(reason_row.width).saturating_sub(label.len()));
+        spans.extend(parse_inline_markdown(&reason, Style::default().fg(t.text_dim), t));
+        frame.render_widget(Line::from(spans), reason_row);
+    }
     match app.view_mode {
         ViewMode::SymbolTree => draw_symbol_tree(frame, content_area, app, focused),
         ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
             draw_diff_rows(frame, content_area, app, focused, frame_width);
         }
     }
+}
+
+/// The open file with its line counts, and what is unusual about it on the right.
+fn file_title(app: &App, area: Rect, frame_width: u16) -> Line<'static> {
+    let t = &app.theme;
+    let dim = Style::default().fg(t.text_dim);
+    let bold = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
+    let mut right = Vec::new();
+    if app.nav.filtered() && !app.is_rail_visible(frame_width) {
+        right.push((truncate_ellipsis(&filter_label(app), 16), dim));
+    }
+    let Some(file) = app.active_file() else {
+        return spread(vec![Span::styled(app.scope_pill_label(), bold)], right, area.width.into());
+    };
+    if let Some(meta) = app.active_binary_image_meta() {
+        right.push((
+            if meta.format == crate::kitty::ImageFormat::Svg {
+                "SVG preview".into()
+            } else {
+                format!("{} image", meta.format.label())
+            },
+            dim,
+        ));
+    } else if app.transient_paths.contains(&file.path) {
+        right.push(("not in this review".into(), dim));
+    } else if let Some(old) = &file.old_path {
+        right.push((format!("was {old}"), dim));
+    } else if matches!(file.status.marker(), "A" | "D") {
+        let label = if file.status.marker() == "A" { "new file" } else { "deleted file" };
+        right.push((label.into(), dim));
+    }
+    if app.view_mode != ViewMode::SymbolTree && app.is_split_degraded(frame_width) {
+        right.push(("too narrow to split".into(), dim));
+    }
+
+    let folded = app.file_folded();
+    if folded.is_some() {
+        app.hit_map.borrow_mut().push(area, ClickTarget::ToggleFileFold);
+    }
+    let (dir, name) = file.path.rsplit_once('/').map_or(("", file.path.as_str()), |(d, n)| (d, n));
+    let symbol = (app.view_mode == ViewMode::SymbolDiff)
+        .then(|| app.active_symbol())
+        .flatten();
+    let mut counted = (file.added, file.deleted);
+    let mut left = Vec::new();
+    if folded == Some(true) && app.view_mode != ViewMode::SymbolTree {
+        left.push(Span::styled("▸ ", dim));
+    }
+    let room = usize::from(area.width).saturating_sub(name.width() + 14);
+    if !dir.is_empty() && dir.width() < room {
+        left.push(Span::styled(format!("{dir}/"), dim));
+    }
+    left.push(Span::styled(truncate_ellipsis(name, area.width.into()), bold));
+    if let Some(symbol) = symbol {
+        left.push(Span::styled(format!(" › {}", symbol.name), bold));
+        counted = (symbol.added, symbol.deleted);
+    }
+    let mut gap = "  ";
+    for count in counts(t, counted.0, counted.1, 0) {
+        if !count.content.is_empty() {
+            left.push(Span::raw(gap));
+            left.push(count);
+            gap = " ";
+        }
+    }
+    spread(left, right, area.width.into())
 }
 
 fn draw_empty_state_card(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -2111,7 +1671,7 @@ fn draw_empty_state_card(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(vec![
             Span::raw("  "),
             Span::styled(
-                format!("No changed files in `{}` scope.", app.scope_pill_label()),
+                "No changed files here.".to_string(),
                 Style::default()
                     .fg(t.changed_fg)
                     .add_modifier(Modifier::BOLD),
@@ -2235,54 +1795,33 @@ fn render_range_action_strip(
     record_hits: bool,
 ) -> Line<'static> {
     let t = &app.theme;
-    let strip_bg = opt_bg(t.surface_bg);
-    let base = with_opt_bg(Style::default().fg(t.text), strip_bg);
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut x = area.x;
-
-    let mut push_part = |text: String, style: Style, target: Option<ClickTarget>| {
-        let w = text.chars().count() as u16;
-        if record_hits
-            && let Some(tg) = target
-            && x < area.x.saturating_add(area.width)
-        {
-            let clamped = w.min(area.x.saturating_add(area.width).saturating_sub(x));
-            app.hit_map
-                .borrow_mut()
-                .push(Rect::new(x, row_y, clamped, 1), tg);
-        }
-        x = x.saturating_add(w);
-        spans.push(Span::styled(text, style));
-    };
-
-    let range_tag = if end_ln > start_ln {
-        format!("L{start_ln}–{end_ln}")
+    let base = modal_block_style(t);
+    let key = base.add_modifier(Modifier::BOLD);
+    let range = if end_ln > start_ln {
+        format!("  lines {start_ln}–{end_ln}")
     } else {
-        format!("L{start_ln}")
+        format!("  line {start_ln}")
     };
-
-    push_part("  ┗━ ".into(), base.fg(t.accent), None);
-    push_part(range_tag, base.fg(t.accent).add_modifier(Modifier::BOLD), None);
-    push_part(" · ".into(), base.fg(t.text_muted), None);
-    push_part(
-        "[c: Comment]".into(),
-        chip_thread_style(t),
-        Some(ClickTarget::RangeComment),
-    );
-    push_part(" ".into(), base, None);
-    push_part(
-        "[x: Explain]".into(),
-        chip_accent_style(t),
-        Some(ClickTarget::RangeExplain),
-    );
-    push_part(" ".into(), base, None);
-    push_part(
-        "[Q: Question]".into(),
-        chip_primary_style(t),
-        Some(ClickTarget::RangeQuestion),
-    );
-    push_part(" [Esc: clear]".into(), base.fg(t.text_muted), None);
-
+    let mut x = area.x + range.width() as u16;
+    let mut spans = vec![Span::styled(range, key.fg(t.accent))];
+    for (name, label, target) in [
+        ("c", "comment", Some(ClickTarget::RangeComment)),
+        ("Q", "ask", Some(ClickTarget::RangeQuestion)),
+        ("x", "explain", Some(ClickTarget::RangeExplain)),
+        ("Esc", "clear", None),
+    ] {
+        let width = (name.len() + 1 + label.len()) as u16;
+        x += 3;
+        if x + width > area.right() {
+            break;
+        }
+        if let Some(target) = target.filter(|_| record_hits) {
+            app.hit_map.borrow_mut().push(Rect::new(x, row_y, width, 1), target);
+        }
+        spans.push(Span::styled(format!("   {name}"), key));
+        spans.push(Span::styled(format!(" {label}"), base.fg(t.text_dim)));
+        x += width;
+    }
     Line::from(spans).style(base)
 }
 
@@ -2299,7 +1838,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
             return;
         }
         frame.render_widget(
-            Paragraph::new(" No symbols extracted. Press `3` for Full Diff.")
+            Paragraph::new("No symbols in this file. 3 opens the file diff.")
                 .style(Style::default().fg(t.text_muted)),
             area,
         );
@@ -2309,7 +1848,6 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     let rows = app.symbol_tree_rows();
     let cursor = app.symbol_row_cursor.min(rows.len().saturating_sub(1));
     app.hit_map.borrow_mut().active_symbol_row = rows.get(cursor).cloned();
-    let active_thread_id = rows.get(cursor).and_then(|r| r.thread_id());
     let range_info = active_multiline_range(app);
 
     // Bottom preview ONLY when the active symbol is NOT currently expanded in place.
@@ -2320,7 +1858,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     let (tree_area, preview_area) = if show_preview {
         let desired = (rows.len() + 1) as u16;
         let max_tree = (area.height * 45 / 100).max(6);
-        let tree_h = desired.clamp(5, max_tree);
+        let tree_h = desired.min(max_tree);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(tree_h), Constraint::Min(6)])
@@ -2338,32 +1876,25 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     } else {
         visible_height.max(1)
     };
-    let (old_w, new_w) = file_gutter_widths(app);
-    let mut row_heights = viewport_heights(&rows, cursor, visible_height, |r| match r {
+    let ln_w = file_gutter_width(app);
+    let gutter = gutter_width(ln_w);
+    let mut row_heights = viewport_heights(&rows, cursor, visible_height, |idx, r| match r {
             SymbolTreeRow::CodeLine { text, .. } => {
-                let gutter = unified_gutter(total_w, old_w, new_w) + 2;
                 app.code_height(text, total_w.saturating_sub(gutter), visible_height)
             }
-            _ => symbol_tree_row_visual_height(r, total_w),
+            _ => thread_height(app, &rows, idx, gutter, total_w),
         });
     let mut notes = notes::Notes::prepare(app, &rows, 0, Some(cursor), tree_area);
     let scroll = notes.scroll(app, 0, cursor, &mut row_heights, scroll_budget);
 
-    // Align diff-stat and line-span columns across visible symbol headers.
-    let compact = total_w < 72;
-    let (mut sym_added_w, mut sym_deleted_w, mut sym_line_w) = (0usize, 0usize, 0usize);
+    // Columns line up across the symbols on screen.
+    let (mut kind_w, mut count_w, mut span_w) = (6, 4, 0);
     for row in rows.iter().skip(scroll).take(visible_height) {
         if let SymbolTreeRow::SymbolHeader { sym_idx, .. } = row {
             let sym = &file.symbols[*sym_idx];
-            if sym.added > 0 {
-                sym_added_w = sym_added_w.max(decimal_digits(sym.added) + 1);
-            }
-            if sym.deleted > 0 {
-                sym_deleted_w = sym_deleted_w.max(decimal_digits(sym.deleted) + 1);
-            }
-            if !compact {
-                sym_line_w = sym_line_w.max(symbol_line_span_width(sym.start_line, sym.end_line));
-            }
+            kind_w = kind_w.max(sym.kind.width() + 1);
+            count_w = count_w.max(counts_width(sym.added, sym.deleted));
+            span_w = span_w.max(line_span(sym).width());
         }
     }
 
@@ -2392,168 +1923,77 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
         let mut item_h: usize = 1;
 
         match row {
-            SymbolTreeRow::SymbolHeader { sym_idx, expanded } => {
+            SymbolTreeRow::SymbolHeader { sym_idx, .. } => {
                 let sym = &file.symbols[*sym_idx];
                 let key = review_key(&file.path, Some(&sym.id));
                 let reviewed = app.state.is_reviewed(&key, &sym.span_hash);
-                let salience = app.symbol_salience(&file.path, &sym.id).map(|(p, _)| p);
-                let sym_threads: Vec<&ReviewThread> = app
-                    .threads_for_symbol(file, sym)
-                    .into_iter()
-                    .filter(|tr| tr.status != ThreadStatus::Resolved)
-                    .collect();
+                let unchanged = sym.change == SymbolChange::Unchanged;
+                let skim = app
+                    .symbol_salience(&file.path, &sym.id)
+                    .is_some_and(|(p, _)| p == ReviewSalience::Low);
+                {
+                    let (row_idx, sym_idx) = (row_idx, *sym_idx);
+                    let mut map = app.hit_map.borrow_mut();
+                    map.push(row_rect, ClickTarget::SymbolSelectHeader { row_idx, sym_idx });
+                    map.push(
+                        Rect::new(row_rect.x + 2, row_y, kind_w as u16, 1),
+                        ClickTarget::SymbolToggleExpand { row_idx, sym_idx },
+                    );
+                    map.push(
+                        Rect::new(row_rect.x, row_y, 2, 1),
+                        ClickTarget::SymbolToggleReviewed { row_idx, sym_idx },
+                    );
+                }
 
-                let pointer = if selected { "›" } else { " " };
-                let caret = if *expanded { "▾" } else { "▸" };
-                let (rev_icon, rev_style) = if reviewed {
-                    ("✓", Style::default().fg(t.added_fg))
-                } else if selected && focused {
-                    ("○", Style::default().fg(t.text_dim))
-                } else {
-                    (" ", Style::default())
-                };
-                let tree_prefix = if sym.depth == 0 {
-                    String::new()
-                } else {
-                    format!("{}└─ ", "  ".repeat(sym.depth.saturating_sub(1)))
-                };
-                let compact = total_w < 72;
-                let kind_col = sym.kind.as_str();
-                let sig_clean = clean_symbol_signature(&sym.kind, &sym.name, &sym.signature);
-
-                let mut right_groups: Vec<Vec<(String, Style)>> = Vec::new();
+                let dim = Style::default().fg(t.text_dim);
+                let mut right = vec![Span::raw(" ")];
                 if app.state.agent_notes.iter().any(|note| !note.dismissed
                     && note.anchor.file == file.path
                     && note.anchor.symbol_path.as_ref() == Some(&sym.id)
                     && !note.is_stale(file))
                 {
-                    right_groups.push(vec![("◆".into(), Style::default().fg(t.thread_fg))]);
+                    right.push(Span::styled("◆ ", Style::default().fg(t.accent)));
                 }
-                for tr in sym_threads {
-                    right_groups.push(vec![(
-                        format!("[{}]", tr.id),
-                        thread_status_style(t, tr.status),
-                    )]);
+                if let Some(icon) = thread_icon(app.threads_for_symbol(file, sym).into_iter()) {
+                    right.extend([icon, Span::raw(" ")]);
                 }
-                right_groups.push(aligned_change_stat(
-                    t,
-                    sym.change,
-                    sym.added,
-                    sym.deleted,
-                    sym_added_w,
-                    sym_deleted_w,
-                ));
-                if !compact || selected {
-                    let line_span = if sym.end_line > sym.start_line {
-                        format!("L{}–{}", sym.start_line, sym.end_line)
-                    } else {
-                        format!("L{}", sym.start_line)
-                    };
-                    let aligned_span = if !compact && sym_line_w > 0 {
-                        format!("{line_span:>sym_line_w$}")
-                    } else {
-                        line_span
-                    };
-                    right_groups.push(vec![(aligned_span, Style::default().fg(t.text_muted))]);
+                right.extend(counts(t, sym.added, sym.deleted, count_w));
+                if total_w >= 72 {
+                    right.push(Span::styled(format!("  {:>span_w$}", line_span(sym)), dim));
                 }
+                let right_w: usize = right.iter().map(Span::width).sum();
 
-                let is_focus = salience == Some(ReviewSalience::Focus);
-                let focus_w = if is_focus { 2 } else { 0 };
-                let sep_w = if total_w < 84 { 1 } else { 2 };
-                let right_w: usize = right_groups
-                    .iter()
-                    .map(|grp| grp.iter().map(|(s, _)| s.chars().count()).sum::<usize>())
-                    .sum::<usize>()
-                    + right_groups.len().saturating_sub(1) * sep_w
-                    + 1;
-                // Prefix: " {pointer}{caret} {rev_icon} [★ ]{tree_prefix}{kind_col} "
-                let left_prefix_w = 1
-                    + 1
-                    + 1
-                    + 1
-                    + 1
-                    + 1
-                    + focus_w
-                    + tree_prefix.chars().count()
-                    + kind_col.chars().count()
-                    + 1;
-                let avail_sig = total_w.saturating_sub(left_prefix_w + right_w + 1).max(8);
-                let display_sig = truncate_ellipsis(&sig_clean, avail_sig);
-                let pad = total_w
-                    .saturating_sub(left_prefix_w + display_sig.width() + right_w)
-                    .max(1);
-
-                // Hit regions: whole row select -> caret expand -> checkmark toggle.
-                {
-                    let mut map = app.hit_map.borrow_mut();
-                    map.push(
-                        row_rect,
-                        ClickTarget::SymbolSelectHeader {
-                            row_idx,
-                            sym_idx: *sym_idx,
-                        },
-                    );
-                    map.push(
-                        Rect::new(tree_area.x.saturating_add(1), row_y, 2, 1),
-                        ClickTarget::SymbolToggleExpand {
-                            row_idx,
-                            sym_idx: *sym_idx,
-                        },
-                    );
-                    map.push(
-                        Rect::new(tree_area.x.saturating_add(4), row_y, 2, 1),
-                        ClickTarget::SymbolToggleReviewed {
-                            row_idx,
-                            sym_idx: *sym_idx,
-                        },
-                    );
-                }
-
-                let sig_muted = (salience == Some(ReviewSalience::Low) && !selected)
-                    || (sym.change == SymbolChange::Unchanged && !selected);
-                let sig_spans = render_symbol_signature_spans(
+                let mark = if unchanged && !reviewed {
+                    Span::raw(" ")
+                } else {
+                    review_mark(t, reviewed, sym.change.code())
+                };
+                let indent = "  ".repeat(sym.depth);
+                let used = 2 + kind_w + indent.len() + right_w;
+                let signature = truncate_ellipsis(
+                    &clean_symbol_signature(&sym.kind, &sym.name, &sym.signature),
+                    total_w.saturating_sub(used).max(8),
+                );
+                let pad = total_w.saturating_sub(used + signature.width());
+                let mut spans = vec![
+                    mark,
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("{:<kind_w$}", sym.kind),
+                        if sym.kind == LOOSE_KIND || skim { dim } else { t.token_style(TokenKind::Keyword).remove_modifier(Modifier::BOLD) },
+                    ),
+                    Span::raw(indent),
+                ];
+                spans.extend(render_symbol_signature_spans(
                     t,
                     &file.path,
                     &sym.kind,
-                    &display_sig,
-                    sig_muted,
+                    &signature,
+                    !selected && (unchanged || skim || sym.kind == LOOSE_KIND),
                     selected && focused,
-                );
-
-                let mut spans = vec![
-                    Span::raw(" "),
-                    Span::styled(pointer, Style::default().fg(t.accent)),
-                    Span::styled(caret, Style::default().fg(t.text_dim)),
-                    Span::raw(" "),
-                    Span::styled(rev_icon, rev_style),
-                    Span::raw(" "),
-                ];
-                if is_focus {
-                    spans.push(Span::styled(
-                        "★ ",
-                        Style::default()
-                            .fg(t.focus_fg)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
-                spans.extend([
-                    Span::styled(tree_prefix, Style::default().fg(t.text_muted)),
-                    Span::styled(kind_col, Style::default().fg(t.accent)),
-                    Span::raw(" "),
-                ]);
-                spans.extend(sig_spans);
+                ));
                 spans.push(Span::raw(" ".repeat(pad)));
-
-                for (i, group) in right_groups.into_iter().enumerate() {
-                    if i > 0 {
-                        spans.push(Span::raw(" ".repeat(sep_w)));
-                    }
-                    for (text, style) in group {
-                        spans.push(Span::styled(text, style));
-                    }
-                }
-                spans.push(Span::raw(" "));
-
+                spans.extend(right);
                 items.push(
                     ListItem::new(Line::from(spans))
                         .style(list_selection_style(t, selected, focused)),
@@ -2569,7 +2009,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
             } => {
                 item_h = row_heights[row_idx].min(remaining_h);
                 let code_rect = Rect { height: item_h as u16, ..row_rect };
-                let gutter_w = unified_gutter(total_w, old_w, new_w) as u16 + 2;
+                let gutter_w = gutter as u16;
                 {
                     let mut map = app.hit_map.borrow_mut();
                     map.push(code_rect, ClickTarget::SymbolCodeLineSelect { row_idx });
@@ -2579,24 +2019,13 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     );
                 }
 
-                let chips = if app.composer.is_none() && !app.wraps_code() && selected && focused && range_info.is_none() && total_w >= 82 {
-                    Some((
-                        ClickTarget::SymbolCodeLineComment { row_idx },
-                        ClickTarget::SymbolCodeLineExplain { row_idx },
-                    ))
-                } else {
-                    None
-                };
-
                 let lines = render_unified_code_line(
                     app,
                     &file.path,
-                    "  ",
                     *kind,
                     *old_line,
                     *new_line,
-                    old_w,
-                    new_w,
+                    ln_w,
                     text,
                     emphasis,
                     selected,
@@ -2604,72 +2033,24 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     focused,
                     tree_area,
                     row_y,
-                    chips,
                     item_h,
                 );
                 items.extend(lines.into_iter().map(ListItem::new));
             }
-            SymbolTreeRow::ThreadHeader { thread_id, .. } => {
-                app.hit_map
-                    .borrow_mut()
-                    .push(row_rect, ClickTarget::SymbolThreadRow { row_idx });
-                let show_hints = active_thread_id == Some(thread_id.as_str());
-                let line = render_thread_header_line(
+            SymbolTreeRow::ThreadHeader { .. }
+            | SymbolTreeRow::ThreadBody { .. }
+            | SymbolTreeRow::ThreadSuggestion { .. }
+            | SymbolTreeRow::ThreadReply { .. } => {
+                item_h = push_thread_row(
                     app,
-                    thread_id,
-                    "    ",
-                    show_hints,
-                    tree_area,
-                    row_y,
-                    true,
-                );
-                items.push(
-                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
-                );
-            }
-            SymbolTreeRow::ThreadBody { text, .. } => {
-                let mut lines = render_thread_body_lines(t, text, "    ", total_w);
-                lines.truncate(remaining_h.max(1));
-                item_h = lines.len().max(1);
-                app.hit_map.borrow_mut().push(
-                    Rect::new(tree_area.x, row_y, tree_area.width, item_h as u16),
-                    ClickTarget::SymbolThreadRow { row_idx },
-                );
-                items.push(
-                    ListItem::new(Text::from(lines))
-                        .style(thread_row_selection_style(t, selected, focused)),
-                );
-            }
-            SymbolTreeRow::ThreadSuggestion { text, .. } => {
-                let mut lines = render_thread_suggestion_lines(t, text, "    ", total_w);
-                lines.truncate(remaining_h.max(1));
-                item_h = lines.len().max(1);
-                app.hit_map.borrow_mut().push(
-                    Rect::new(tree_area.x, row_y, tree_area.width, item_h as u16),
-                    ClickTarget::SymbolThreadRow { row_idx },
-                );
-                items.push(
-                    ListItem::new(Text::from(lines))
-                        .style(thread_row_selection_style(t, selected, focused)),
-                );
-            }
-            SymbolTreeRow::ThreadReply {
-                author,
-                round,
-                text,
-                ..
-            } => {
-                let mut lines =
-                    render_thread_reply_lines(t, *author, *round, text, "    ", total_w);
-                lines.truncate(remaining_h.max(1));
-                item_h = lines.len().max(1);
-                app.hit_map.borrow_mut().push(
-                    Rect::new(tree_area.x, row_y, tree_area.width, item_h as u16),
-                    ClickTarget::SymbolThreadRow { row_idx },
-                );
-                items.push(
-                    ListItem::new(Text::from(lines))
-                        .style(thread_row_selection_style(t, selected, focused)),
+                    &rows,
+                    row_idx,
+                    gutter,
+                    Rect { height: remaining_h as u16, ..row_rect },
+                    selected,
+                    focused,
+                    Some(ClickTarget::SymbolThreadRow { row_idx }),
+                    &mut items,
                 );
             }
             SymbolTreeRow::UnchangedToggle {
@@ -2679,28 +2060,14 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 app.hit_map
                     .borrow_mut()
                     .push(row_rect, ClickTarget::SymbolUnchangedToggle);
-                let label = if *showing_all {
-                    "▾ showing all symbols  (Enter/u to hide unchanged)".to_string()
-                } else {
-                    format!("▸ {hidden_count} unchanged symbols hidden  (Enter/u to show)")
+                let label = match (*showing_all, *hidden_count) {
+                    (true, _) => "Showing unchanged symbols".to_owned(),
+                    (false, count) => plural(count, "unchanged symbol"),
                 };
-                let style = if selected && focused {
-                    list_selection_style(t, true, true)
-                } else {
-                    Style::default()
-                        .fg(t.text_muted)
-                        .add_modifier(Modifier::ITALIC)
-                };
+                let style = if selected { Style::default() } else { Style::default().fg(t.text_dim) };
                 items.push(
-                    ListItem::new(Line::from(vec![
-                        Span::raw("     "),
-                        Span::styled(label, style),
-                    ]))
-                    .style(if selected && !focused {
-                        list_selection_style(t, true, false)
-                    } else {
-                        Style::default()
-                    }),
+                    ListItem::new(Line::styled(format!("  {label}"), style))
+                        .style(list_selection_style(t, selected, focused)),
                 );
             }
         }
@@ -2740,19 +2107,11 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
 
     layout.draw(frame, app, items);
 
-    if let (Some(p_area), Some(sym)) = (preview_area, app.active_symbol()) {
-        let preview_title = format!(" Preview · {} ", sym.name);
-        let preview_block = Block::default()
-            .title(preview_title)
-            .borders(Borders::TOP)
-            .border_style(Style::default().fg(t.border_inactive));
-        let preview_inner = preview_block.inner(p_area);
-        frame.render_widget(preview_block, p_area);
-
+    if let (Some(p_area), Some(_)) = (preview_area, app.active_symbol()) {
         let preview_rows = app.preview_diff_rows_for_active_symbol();
         draw_diff_row_slice(
             frame,
-            preview_inner,
+            p_area,
             app,
             &preview_rows,
             None,
@@ -3286,11 +2645,13 @@ fn draw_binary_image_view(
     let mut layout = InlineLayout::new(app, area);
     let visible_height = layout.visible_rows();
     let total_w = usize::from(area.width);
+    let gutter = gutter_width(line_num_width(0));
 
     let thread_rows_est: usize = rows
         .iter()
+        .enumerate()
         .skip(1)
-        .map(|r| diff_row_visual_height(r, total_w))
+        .map(|(idx, _)| diff_row_visual_height(app, &rows, idx, gutter, total_w))
         .sum();
     let extra_reserve = thread_rows_est.min(visible_height / 3);
     let avail_card_h = visible_height
@@ -3303,16 +2664,15 @@ fn draw_binary_image_view(
     } = build_binary_image_card(app, meta, area, avail_card_h);
 
     let mut row_heights: Vec<usize> = Vec::with_capacity(rows.len());
-    for (idx, row) in rows.iter().enumerate() {
+    for idx in 0..rows.len() {
         if idx == 0 {
             row_heights.push(card_lines.len().max(1));
         } else {
-            row_heights.push(diff_row_visual_height(row, total_w));
+            row_heights.push(diff_row_visual_height(app, &rows, idx, gutter, total_w));
         }
     }
     let mut notes = notes::Notes::prepare(app, &rows, 0, Some(cursor), area);
     let scroll = notes.scroll(app, 0, cursor, &mut row_heights, visible_height.max(1));
-    let active_thread_id = rows.get(cursor).and_then(DiffRow::thread_id);
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
@@ -3350,68 +2710,20 @@ fn draw_binary_image_view(
             items.push(ListItem::new(Text::from(visible_card)));
         } else {
             match row {
-                DiffRow::ThreadHeader { thread_id } => {
-                    app.hit_map
-                        .borrow_mut()
-                        .push(row_rect, ClickTarget::DiffThreadRow { row_idx: idx });
-                    let show_hints = active_thread_id == Some(thread_id.as_str());
-                    let line = render_thread_header_line(
+                DiffRow::ThreadHeader { .. }
+                | DiffRow::ThreadBody { .. }
+                | DiffRow::ThreadSuggestion { .. }
+                | DiffRow::ThreadReply { .. } => {
+                    item_h = push_thread_row(
                         app,
-                        thread_id,
-                        "  ",
-                        show_hints,
-                        area,
-                        row_y,
-                        true,
-                    );
-                    item_h = 1;
-                    items.push(
-                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
-                    );
-                }
-                DiffRow::ThreadBody { text, .. } => {
-                    let mut lines = render_thread_body_lines(t, text, "  ", total_w);
-                    lines.truncate(remaining_h.max(1));
-                    item_h = lines.len().max(1);
-                    app.hit_map.borrow_mut().push(
-                        Rect::new(area.x, row_y, area.width, item_h as u16),
-                        ClickTarget::DiffThreadRow { row_idx: idx },
-                    );
-                    items.push(
-                        ListItem::new(Text::from(lines))
-                            .style(thread_row_selection_style(t, selected, focused)),
-                    );
-                }
-                DiffRow::ThreadSuggestion { text, .. } => {
-                    let mut lines = render_thread_suggestion_lines(t, text, "  ", total_w);
-                    lines.truncate(remaining_h.max(1));
-                    item_h = lines.len().max(1);
-                    app.hit_map.borrow_mut().push(
-                        Rect::new(area.x, row_y, area.width, item_h as u16),
-                        ClickTarget::DiffThreadRow { row_idx: idx },
-                    );
-                    items.push(
-                        ListItem::new(Text::from(lines))
-                            .style(thread_row_selection_style(t, selected, focused)),
-                    );
-                }
-                DiffRow::ThreadReply {
-                    author,
-                    round,
-                    text,
-                    ..
-                } => {
-                    let mut lines =
-                        render_thread_reply_lines(t, *author, *round, text, "  ", total_w);
-                    lines.truncate(remaining_h.max(1));
-                    item_h = lines.len().max(1);
-                    app.hit_map.borrow_mut().push(
-                        Rect::new(area.x, row_y, area.width, item_h as u16),
-                        ClickTarget::DiffThreadRow { row_idx: idx },
-                    );
-                    items.push(
-                        ListItem::new(Text::from(lines))
-                            .style(thread_row_selection_style(t, selected, focused)),
+                        &rows,
+                        idx,
+                        gutter,
+                        Rect { height: remaining_h as u16, ..row_rect },
+                        selected,
+                        focused,
+                        Some(ClickTarget::DiffThreadRow { row_idx: idx }),
+                        &mut items,
                     );
                 }
                 DiffRow::EmptyNotice(msg) => {
@@ -3435,109 +2747,105 @@ fn draw_binary_image_view(
     layout.draw(frame, app, items);
 }
 
+/// The code around a hunk, without what only the full declaration needs.
+fn hunk_context(header: &str) -> String {
+    let context = header.rfind("@@").map_or("", |i| &header[i + 2..]).trim();
+    let mut name = context;
+    for prefix in ["pub(crate) ", "pub(super) ", "pub ", "export default ", "export ", "async ", "unsafe "] {
+        name = name.strip_prefix(prefix).unwrap_or(name);
+    }
+    let end = name
+        .char_indices()
+        .find(|&(i, c)| {
+            matches!(c, '(' | '{' | '=')
+                || (c == ':' && !name[i + 1..].starts_with(':') && !name[..i].ends_with(':'))
+        })
+        .map_or(name.len(), |(i, _)| i);
+    let short = name[..end].trim();
+    if short.is_empty() { context.to_owned() } else { short.to_owned() }
+}
+
+/// The symbol a hunk changes. Git only names what is above the hunk, which is often another one.
+fn hunk_name(app: &App, hunk: &crate::model::DiffHunk, text: &str) -> String {
+    let mut at = hunk.new_start;
+    for line in hunk.lines.iter().take_while(|l| l.kind == DiffLineKind::Context) {
+        at = line.new_line.map_or(at, |n| n + 1);
+    }
+    let shown = (app.view_mode != ViewMode::FullFileDiff).then(|| app.active_symbol()).flatten();
+    shown
+        .or_else(|| {
+            let symbols = app.active_file()?.symbols.iter();
+            symbols
+                .filter(|s| s.change != SymbolChange::Removed && s.kind != LOOSE_KIND)
+                .filter(|s| (s.start_line..=s.end_line).contains(&at))
+                .min_by_key(|s| s.end_line - s.start_line)
+        })
+        .filter(|s| s.kind != LOOSE_KIND)
+        .map_or_else(|| hunk_context(text), |s| format!("{} {}", s.kind, s.name))
+}
+
 fn hunk_header(
     app: &App,
     hunk_idx: usize,
     text: &str,
     target: Option<(Rect, usize)>,
+    width: usize,
 ) -> Line<'static> {
     let t = &app.theme;
-    let caret = if let Some((rect, row_idx)) = target {
+    let dim = Style::default().fg(t.text_dim);
+    let rule = Style::default().fg(t.border_inactive);
+    let mut left = Vec::new();
+    if let Some((rect, row_idx)) = target {
         app.hit_map.borrow_mut().push(rect, ClickTarget::ToggleHunkFold { row_idx });
         if app.hunk_folded(hunk_idx) {
-            Span::styled("▸ ", Style::default().fg(t.accent))
-        } else {
-            Span::styled("▾ ", Style::default().fg(t.text_dim))
-        }
-    } else {
-        Span::raw("  ")
-    };
-    let dim = Style::default().fg(t.text_dim);
-    let Some(hunk) = app.active_file().and_then(|f| f.hunks.get(hunk_idx)) else {
-        return Line::from(vec![caret, Span::styled(text.to_owned(), dim)]);
-    };
-    // Between the range and the enclosing code, where a long signature cannot push it off screen.
-    let range_end = text.rfind("@@").map_or(text.len(), |i| i + 2);
-    let (range, context) = text.split_at(range_end);
-    let (change, added, deleted) = hunk.change();
-    let mut line = Line::from(vec![caret, Span::styled(format!("{range} "), dim)]);
-    for (text, style) in change_stat(t, change, added, deleted) {
-        line.push_span(Span::styled(text, style));
-    }
-    line.push_span(Span::styled(format!(" {context}"), dim));
-    line
-}
-
-fn change_color(t: &Theme, change: SymbolChange) -> Color {
-    match change {
-        SymbolChange::Added => t.added_fg,
-        SymbolChange::Changed => t.changed_fg,
-        SymbolChange::Removed => t.deleted_fg,
-        SymbolChange::Unchanged => t.text_muted,
-    }
-}
-
-/// An A, M or D marker followed by the line counts, such as `M +4 -2`.
-fn change_stat(t: &Theme, change: SymbolChange, added: usize, deleted: usize) -> Vec<(String, Style)> {
-    let style = |color| Style::default().fg(color);
-    let mut parts = vec![(change.code().to_string(), style(change_color(t, change)))];
-    for (sign, count, color) in [("+", added, t.added_fg), ("-", deleted, t.deleted_fg)] {
-        if count > 0 {
-            parts.push((format!(" {sign}{count}"), style(color)));
+            left.push(Span::styled("▸ ", dim));
         }
     }
-    parts
+    let mut right = vec![Span::raw(" ")];
+    let mut name = String::new();
+    if let Some(hunk) = app.active_file().and_then(|f| f.hunks.get(hunk_idx)) {
+        name = hunk_name(app, hunk, text);
+        let (_, added, deleted) = hunk.change();
+        for count in counts(t, added, deleted, 0) {
+            if !count.content.is_empty() {
+                right.extend([count, Span::raw(" ")]);
+            }
+        }
+        let line = if hunk.new_count == 0 { hunk.old_start } else { hunk.new_start };
+        right.push(Span::styled(format!(" line {line}"), dim));
+    }
+    let used = |spans: &[Span<'_>]| spans.iter().map(Span::width).sum::<usize>();
+    let room = width.saturating_sub(used(&left) + used(&right) + 4);
+    let name = truncate_ellipsis(&name, room);
+    if !name.is_empty() {
+        let bold = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
+        left.push(Span::styled(format!("{name} "), bold));
+    }
+    let fill = width.saturating_sub(used(&left) + used(&right));
+    left.push(Span::styled("─".repeat(fill), rule));
+    left.extend(right);
+    Line::from(left)
 }
 
-/// Tabular version of [`change_stat`] with right-aligned `+added` and `-deleted` columns.
-fn aligned_change_stat(
-    t: &Theme,
-    change: SymbolChange,
-    added: usize,
-    deleted: usize,
-    added_w: usize,
-    deleted_w: usize,
-) -> Vec<(String, Style)> {
-    let style = |color| Style::default().fg(color);
-    let mut parts = vec![(change.code().to_string(), style(change_color(t, change)))];
-    if added_w > 0 {
-        if added > 0 {
-            parts.push((
-                format!(" {:>w$}", format!("+{added}"), w = added_w),
-                style(t.added_fg),
-            ));
-        } else {
-            parts.push((" ".repeat(1 + added_w), Style::default()));
-        }
-    }
-    if deleted_w > 0 {
-        if deleted > 0 {
-            parts.push((
-                format!(" {:>w$}", format!("-{deleted}"), w = deleted_w),
-                style(t.deleted_fg),
-            ));
-        } else {
-            parts.push((" ".repeat(1 + deleted_w), Style::default()));
-        }
-    }
-    parts
+fn context_gap(t: &Theme, gutter: usize, count: usize, selected: bool, focused: bool) -> ListItem<'static> {
+    let noun = if count == 1 { "line" } else { "lines" };
+    let style = if selected { Style::default() } else { Style::default().fg(t.text_dim) };
+    let label = format!("{}⋯  {count} unchanged {noun}", " ".repeat(gutter));
+    ListItem::new(Line::styled(label, style)).style(list_selection_style(t, selected, focused))
 }
 
-fn file_gutter_widths(app: &App) -> (usize, usize) {
+
+
+
+fn file_gutter_width(app: &App) -> usize {
     let Some(file) = app.active_file() else {
-        return (4, 4);
+        return line_num_width(0);
     };
-    let (mut max_old, mut max_new) = (0u32, 0u32);
-    for h in &file.hunks {
-        max_old = max_old.max(h.old_start.saturating_add(h.old_count));
-        max_new = max_new.max(h.new_start.saturating_add(h.new_count));
-    }
-    if let Some(lines) = app.file_lines_cache.get(&file.path) {
-        let len = lines.len() as u32;
-        max_old = max_old.max(len);
-        max_new = max_new.max(len);
-    }
-    (line_num_width(max_old), line_num_width(max_new))
+    let in_hunks = file.hunks.iter().map(|h| {
+        h.old_start.saturating_add(h.old_count).max(h.new_start.saturating_add(h.new_count))
+    });
+    let in_file = app.file_lines_cache.get(&file.path).map(|lines| lines.len() as u32);
+    line_num_width(in_hunks.chain(in_file).max().unwrap_or(0))
 }
 
 fn draw_diff_row_slice(
@@ -3553,7 +2861,7 @@ fn draw_diff_row_slice(
     let t = &app.theme;
     let mut layout = InlineLayout::new(app, area);
     let visible_height = layout.visible_rows();
-    let space_hunks = visible_height >= 22;
+    let space_hunks = area.height >= 22;
     let range_info = if record_hits {
         active_multiline_range(app)
     } else {
@@ -3565,19 +2873,18 @@ fn draw_diff_row_slice(
     } else {
         visible_height.max(1)
     };
-    let (old_w, new_w) = file_gutter_widths(app);
-    let mut row_heights = viewport_heights(rows, cursor.unwrap_or(first) - first, visible_height, |r| match r {
+    let ln_w = file_gutter_width(app);
+    let gutter = gutter_width(ln_w);
+    let mut row_heights = viewport_heights(rows, cursor.unwrap_or(first) - first, visible_height, |idx, r| match r {
             DiffRow::Line { text, .. } => {
-                let gutter = unified_gutter(total_w, old_w, new_w);
                 app.code_height(text, total_w.saturating_sub(gutter), visible_height)
             }
-            _ => diff_row_visual_height(r, total_w)
+            _ => diff_row_visual_height(app, rows, idx, gutter, total_w)
                 + usize::from(space_hunks && matches!(r, DiffRow::HunkHeader { .. })),
         });
     let mut notes = notes::Notes::prepare(app, rows, first, cursor, area);
     let scroll = cursor.map_or(0, |c| notes.scroll(app, first, c - first, &mut row_heights, scroll_budget));
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
-    let active_thread_id = cursor.and_then(|c| rows.get(c - first).and_then(|r| r.thread_id()));
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
@@ -3613,14 +2920,13 @@ fn draw_diff_row_slice(
 
         match row {
             DiffRow::HunkHeader { hunk_idx, text } => {
-                let line = hunk_header(app, *hunk_idx, text, record_hits.then_some((row_rect, row_idx)));
+                let line = hunk_header(app, *hunk_idx, text, record_hits.then_some((row_rect, row_idx)), total_w);
                 items.push(
-                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                    ListItem::new(line).style(list_selection_style(t, selected, focused)),
                 );
             }
             DiffRow::ContextGap {
                 gap_id,
-                new_start,
                 line_count,
                 ..
             } => {
@@ -3633,16 +2939,7 @@ fn draw_diff_row_slice(
                         },
                     );
                 }
-                let end_ln = new_start.saturating_add((*line_count as u32).saturating_sub(1));
-                let label = format!(
-                    "  ⋯ Expand {line_count} unchanged line(s) · L{new_start}–{end_ln}  e +10  Enter all"
-                );
-                let style = if selected && focused {
-                    list_selection_style(t, true, true)
-                } else {
-                    Style::default().fg(t.accent).add_modifier(Modifier::DIM)
-                };
-                items.push(ListItem::new(Line::from(Span::styled(label, style))));
+                items.push(context_gap(t, gutter, *line_count, selected, focused));
             }
             DiffRow::Line {
                 kind,
@@ -3654,7 +2951,7 @@ fn draw_diff_row_slice(
             } => {
                 item_h = row_heights[idx].min(remaining_h);
                 let code_rect = Rect { height: item_h as u16, ..row_rect };
-                let gutter_w = unified_gutter(total_w, old_w, new_w) as u16;
+                let gutter_w = gutter as u16;
                 if record_hits {
                     let mut map = app.hit_map.borrow_mut();
                     map.push(code_rect, ClickTarget::DiffLineSelect { row_idx });
@@ -3666,24 +2963,13 @@ fn draw_diff_row_slice(
                         },
                     );
                 }
-                let chips = if app.composer.is_none() && !app.wraps_code() && record_hits && selected && focused && range_info.is_none() && total_w >= 82 {
-                    Some((
-                        ClickTarget::DiffLineComment { row_idx },
-                        ClickTarget::DiffLineExplain { row_idx },
-                    ))
-                } else {
-                    None
-                };
-
                 let lines = render_unified_code_line(
                     app,
                     file_path,
-                    "",
                     *kind,
                     *old_line,
                     *new_line,
-                    old_w,
-                    new_w,
+                    ln_w,
                     text,
                     emphasis,
                     selected,
@@ -3691,79 +2977,24 @@ fn draw_diff_row_slice(
                     focused,
                     area,
                     row_y,
-                    chips,
                     item_h,
                 );
                 items.extend(lines.into_iter().map(ListItem::new));
             }
-            DiffRow::ThreadHeader { thread_id } => {
-                if record_hits {
-                    app.hit_map
-                        .borrow_mut()
-                        .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
-                }
-                let show_hints = active_thread_id == Some(thread_id.as_str());
-                let line = render_thread_header_line(
+            DiffRow::ThreadHeader { .. }
+            | DiffRow::ThreadBody { .. }
+            | DiffRow::ThreadSuggestion { .. }
+            | DiffRow::ThreadReply { .. } => {
+                item_h = push_thread_row(
                     app,
-                    thread_id,
-                    "  ",
-                    show_hints,
-                    area,
-                    row_y,
-                    record_hits,
-                );
-                items.push(
-                    ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
-                );
-            }
-            DiffRow::ThreadBody { text, .. } => {
-                let mut lines = render_thread_body_lines(t, text, "  ", total_w);
-                lines.truncate(remaining_h.max(1));
-                item_h = lines.len().max(1);
-                if record_hits {
-                    app.hit_map.borrow_mut().push(
-                        Rect::new(area.x, row_y, area.width, item_h as u16),
-                        ClickTarget::DiffThreadRow { row_idx },
-                    );
-                }
-                items.push(
-                    ListItem::new(Text::from(lines))
-                        .style(thread_row_selection_style(t, selected, focused)),
-                );
-            }
-            DiffRow::ThreadSuggestion { text, .. } => {
-                let mut lines = render_thread_suggestion_lines(t, text, "  ", total_w);
-                lines.truncate(remaining_h.max(1));
-                item_h = lines.len().max(1);
-                if record_hits {
-                    app.hit_map.borrow_mut().push(
-                        Rect::new(area.x, row_y, area.width, item_h as u16),
-                        ClickTarget::DiffThreadRow { row_idx },
-                    );
-                }
-                items.push(
-                    ListItem::new(Text::from(lines))
-                        .style(thread_row_selection_style(t, selected, focused)),
-                );
-            }
-            DiffRow::ThreadReply {
-                author,
-                round,
-                text,
-                ..
-            } => {
-                let mut lines = render_thread_reply_lines(t, *author, *round, text, "  ", total_w);
-                lines.truncate(remaining_h.max(1));
-                item_h = lines.len().max(1);
-                if record_hits {
-                    app.hit_map.borrow_mut().push(
-                        Rect::new(area.x, row_y, area.width, item_h as u16),
-                        ClickTarget::DiffThreadRow { row_idx },
-                    );
-                }
-                items.push(
-                    ListItem::new(Text::from(lines))
-                        .style(thread_row_selection_style(t, selected, focused)),
+                    rows,
+                    idx,
+                    gutter,
+                    Rect { height: remaining_h as u16, ..row_rect },
+                    selected,
+                    focused,
+                    record_hits.then_some(ClickTarget::DiffThreadRow { row_idx }),
+                    &mut items,
                 );
             }
             DiffRow::EmptyNotice(msg) => {
@@ -3822,7 +3053,7 @@ fn draw_split_diff_rows(
     let t = &app.theme;
     let mut layout = InlineLayout::new(app, area);
     let visible_height = layout.visible_rows();
-    let space_hunks = visible_height >= 22;
+    let space_hunks = area.height >= 22;
     let range_info = active_multiline_range(app);
     let sep_w: usize = 3; // " │ "
     let total_w = area.width as usize;
@@ -3834,26 +3065,32 @@ fn draw_split_diff_rows(
     } else {
         visible_height.max(1)
     };
-    let (old_w, new_w) = file_gutter_widths(app);
-    let mut row_heights = viewport_heights(rows, cursor - first, visible_height, |r| match r {
+    let ln_w = file_gutter_width(app);
+    let gutter = gutter_width(ln_w);
+    let mut row_heights = viewport_heights(rows, cursor - first, visible_height, |idx, r| match r {
             SplitRow::Full(inner) => {
-                diff_row_visual_height(inner, total_w)
+                let height = match inner {
+                    DiffRow::EmptyNotice(_) => {
+                        diff_row_visual_height(app, std::slice::from_ref(inner), 0, gutter, total_w)
+                    }
+                    _ => thread_height(app, rows, idx, gutter, total_w),
+                };
+                height
                     + usize::from(space_hunks && matches!(inner, DiffRow::HunkHeader { .. }))
             }
             SplitRow::Pair { left, right } => {
-                let height = |side: &Option<SplitSide>, width: usize, ln_w: usize| {
+                let height = |side: &Option<SplitSide>, width: usize| {
                     side.as_ref().map_or(1, |s| {
-                        let budget = width.saturating_sub(split_gutter(ln_w));
+                        let budget = width.saturating_sub(gutter);
                         app.code_height(&s.text, budget, visible_height)
                     })
                 };
-                height(left, left_w, old_w).max(height(right, right_w, new_w))
+                height(left, left_w).max(height(right, right_w))
             }
         });
     let mut notes = notes::Notes::prepare(app, rows, first, Some(cursor), area);
     let scroll = notes.scroll(app, first, cursor - first, &mut row_heights, scroll_budget);
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
-    let active_thread_id = rows.get(cursor - first).and_then(|r| r.thread_id());
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
@@ -3890,14 +3127,13 @@ fn draw_split_diff_rows(
         match row {
             SplitRow::Full(inner_row) => match inner_row {
                 DiffRow::HunkHeader { hunk_idx, text } => {
-                    let line = hunk_header(app, *hunk_idx, text, Some((row_rect, row_idx)));
+                    let line = hunk_header(app, *hunk_idx, text, Some((row_rect, row_idx)), total_w);
                     items.push(
-                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                        ListItem::new(line).style(list_selection_style(t, selected, focused)),
                     );
                 }
                 DiffRow::ContextGap {
                     gap_id,
-                    new_start,
                     line_count,
                     ..
                 } => {
@@ -3908,78 +3144,22 @@ fn draw_split_diff_rows(
                             gap_id: gap_id.clone(),
                         },
                     );
-                    let end_ln = new_start.saturating_add((*line_count as u32).saturating_sub(1));
-                    let label = format!(
-                        "  ⋯ Expand {line_count} unchanged line(s) · L{new_start}–{end_ln}  e +10  Enter all"
-                    );
-                    let style = if selected && focused {
-                        list_selection_style(t, true, true)
-                    } else {
-                        Style::default().fg(t.accent).add_modifier(Modifier::DIM)
-                    };
-                    items.push(ListItem::new(Line::from(Span::styled(label, style))));
+                    items.push(context_gap(t, gutter, *line_count, selected, focused));
                 }
-                DiffRow::ThreadHeader { thread_id } => {
-                    app.hit_map
-                        .borrow_mut()
-                        .push(row_rect, ClickTarget::DiffThreadRow { row_idx });
-                    let show_hints = active_thread_id == Some(thread_id.as_str());
-                    let line = render_thread_header_line(
+                DiffRow::ThreadHeader { .. }
+                | DiffRow::ThreadBody { .. }
+                | DiffRow::ThreadSuggestion { .. }
+                | DiffRow::ThreadReply { .. } => {
+                    item_h = push_thread_row(
                         app,
-                        thread_id,
-                        "  ",
-                        show_hints,
-                        area,
-                        row_y,
-                        true,
-                    );
-                    items.push(
-                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
-                    );
-                }
-                DiffRow::ThreadBody { text, .. } => {
-                    let mut lines = render_thread_body_lines(t, text, "  ", total_w);
-                    lines.truncate(remaining_h.max(1));
-                    item_h = lines.len().max(1);
-                    app.hit_map.borrow_mut().push(
-                        Rect::new(area.x, row_y, area.width, item_h as u16),
-                        ClickTarget::DiffThreadRow { row_idx },
-                    );
-                    items.push(
-                        ListItem::new(Text::from(lines))
-                            .style(thread_row_selection_style(t, selected, focused)),
-                    );
-                }
-                DiffRow::ThreadSuggestion { text, .. } => {
-                    let mut lines = render_thread_suggestion_lines(t, text, "  ", total_w);
-                    lines.truncate(remaining_h.max(1));
-                    item_h = lines.len().max(1);
-                    app.hit_map.borrow_mut().push(
-                        Rect::new(area.x, row_y, area.width, item_h as u16),
-                        ClickTarget::DiffThreadRow { row_idx },
-                    );
-                    items.push(
-                        ListItem::new(Text::from(lines))
-                            .style(thread_row_selection_style(t, selected, focused)),
-                    );
-                }
-                DiffRow::ThreadReply {
-                    author,
-                    round,
-                    text,
-                    ..
-                } => {
-                    let mut lines =
-                        render_thread_reply_lines(t, *author, *round, text, "  ", total_w);
-                    lines.truncate(remaining_h.max(1));
-                    item_h = lines.len().max(1);
-                    app.hit_map.borrow_mut().push(
-                        Rect::new(area.x, row_y, area.width, item_h as u16),
-                        ClickTarget::DiffThreadRow { row_idx },
-                    );
-                    items.push(
-                        ListItem::new(Text::from(lines))
-                            .style(thread_row_selection_style(t, selected, focused)),
+                        rows,
+                        idx,
+                        gutter,
+                        Rect { height: remaining_h as u16, ..row_rect },
+                        selected,
+                        focused,
+                        Some(ClickTarget::DiffThreadRow { row_idx }),
+                        &mut items,
                     );
                 }
                 DiffRow::EmptyNotice(msg) => {
@@ -3995,7 +3175,7 @@ fn draw_split_diff_rows(
                     let mut map = app.hit_map.borrow_mut();
                     map.push(Rect { height: item_h as u16, ..row_rect }, ClickTarget::DiffLineSelect { row_idx });
                     if left.is_some() {
-                        let gutter = split_gutter(old_w).min(left_w) as u16;
+                        let gutter = gutter.min(left_w) as u16;
                         map.push(
                             Rect::new(area.x, row_y, gutter, item_h as u16),
                             ClickTarget::DiffLineGutter {
@@ -4005,7 +3185,7 @@ fn draw_split_diff_rows(
                         );
                     }
                     if right.is_some() {
-                        let gutter = split_gutter(new_w).min(right_w) as u16;
+                        let gutter = gutter.min(right_w) as u16;
                         let rx = area.x.saturating_add((left_w + sep_w) as u16);
                         map.push(
                             Rect::new(rx, row_y, gutter, item_h as u16),
@@ -4021,7 +3201,7 @@ fn draw_split_diff_rows(
                     app,
                     file_path,
                     left.as_ref(),
-                    old_w,
+                    ln_w,
                     Rect::new(area.x, row_y, left_w as u16, item_h as u16),
                     selected,
                     in_range,
@@ -4030,23 +3210,12 @@ fn draw_split_diff_rows(
                     true,
                 );
 
-                let show_chips = app.composer.is_none() && !app.wraps_code() && selected && focused && range_info.is_none() && right_w >= 34;
-                let labels = if right_w >= 48 {
-                    INLINE_ACTION_LABELS
-                } else {
-                    ["[c]", "[x]"]
-                };
-                let right_code_w = if show_chips {
-                    right_w.saturating_sub(inline_actions_width(labels))
-                } else {
-                    right_w
-                };
                 let right_rows = render_split_side(
                     app,
                     file_path,
                     right.as_ref(),
-                    new_w,
-                    Rect::new(area.x + (left_w + sep_w) as u16, row_y, right_code_w as u16, item_h as u16),
+                    ln_w,
+                    Rect::new(area.x + (left_w + sep_w) as u16, row_y, right_w as u16, item_h as u16),
                     selected,
                     in_range,
                     focused,
@@ -4057,20 +3226,6 @@ fn draw_split_diff_rows(
                 for (mut spans, right) in left_rows.into_iter().zip(right_rows) {
                     spans.push(Span::styled(" │ ", Style::default().fg(t.border_inactive)));
                     spans.extend(right);
-                    if show_chips {
-                        let chip_x = area
-                            .x
-                            .saturating_add((left_w + sep_w + right_code_w) as u16);
-                        push_inline_action_chips(
-                            &mut spans,
-                            app,
-                            chip_x,
-                            row_y,
-                            labels,
-                            ClickTarget::DiffLineComment { row_idx },
-                            ClickTarget::DiffLineExplain { row_idx },
-                        );
-                    }
 
                     items.push(ListItem::new(Line::from(spans)));
                 }
@@ -4117,12 +3272,10 @@ fn draw_split_diff_rows(
 fn render_unified_code_line(
     app: &App,
     file_path: &str,
-    lead_indent: &str,
     kind: DiffLineKind,
     old_line: Option<u32>,
     new_line: Option<u32>,
-    old_w: usize,
-    new_w: usize,
+    ln_w: usize,
     text: &str,
     emphasis: &[Range<usize>],
     selected: bool,
@@ -4130,122 +3283,64 @@ fn render_unified_code_line(
     focused: bool,
     area: Rect,
     row_y: u16,
-    chips: Option<(ClickTarget, ClickTarget)>,
     limit: usize,
 ) -> Vec<Line<'static>> {
     let t = &app.theme;
-    let base_bg = diff_selection_bg(t, selected, in_range, focused);
-    let emph_bg = diff_emphasis_bg(t, kind);
-
-    let pointer = if in_range {
-        "┃"
-    } else if selected && focused {
-        "▸"
-    } else {
-        " "
-    };
-    let (sigil, sigil_fg) = match kind {
-        DiffLineKind::Add => ("+", t.added_fg),
-        DiffLineKind::Delete => ("-", t.deleted_fg),
-        DiffLineKind::Context => (" ", t.text_muted),
-    };
-
-    let mut gutter_style = with_opt_bg(Style::default().fg(t.text_dim), base_bg);
-    if in_range {
-        gutter_style = gutter_style.fg(t.accent);
-    }
-    let mut sigil_style = with_opt_bg(
-        Style::default().fg(sigil_fg),
-        base_bg.or_else(|| diff_marker_bg(t, kind)),
-    );
-    if matches!(kind, DiffLineKind::Add | DiffLineKind::Delete) {
-        sigil_style = sigil_style.add_modifier(Modifier::BOLD);
-    }
-    let ptr_style = with_opt_bg(Style::default().fg(t.accent), base_bg);
-
-    let total_w = area.width as usize;
-    let compact_gutter = total_w < 72;
-
-    let spans = if compact_gutter {
-        let ln_w = old_w.max(new_w);
-        let ln_s = new_line
-            .or(old_line)
-            .map_or_else(|| " ".repeat(ln_w), |n| format!("{n:>ln_w$}"));
-        vec![
-            Span::styled(lead_indent.to_string(), gutter_style),
-            Span::styled(pointer.to_string(), ptr_style),
-            Span::styled(format!("{ln_s}│"), gutter_style),
-            Span::styled(format!("{sigil} "), sigil_style),
-        ]
-    } else {
-        let old_s = old_line.map_or_else(|| " ".repeat(old_w), |n| format!("{n:>old_w$}"));
-        let new_s = new_line.map_or_else(|| " ".repeat(new_w), |n| format!("{n:>new_w$}"));
-        vec![
-            Span::styled(lead_indent.to_string(), gutter_style),
-            Span::styled(pointer.to_string(), ptr_style),
-            Span::styled(format!("{old_s} {new_s} │ "), gutter_style),
-            Span::styled(format!("{sigil} "), sigil_style),
-        ]
-    };
-    let gutter_chars = lead_indent.width() + unified_gutter(total_w, old_w, new_w);
-
-    let chip_w = if chips.is_some() {
-        inline_actions_width(INLINE_ACTION_LABELS)
-    } else {
-        0
-    };
-    let code_budget = total_w.saturating_sub(gutter_chars + chip_w);
-
+    let bg = code_bg(t, kind, selected, in_range, focused);
+    let gutter = gutter_spans(t, ln_w, new_line.or(old_line), kind, bg, selected, in_range, focused);
+    let gutter_w = gutter_width(ln_w) as u16;
     let styled = highlight_code_line(app, file_path, kind, new_line, text, emphasis);
-    let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
-    let code_area = Rect::new(area.x + gutter_chars as u16, row_y, code_budget as u16, limit as u16);
-    let mut rows = code_rows(app, spans, code_spans, code_area, base_bg, false, selected, text);
-    if let Some((comment_target, explain_target)) = chips {
-        let chip_x = area.x.saturating_add((gutter_chars + code_budget) as u16);
-        push_inline_action_chips(
-            &mut rows[0],
-            app,
-            chip_x,
-            row_y,
-            INLINE_ACTION_LABELS,
-            comment_target,
-            explain_target,
-        );
-    }
-
-    rows.into_iter().map(Line::from).collect()
+    let code = styled_spans_to_ratatui(t, &styled, bg, diff_emphasis_bg(t, kind));
+    let code_area =
+        Rect::new(area.x + gutter_w, row_y, area.width.saturating_sub(gutter_w), limit as u16);
+    code_rows(app, gutter, code, code_area, bg, false, selected, text)
+        .into_iter()
+        .map(Line::from)
+        .collect()
 }
 
-const INLINE_ACTION_LABELS: [&str; 2] = ["[c:Comment]", "[x:Explain]"];
-
-fn inline_actions_width(labels: [&str; 2]) -> usize {
-    labels.iter().map(|label| label.width() + 1).sum()
+/// A line number, the range marker and the `+` or `−` sign, before code in every layout.
+#[allow(clippy::too_many_arguments)]
+fn gutter_spans(
+    t: &Theme,
+    ln_w: usize,
+    line_no: Option<u32>,
+    kind: DiffLineKind,
+    bg: Option<Color>,
+    selected: bool,
+    in_range: bool,
+    focused: bool,
+) -> Vec<Span<'static>> {
+    let base = with_opt_bg(Style::default(), bg);
+    let number = line_no.map_or_else(|| " ".repeat(ln_w), |n| format!("{n:>ln_w$}"));
+    let number_style = if in_range {
+        base.fg(t.accent)
+    } else if selected {
+        base.fg(t.text).add_modifier(Modifier::BOLD)
+    } else {
+        base.fg(t.text_dim)
+    };
+    let marker = if in_range {
+        "┃ "
+    } else if selected && focused && t.uses_no_color() {
+        "▸ "
+    } else {
+        "  "
+    };
+    let (sign, color) = match kind {
+        DiffLineKind::Add => ("+ ", t.added_fg),
+        DiffLineKind::Delete => ("− ", t.deleted_fg),
+        DiffLineKind::Context => ("  ", t.text_dim),
+    };
+    vec![
+        Span::styled(number, number_style),
+        Span::styled(marker, base.fg(t.accent)),
+        Span::styled(sign, base.fg(color).add_modifier(Modifier::BOLD)),
+    ]
 }
 
-fn push_inline_action_chips(
-    spans: &mut Vec<Span<'static>>,
-    app: &App,
-    start_x: u16,
-    row_y: u16,
-    labels: [&'static str; 2],
-    comment_target: ClickTarget,
-    explain_target: ClickTarget,
-) {
-    let t = &app.theme;
-    let mut map = app.hit_map.borrow_mut();
-    let mut x = start_x;
-    for (label, target, style) in [
-        (labels[0], comment_target, chip_thread_style(t)),
-        (labels[1], explain_target, chip_accent_style(t)),
-    ] {
-        let width = label.width() as u16;
-        x = x.saturating_add(1);
-        map.push(Rect::new(x, row_y, width, 1), target);
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(label, style));
-        x = x.saturating_add(width);
-    }
-}
+
+
 
 #[allow(clippy::too_many_arguments)]
 fn render_split_side(
@@ -4260,75 +3355,37 @@ fn render_split_side(
     is_left: bool,
     show_pointer: bool,
 ) -> Vec<Vec<Span<'static>>> {
-    let width = area.width as usize;
-    let height = area.height as usize;
     let t = &app.theme;
-    if width == 0 {
+    if area.width == 0 {
         return Vec::new();
     }
     let Some(s) = side else {
         let bg = diff_selection_bg(t, selected, in_range, focused);
-        let style = with_opt_bg(Style::default().fg(t.text_muted), bg);
-        return vec![vec![Span::styled(" ".repeat(width), style)]; height];
+        let blank = Span::styled(" ".repeat(area.width.into()), with_opt_bg(Style::default(), bg));
+        return vec![vec![blank]; area.height.into()];
     };
 
-    let base_bg = diff_selection_bg(t, selected, in_range, focused);
-    let emph_bg = diff_emphasis_bg(t, s.kind);
-
-    let pointer = if in_range && show_pointer {
-        "┃"
-    } else if selected && focused && show_pointer {
-        "▸"
-    } else {
-        " "
-    };
-    let ln_str = s
-        .line_no
-        .map_or_else(|| " ".repeat(ln_w), |n| format!("{n:>ln_w$}"));
-    let (sigil, sigil_fg) = match s.kind {
-        DiffLineKind::Add => ("+", t.added_fg),
-        DiffLineKind::Delete => ("-", t.deleted_fg),
-        DiffLineKind::Context => (" ", t.text_muted),
-    };
-
-    let mut gutter_style = with_opt_bg(Style::default().fg(t.text_dim), base_bg);
-    if in_range {
-        gutter_style = gutter_style.fg(t.accent);
-    }
-    let mut sigil_style = with_opt_bg(
-        Style::default().fg(sigil_fg),
-        base_bg.or_else(|| diff_marker_bg(t, s.kind)),
-    );
-    if matches!(s.kind, DiffLineKind::Add | DiffLineKind::Delete) {
-        sigil_style = sigil_style.add_modifier(Modifier::BOLD);
-    }
-    let ptr_style = with_opt_bg(Style::default().fg(t.accent), base_bg);
-
-    let gutter_w = split_gutter(ln_w);
-    let code_w = width.saturating_sub(gutter_w);
-
-    let line_for_hl = if s.kind == DiffLineKind::Delete {
-        None
-    } else {
-        s.line_no
-    };
-    let styled = highlight_code_line(
-        app,
-        file_path,
+    let bg = code_bg(t, s.kind, selected, in_range, focused);
+    let gutter = gutter_spans(
+        t,
+        ln_w,
+        s.line_no,
         s.kind,
-        line_for_hl,
-        &s.text,
-        &s.emphasis,
+        bg,
+        selected,
+        in_range && show_pointer,
+        focused && show_pointer,
     );
-    let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
-
-    let spans = vec![
-        Span::styled(pointer.to_string(), ptr_style),
-        Span::styled(format!("{ln_str} "), gutter_style),
-        Span::styled(format!("{sigil} "), sigil_style),
-    ];
-    let code_area = Rect::new(area.x + gutter_w as u16, area.y, code_w as u16, area.height);
-    code_rows(app, spans, code_spans, code_area, base_bg, is_left, selected, &s.text)
+    let gutter_w = gutter_width(ln_w) as u16;
+    let line = s.line_no.filter(|_| s.kind != DiffLineKind::Delete);
+    let styled = highlight_code_line(app, file_path, s.kind, line, &s.text, &s.emphasis);
+    let code = styled_spans_to_ratatui(t, &styled, bg, diff_emphasis_bg(t, s.kind));
+    let code_area = Rect {
+        x: area.x + gutter_w,
+        width: area.width.saturating_sub(gutter_w),
+        ..area
+    };
+    code_rows(app, gutter, code, code_area, bg, is_left, selected, &s.text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4375,6 +3432,14 @@ fn code_rows(
         let text: String = row.iter().map(|s| s.content.as_ref()).collect();
         let used = text.width();
         let indent = if skip + i > 0 { super::display::continuation_indent(width) } else { 0 };
+        // Spaces that hang past the row would push the other side of a split over.
+        let mut over = (used + indent).saturating_sub(width);
+        while over > 0 && let Some(last) = row.last_mut() {
+            match last.content.to_mut().pop() {
+                Some(space) => over = over.saturating_sub(space.width().unwrap_or(0)),
+                None => drop(row.pop()),
+            }
+        }
         if indent > 0 {row.insert(0,Span::styled(" ".repeat(indent),fill));}
         let padding = width.saturating_sub(used+indent);
         if padding > 0 {
@@ -4456,12 +3521,20 @@ fn diff_selection_bg(
     }
 }
 
-fn diff_marker_bg(t: &Theme, kind: DiffLineKind) -> Option<Color> {
-    match kind {
+
+/// Added and deleted rows are tinted from edge to edge. The cursor and a range cover the tint.
+fn code_bg(
+    t: &Theme,
+    kind: DiffLineKind,
+    selected: bool,
+    in_range: bool,
+    focused: bool,
+) -> Option<Color> {
+    diff_selection_bg(t, selected, in_range, focused).or(match kind {
         DiffLineKind::Add => opt_bg(t.added_bg),
         DiffLineKind::Delete => opt_bg(t.deleted_bg),
         DiffLineKind::Context => None,
-    }
+    })
 }
 
 fn diff_emphasis_bg(t: &Theme, kind: DiffLineKind) -> Option<Color> {
@@ -4580,89 +3653,6 @@ fn code_window(
     (out, content)
 }
 
-fn render_thread_header_line(
-    app: &App,
-    thread_id: &str,
-    indent: &str,
-    show_hints: bool,
-    area: Rect,
-    row_y: u16,
-    record_hits: bool,
-) -> Line<'static> {
-    let t = &app.theme;
-    let Some(tr) = app
-        .state
-        .threads
-        .iter()
-        .find(|tr| tr.id.as_str() == thread_id)
-    else {
-        return Line::from(format!("{indent}┌─ [{thread_id}]"));
-    };
-
-    let mut spans = Vec::new();
-    let mut x = area.x;
-    let mut push = |text: String, style: Style| {
-        x = x.saturating_add(text.chars().count() as u16);
-        spans.push(Span::styled(text, style));
-    };
-
-    let folded = app.inline_threads.folded(tr);
-    let marker = if folded { "▸ " } else if tr.status == ThreadStatus::Resolved { "▾ " } else { "┌─" };
-    push(format!("{indent}{marker} "), Style::default().fg(t.thread_fg));
-    push(
-        format!("[{}] ", tr.id),
-        Style::default()
-            .fg(t.thread_fg)
-            .add_modifier(Modifier::BOLD),
-    );
-    push(format!("{} ", tr.intent.label()), intent_style(t, tr.intent));
-    push(
-        format!("({})", tr.status.label()),
-        thread_status_style(t, tr.status),
-    );
-    match tr.anchor.kind {
-        crate::model::AnchorKind::File => push(" · file".into(), Style::default().fg(t.accent)),
-        crate::model::AnchorKind::Hunk => push(" · hunk".into(), Style::default().fg(t.accent)),
-        _ => {}
-    }
-    if tr.anchor.end_line > tr.anchor.start_line {
-        push(
-            format!(" L{}–{}", tr.anchor.start_line, tr.anchor.end_line),
-            Style::default().fg(t.text_muted),
-        );
-    }
-    if let Some(drift) = tr.drift {
-        push(
-            format!(" · {}", drift.label()),
-            Style::default().fg(t.changed_fg),
-        );
-    }
-
-    if tr.intent == ThreadIntent::Explain && tr.status == ThreadStatus::Explained {
-        push("  ".into(), Style::default());
-        drop(push);
-        let btn_text = "[✕ Dismiss (a)]";
-        let btn_w = btn_text.chars().count() as u16;
-        if record_hits && x < area.x.saturating_add(area.width) {
-            let clamped = btn_w.min(area.x.saturating_add(area.width).saturating_sub(x));
-            app.hit_map.borrow_mut().push(
-                Rect::new(x, row_y, clamped, 1),
-                ClickTarget::DismissThread(tr.id.as_str().to_string()),
-            );
-        }
-        spans.push(Span::styled(btn_text.to_string(), chip_accent_style(t)));
-    } else if show_hints && tr.status == ThreadStatus::Resolved {
-        let action = if folded { "expand" } else { "collapse" };
-        push(format!("   Enter:{action}  R:reopen"), Style::default().fg(t.text_muted));
-    } else if show_hints {
-        push(
-            "   a:resolve  R:reopen  A:apply".into(),
-            Style::default().fg(t.text_muted),
-        );
-    }
-
-    Line::from(spans)
-}
 
 /// Wraps `text` (preserving explicit `\n` breaks) using Unicode display widths (`unicode-width`),
 /// preferring word boundaries when possible and safely breaking long unbroken/CJK segments.
@@ -4742,171 +3732,10 @@ pub(crate) fn wrap_display_text(
     out
 }
 
-fn thread_bar(width: usize) -> &'static str {
-    if width >= 64 { "│  " } else { "│ " }
-}
 
-fn render_thread_body_lines(
-    t: &Theme,
-    text: &str,
-    indent: &str,
-    total_w: usize,
-) -> Vec<Line<'static>> {
-    let is_thinking = text.starts_with("Thinking…");
-    let bar_prefix = format!("{indent}{}", thread_bar(total_w));
-    let bar_w = UnicodeWidthStr::width(bar_prefix.as_str());
-    let first_lead = if is_thinking { 2 } else { 0 };
-    let first_w = total_w.saturating_sub(bar_w + first_lead + 1).max(12);
-    let cont_w = total_w.saturating_sub(bar_w + 1).max(12);
-    let wrapped = wrap_display_text(text, first_w, cont_w);
 
-    let (bar_style, text_style) = if is_thinking {
-        (
-            Style::default().fg(t.accent),
-            Style::default()
-                .fg(t.accent)
-                .add_modifier(Modifier::ITALIC),
-        )
-    } else {
-        (
-            Style::default().fg(t.thread_fg),
-            Style::default().fg(t.text),
-        )
-    };
 
-    wrapped
-        .into_iter()
-        .enumerate()
-        .map(|(i, segment)| {
-            let content = if i == 0 && is_thinking {
-                format!("◌ {segment}")
-            } else {
-                segment
-            };
-            Line::from(vec![
-                Span::styled(bar_prefix.clone(), bar_style),
-                Span::styled(content, text_style),
-            ])
-        })
-        .collect()
-}
 
-fn render_thread_suggestion_lines(
-    t: &Theme,
-    text: &str,
-    indent: &str,
-    total_w: usize,
-) -> Vec<Line<'static>> {
-    let first_prefix = format!("{indent}│ +suggest: ");
-    let cont_prefix = format!("{indent}│           ");
-    let first_w = total_w
-        .saturating_sub(UnicodeWidthStr::width(first_prefix.as_str()) + 1)
-        .max(12);
-    let cont_w = total_w
-        .saturating_sub(UnicodeWidthStr::width(cont_prefix.as_str()) + 1)
-        .max(12);
-    let wrapped = wrap_display_text(text, first_w, cont_w);
-    let style = Style::default().fg(t.added_fg);
-
-    wrapped
-        .into_iter()
-        .enumerate()
-        .map(|(i, segment)| {
-            let prefix = if i == 0 {
-                first_prefix.clone()
-            } else {
-                cont_prefix.clone()
-            };
-            Line::from(vec![
-                Span::styled(prefix, style),
-                Span::styled(segment, style),
-            ])
-        })
-        .collect()
-}
-
-fn render_thread_reply_lines(
-    t: &Theme,
-    author: ReplyAuthor,
-    round: u32,
-    text: &str,
-    indent: &str,
-    total_w: usize,
-) -> Vec<Line<'static>> {
-    let (who, who_style) = match author {
-        ReplyAuthor::Agent => ("agent", Style::default().fg(t.accent)),
-        ReplyAuthor::Human => ("human", Style::default().fg(t.changed_fg)),
-    };
-    let branch_prefix = format!("{indent}└─ ");
-    let tag = format!("[{who} R{round}] ");
-    let cont_prefix = format!("{indent}   ");
-    let first_prefix_w =
-        UnicodeWidthStr::width(branch_prefix.as_str()) + UnicodeWidthStr::width(tag.as_str());
-    let cont_prefix_w = UnicodeWidthStr::width(cont_prefix.as_str());
-    let first_w = total_w.saturating_sub(first_prefix_w + 1).max(12);
-    let cont_w = total_w.saturating_sub(cont_prefix_w + 1).max(12);
-    let wrapped = wrap_display_text(text, first_w, cont_w);
-
-    wrapped
-        .into_iter()
-        .enumerate()
-        .map(|(i, segment)| {
-            if i == 0 {
-                Line::from(vec![
-                    Span::styled(branch_prefix.clone(), Style::default().fg(t.thread_fg)),
-                    Span::styled(tag.clone(), who_style),
-                    Span::styled(segment, Style::default().fg(t.text)),
-                ])
-            } else {
-                Line::from(vec![
-                    Span::styled(cont_prefix.clone(), Style::default().fg(t.thread_fg)),
-                    Span::styled(segment, Style::default().fg(t.text)),
-                ])
-            }
-        })
-        .collect()
-}
-
-fn symbol_tree_row_visual_height(row: &SymbolTreeRow, total_w: usize) -> usize {
-    match row {
-        SymbolTreeRow::ThreadBody { text, .. } => {
-            let is_thinking = text.starts_with("Thinking…");
-            let bar_w = 4 + thread_bar(total_w).width();
-            let first_w = total_w
-                .saturating_sub(bar_w + if is_thinking { 2 } else { 0 } + 1)
-                .max(12);
-            let cont_w = total_w.saturating_sub(bar_w + 1).max(12);
-            wrap_display_text(text, first_w, cont_w).len().max(1)
-        }
-        SymbolTreeRow::ThreadSuggestion { text, .. } => {
-            let first_w = total_w
-                .saturating_sub(UnicodeWidthStr::width("    │ +suggest: ") + 1)
-                .max(12);
-            let cont_w = total_w
-                .saturating_sub(UnicodeWidthStr::width("    │           ") + 1)
-                .max(12);
-            wrap_display_text(text, first_w, cont_w).len().max(1)
-        }
-        SymbolTreeRow::ThreadReply {
-            author,
-            round,
-            text,
-            ..
-        } => {
-            let who = match author {
-                ReplyAuthor::Agent => "agent",
-                ReplyAuthor::Human => "human",
-            };
-            let first_prefix_w = UnicodeWidthStr::width("    └─ ")
-                + UnicodeWidthStr::width(format!("[{who} R{round}] ").as_str());
-            let cont_prefix_w = UnicodeWidthStr::width("       ");
-            let first_w = total_w.saturating_sub(first_prefix_w + 1).max(12);
-            let cont_w = total_w.saturating_sub(cont_prefix_w + 1).max(12);
-            wrap_display_text(text, first_w, cont_w).len().max(1)
-        }
-        _ => 1,
-    }
-}
 
 fn render_empty_notice_lines(
     t: &Theme,
@@ -4932,61 +3761,82 @@ fn render_empty_notice_lines(
         .collect()
 }
 
-fn diff_row_visual_height(row: &DiffRow, total_w: usize) -> usize {
-    match row {
-        DiffRow::EmptyNotice(msg) => {
-            let inner_w = total_w.saturating_sub(2).max(1);
-            wrap_display_text(msg, inner_w, inner_w).len().max(1)
-        }
-        DiffRow::ThreadBody { text, .. } => {
-            let is_thinking = text.starts_with("Thinking…");
-            let bar_w = 2 + thread_bar(total_w).width();
-            let first_w = total_w
-                .saturating_sub(bar_w + if is_thinking { 2 } else { 0 } + 1)
-                .max(12);
-            let cont_w = total_w.saturating_sub(bar_w + 1).max(12);
-            wrap_display_text(text, first_w, cont_w).len().max(1)
-        }
-        DiffRow::ThreadSuggestion { text, .. } => {
-            let first_w = total_w
-                .saturating_sub(UnicodeWidthStr::width("  │ +suggest: ") + 1)
-                .max(12);
-            let cont_w = total_w
-                .saturating_sub(UnicodeWidthStr::width("  │           ") + 1)
-                .max(12);
-            wrap_display_text(text, first_w, cont_w).len().max(1)
-        }
-        DiffRow::ThreadReply {
-            author,
-            round,
-            text,
-            ..
-        } => {
-            let who = match author {
-                ReplyAuthor::Agent => "agent",
-                ReplyAuthor::Human => "human",
-            };
-            let first_prefix_w = UnicodeWidthStr::width("  └─ ")
-                + UnicodeWidthStr::width(format!("[{who} R{round}] ").as_str());
-            let cont_prefix_w = UnicodeWidthStr::width("     ");
-            let first_w = total_w.saturating_sub(first_prefix_w + 1).max(12);
-            let cont_w = total_w.saturating_sub(cont_prefix_w + 1).max(12);
-            wrap_display_text(text, first_w, cont_w).len().max(1)
-        }
-        _ => 1,
+fn diff_row_visual_height(
+    app: &App,
+    rows: &[DiffRow],
+    idx: usize,
+    indent: usize,
+    total_w: usize,
+) -> usize {
+    if let DiffRow::EmptyNotice(msg) = &rows[idx] {
+        let inner_w = total_w.saturating_sub(2).max(1);
+        return wrap_display_text(msg, inner_w, inner_w).len().max(1);
     }
+    thread_height(app, rows, idx, indent, total_w)
+}
+
+fn thread_height(
+    app: &App,
+    rows: &[impl cards::ThreadRow],
+    idx: usize,
+    indent: usize,
+    total_w: usize,
+) -> usize {
+    cards::lines(app, rows, idx, indent, total_w, None).map_or(1, |lines| lines.len())
+}
+
+/// Draws one row of a thread and returns its height.
+#[allow(clippy::too_many_arguments)]
+fn push_thread_row(
+    app: &App,
+    rows: &[impl cards::ThreadRow],
+    idx: usize,
+    indent: usize,
+    rect: Rect,
+    selected: bool,
+    focused: bool,
+    target: Option<ClickTarget>,
+    items: &mut Vec<ListItem<'_>>,
+) -> usize {
+    let selection = selected.then(|| list_selection_style(&app.theme, selected, focused));
+    let total_w = usize::from(rect.width);
+    let mut lines = cards::lines(app, rows, idx, indent, total_w, selection).unwrap_or_default();
+    lines.truncate(usize::from(rect.height).max(1));
+    if let Some(target) = target {
+        let mut map = app.hit_map.borrow_mut();
+        map.push(Rect { height: lines.len() as u16, ..rect }, target);
+        if let Some((id, _)) = rows[idx].part()
+            && let Some(y) = lines.iter().position(|line| {
+                line.spans.iter().any(|span| span.content == cards::DISMISS)
+            })
+        {
+            let width = cards::DISMISS.len() as u16;
+            map.push(
+                Rect::new(rect.right().saturating_sub(width + 2), rect.y + y as u16, width, 1),
+                ClickTarget::DismissThread(id.to_owned()),
+            );
+        }
+    }
+    let height = lines.len();
+    items.push(ListItem::new(Text::from(lines)));
+    height
 }
 
 /// Computes the top row index so that `selected` (with variable-height wrapped rows) stays
 /// fully visible inside `visible_height`.
 // Every logical row occupies at least one line. Only neighbors within one
 // screen of the cursor can affect centering or appear in the viewport.
-fn viewport_heights<T>(rows: &[T], cursor: usize, height: usize, measure: impl Fn(&T) -> usize) -> Vec<usize> {
+fn viewport_heights<T>(
+    rows: &[T],
+    cursor: usize,
+    height: usize,
+    measure: impl Fn(usize, &T) -> usize,
+) -> Vec<usize> {
     let mut heights = vec![1; rows.len()];
     let start = cursor.saturating_sub(height).min(rows.len());
     let end = cursor.saturating_add(height + 1).min(rows.len());
-    for (slot, row) in heights[start..end].iter_mut().zip(&rows[start..end]) {
-        *slot = measure(row);
+    for idx in start..end {
+        heights[idx] = measure(idx, &rows[idx]);
     }
     heights
 }
@@ -5043,24 +3893,7 @@ fn compute_visual_scroll(
     start
 }
 
-fn thread_row_selection_style(t: &Theme, selected: bool, focused: bool) -> Style {
-    if t.uses_no_color() {
-        return if selected && focused {
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else if selected {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-    }
-    if selected && focused {
-        Style::default().bg(t.selected_bg).fg(t.selected_fg)
-    } else if selected {
-        Style::default().bg(t.selected_unfocused_bg).fg(t.text)
-    } else {
-        with_opt_bg(Style::default().fg(t.text), opt_bg(t.thread_bg))
-    }
-}
+
 
 fn render_symbol_signature_spans(
     t: &Theme,
@@ -5461,50 +4294,33 @@ fn draw_quick_search_overlay(
         tab_spans.push(Span::styled(text, style));
     };
 
-    push_tab(" ".into(), Style::default(), None);
-    let files_style = if qs.mode == SearchMode::Files {
-        chip_accent_style(t)
-    } else {
-        Style::default().fg(t.text_muted)
-    };
-    let content_style = if qs.mode != SearchMode::Files {
-        chip_accent_style(t)
-    } else {
-        Style::default().fg(t.text_muted)
-    };
+    let files_style = tab_style(t, qs.mode == SearchMode::Files);
+    let content_style = tab_style(t, qs.mode != SearchMode::Files);
     push_tab(
-        "[Files]".into(),
+        "Files".into(),
         files_style,
         Some(ClickTarget::QuickSearchSetMode(SearchMode::Files)),
     );
-    push_tab(" ".into(), Style::default(), None);
+    push_tab("   ".into(), Style::default(), None);
     push_tab(
-        if qs.mode == SearchMode::Find { "[This file]" } else { "[Content]" }.into(),
+        if qs.mode == SearchMode::Find { "This file" } else { "Content" }.into(),
         content_style,
         Some(ClickTarget::QuickSearchSetMode(SearchMode::Content)),
     );
 
 
     if qs.mode != SearchMode::Files {
-        push_tab("  ".into(), Style::default(), None);
-        let aa_style = if qs.case_sensitive {
-            chip_primary_style(t)
-        } else {
-            Style::default().fg(t.text_muted)
-        };
-        let chg_style = if qs.changed_only {
-            chip_primary_style(t)
-        } else {
-            Style::default().fg(t.text_muted)
-        };
+        push_tab("      ".into(), Style::default(), None);
+        let aa_style = tab_style(t, qs.case_sensitive);
+        let chg_style = tab_style(t, qs.changed_only);
         push_tab(
-            "[Aa]".into(),
+            "Aa".into(),
             aa_style,
             Some(ClickTarget::QuickSearchToggleCase),
         );
-        push_tab(" ".into(), Style::default(), None);
+        push_tab("   ".into(), Style::default(), None);
         push_tab(
-            if narrow { "[Δ]" } else { "[Changed only]" }.into(),
+            if narrow { "Δ" } else { "Changed only" }.into(),
             chg_style,
             Some(ClickTarget::QuickSearchToggleChangedOnly),
         );
@@ -5746,8 +4562,8 @@ fn draw_agent_picker_overlay(
             .push(chunks[0], ClickTarget::AgentPickerFlushQueued);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                format!(" [Flush {queued} queued thread(s) now (f)] "),
-                chip_thread_style(t),
+                format!(" f  Send {} now ", plural(queued, "queued thread")),
+                button_style(t, t.accent),
             ))),
             chunks[0],
         );
@@ -5961,22 +4777,6 @@ fn draw_lsp_definitions_overlay(
     frame.render_widget(List::new(items), inner);
 }
 
-pub(super) fn centered_rect(area: Rect, percent_w: u16, height: u16) -> Rect {
-    let effective_pct = if area.width < NARROW_WIDTH_THRESHOLD {
-        percent_w.max(94)
-    } else {
-        percent_w
-    };
-    let max_w = u32::from(area.width.saturating_sub(2).max(24)).min(u32::from(area.width));
-    let w = ((u32::from(area.width) * u32::from(effective_pct)) / 100)
-        .max(24)
-        .min(max_w) as u16;
-    let h = height.min(area.height);
-    let x = area.x + area.width.saturating_sub(w) / 2;
-    let y = area.y + area.height.saturating_sub(h) / 2;
-    Rect::new(x, y, w, h)
-}
-
 pub(super) fn compute_scroll(selected: usize, total: usize, visible: usize) -> usize {
     if visible == 0 || total <= visible {
         return 0;
@@ -6000,38 +4800,9 @@ pub(super) fn keep_visible(top: &Cell<usize>, selected: usize, total: usize, vis
     start
 }
 
-fn status_file_style(t: &Theme, file: &FileDiff) -> Style {
-    use crate::model::FileStatus;
-    match file.status {
-        FileStatus::Added | FileStatus::Untracked => Style::default().fg(t.added_fg),
-        FileStatus::Deleted => Style::default().fg(t.deleted_fg),
-        FileStatus::Modified | FileStatus::Renamed => Style::default().fg(t.changed_fg),
-    }
-}
 
-fn intent_style(t: &Theme, intent: ThreadIntent) -> Style {
-    match intent {
-        ThreadIntent::Fix => Style::default().fg(t.deleted_fg),
-        ThreadIntent::Question | ThreadIntent::Explain => Style::default().fg(t.accent),
-        ThreadIntent::Suggestion => Style::default().fg(t.added_fg),
-        ThreadIntent::Nit => Style::default().fg(t.changed_fg),
-    }
-}
-
-fn thread_status_style(t: &Theme, status: ThreadStatus) -> Style {
-    match status {
-        ThreadStatus::Draft | ThreadStatus::Reopened => Style::default().fg(t.changed_fg),
-        ThreadStatus::Queued | ThreadStatus::Sent | ThreadStatus::InProgress => {
-            Style::default().fg(t.accent)
-        }
-        ThreadStatus::Addressed | ThreadStatus::Explained => Style::default().fg(t.added_fg),
-        ThreadStatus::NeedsHuman => Style::default()
-            .fg(t.deleted_fg)
-            .add_modifier(Modifier::BOLD),
-        ThreadStatus::Resolved => Style::default().fg(t.text_muted),
-    }
-}
-
+#[cfg(test)]
+mod reference;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6436,16 +5207,16 @@ mod tests {
         app.state.threads.push(second.clone());
         app.handle_key(key('p'));
         let screen = render_to_string(&app, 80, 24);
-        assert!(screen.contains("2/2 selected") && screen.contains("Local drafts"));
+        assert!(screen.contains("2 of 2 selected"));
         let second_row = find_hit_rect(&app, |target| matches!(target,
             ClickTarget::PreviewItem(id) if id == &second.id));
         app.handle_mouse(click_left(second_row.x + 2, second_row.y));
-        assert!(render_to_string(&app, 40, 10).contains("1/2 selected"));
+        assert!(render_to_string(&app, 80, 24).contains("1 of 2 selected"));
         app.handle_key(key('D'));
         assert_eq!(app.state.threads[1], second);
         app.handle_key(key('k'));
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(render_to_string(&app, 80, 24).contains("verify_token"));
+        app.handle_key(key('l'));
+        assert!(render_to_string(&app, 80, 24).contains("T1  src/auth.rs"));
         app.handle_key(key('e'));
         app.handle_paste("For selected only".into());
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -6454,7 +5225,7 @@ mod tests {
         third.id = ThreadId::from_index(3);
         app.state.threads.insert(0, third);
         app.handle_key(key('p'));
-        assert!(render_to_string(&app, 80, 24).contains("1/3 selected"));
+        assert!(render_to_string(&app, 80, 24).contains("1 of 3 selected"));
         app.handle_key(key('y'));
         let copy = crate::rex::TEST_CLIPBOARD.take();
         assert!(copy.contains("For selected only") && copy.contains("verify_token"));
@@ -6556,7 +5327,7 @@ mod tests {
         app.toggle_rail();
         assert_eq!(app.effective_diff_layout(140),DiffLayout::Split);
         let calls = std::cell::Cell::new(0);
-        let heights = viewport_heights(&[(); 100_000],50_000,24,|_| {
+        let heights = viewport_heights(&[(); 100_000],50_000,24,|_, ()| {
             calls.set(calls.get()+1);
             2
         });
@@ -6621,7 +5392,7 @@ mod tests {
             app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
             if ch == 'f' {
                 let screen = render_to_string(&app, 100, 30);
-                assert!(screen.contains("Whole file · src/auth.rs") && !screen.contains("L0:"));
+                assert!(screen.contains("whole file") && !screen.contains("line 0"), "{screen}");
             }
         }
         assert_eq!(app.state.threads.len(), 2);
@@ -6726,16 +5497,16 @@ mod tests {
             app.on_resize(width);
             let screen = render_to_string(&app, width, 14);
             let rows: Vec<_> = screen.lines().collect();
-            let i = rows.iter().position(|row| row.contains("fix · L12")).unwrap_or_else(|| panic!("{screen}"));
+            let i = rows.iter().position(|row| row.contains("line 12")).unwrap_or_else(|| panic!("{screen}"));
             assert!(rows[i - 1].contains('}'), "{screen}");
-            let bar = if width == 120 { "│  " } else { "│ " };
-            assert!(rows[i + 1].contains(&format!("{bar}a")) && rows[i + 2].contains(&format!("{bar}b")), "{screen}");
+            let text = |row: &str| row.rsplit('▎').next().unwrap().trim().to_owned();
+            assert_eq!((text(rows[i + 1]), text(rows[i + 2])), ("a".into(), "b".into()), "{screen}");
         }
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.position_diff_cursor_at_line(10);
         app.handle_key(press('U'));
         assert_eq!(app.current_diff_cursor_line(), Some(12));
-        assert!(render_to_string(&app, 120, 14).contains("│  b"));
+        assert!(render_to_string(&app, 120, 14).contains("▎    b"));
         let save = find_hit_rect(&app, |t| matches!(t, ClickTarget::ComposerAddDraft));
         app.handle_mouse(click_left(save.x + 1, save.y));
         assert!(app.composer.is_none());
@@ -6754,13 +5525,14 @@ mod tests {
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let area = app.hit_map.borrow().overlay_modal_area.unwrap();
         assert_eq!(area.height, 6);
-        let x = area.x + 3;
+        let x = area.x + 14;
         let y = area.y + 1;
         terminal.backend_mut().assert_cursor_position((x, y));
+        let width = app.hit_map.borrow().composer_width;
         for (text, col, row) in [
             ("界 ".to_owned(), 3, 0),
             ("first\n界".to_owned(), 2, 1),
-            ("x".repeat(usize::from(area.width - 5)), 0, 1),
+            ("x".repeat(width), 0, 1),
         ] {
             app.composer.as_mut().unwrap().body = text.into();
             terminal.draw(|frame| draw(frame, &app)).unwrap();
@@ -6796,9 +5568,9 @@ mod tests {
             app.handle_key(key(KeyCode::Backspace));
             assert!(app.hunk_folded(0) && !app.hunk_folded(1));
             let screen = render_to_string(&app, 130, 30);
-            assert!(screen.contains("▸ @@ -10") && screen.contains("▾ @@ -30"), "{screen}");
+            assert!(screen.contains("▸ fn verify_token") && screen.contains("line 30"), "{screen}");
             assert!(!screen.contains("constant_time_eq") && screen.contains("second change"));
-            assert!(screen.contains("[T1]"));
+            assert!(screen.contains("T1"));
             app.handle_key(key(KeyCode::Char('c')));
             let ComposerMode::NewThread { anchor, .. } = &app.composer.as_ref().unwrap().mode else { panic!() };
             assert_eq!(anchor.kind, crate::model::AnchorKind::Hunk);
@@ -6898,15 +5670,14 @@ mod tests {
             app.handle_key(press('n'));
             let screen = render_to_string(&app, width, 24);
             let lines: Vec<_> = screen.lines().collect();
-            let idx = lines.iter().position(|line|line.contains("Agent · Risk")).unwrap_or_else(||panic!("{screen}"));
-            assert!(lines[..idx-1].iter().rev().take(2).any(|l| l.contains("constant_time_eq")), "{screen}");
-            let inset = lines[idx].find("  │  Agent · Risk").expect("padded note title");
-            assert!(lines[idx-1][inset..].trim().is_empty(), "{screen}");
-            assert!(lines[idx+1][inset..].starts_with("  │  Check the boundary"), "{screen}");
-            assert!(lines[idx+2][inset..].trim().is_empty(), "{screen}");
+            let idx = lines.iter().position(|line|line.contains("▎ 🤖 Agent")).unwrap_or_else(||panic!("{screen}"));
+            assert!(lines[..idx].iter().rev().take(2).any(|l| l.contains("constant_time_eq")), "{screen}");
+            let inset = lines[idx].find("▎ 🤖 Agent").unwrap();
+            assert!(lines[idx].trim_end().ends_with("risk"), "{screen}");
+            assert!(lines[idx+1][inset..].starts_with("▎    Check the boundary"), "{screen}");
             let note = find_hit_rect(&app, |t| matches!(t, ClickTarget::AgentNote(_)));
-            assert_eq!(usize::from(note.y), idx - 1);
-            assert_eq!(note.height, 4);
+            assert_eq!(usize::from(note.y), idx);
+            assert!(note.height >= 2);
             if width == 60 {
                 app.on_resize(40);
                 let compact = render_to_string(&app, 40, 10);
@@ -6922,7 +5693,7 @@ mod tests {
             assert!(comp.body.contains("Check the boundary"));
             app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             app.diffs[0].hunks[0].hash = "changed".into();
-            assert!(render_to_string(&app, width, 24).contains("Outdated"));
+            assert!(render_to_string(&app, width, 24).contains("outdated"));
             app.handle_key(press('g'));
             app.handle_key(press('n'));
             let outdated = render_to_string(&app, width, 24);
@@ -7236,7 +6007,7 @@ mod tests {
         app.overlay = Overlay::AgentPicker { selected: 0, panes: vec![] };
         let empty = render_to_string(&app, 40, 10);
         assert!(empty.contains("No Rex agent panes detected.") && empty.contains("Esc close"), "{empty}");
-        app.overlay = Overlay::Help { scroll: usize::MAX, filter: None };
+        app.overlay = Overlay::Help { all: true, scroll: usize::MAX, filter: None };
         let help = render_to_string(&app, 40, 10);
         assert!(help.contains("Option+drag"), "{help}");
         app.overlay = Overlay::QuickSearch(QuickSearchState {
@@ -7264,11 +6035,11 @@ mod tests {
         let screen = render_to_string(&app, 150, 45);
         let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
         assert!(modal.height <= 13 && modal.width <= 96, "{screen}");
-        assert!(screen.contains("T1 Details") && screen.contains("a resolve"));
+        assert!(screen.contains("T1  ") && screen.contains("a resolve"));
         let row = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(1)));
         app.handle_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, ..click_left(row.x, row.y) });
         let next = render_to_string(&app, 150, 45);
-        assert!(next.contains("T2 Details") && next.contains("R reopen"), "{next}");
+        assert!(next.contains("T2  question") && next.contains("R reopen"), "{next}");
         assert!(!next.contains("a resolve"));
         app.handle_mouse(click_left(row.x, row.y));
         assert_eq!(app.overlay, Overlay::None);
@@ -7318,20 +6089,44 @@ mod tests {
     }
 
     #[test]
+    fn split_sides_stay_aligned_when_a_wrapped_row_ends_in_a_space() {
+        let (_tmp, mut app) = sample_app(160);
+        app.view_mode = ViewMode::FullFileDiff;
+        app.diff_layout = DiffLayout::Split;
+        app.display.wrap_override = Some(true);
+        let code = "word ".repeat(60);
+        for line in app.diffs[0].hunks.iter_mut().flat_map(|h| &mut h.lines) {
+            line.text = code.clone();
+        }
+        // Some of these widths put the space right after the last cell.
+        for width in 150..160 {
+            app.on_resize(width);
+            let screen = render_to_string(&app, width, 30);
+            let columns: std::collections::HashSet<_> = screen
+                .lines()
+                .filter(|row| row.matches("word").count() > 4)
+                .map(|row| row.chars().position(|c| c == '│').map(|rail| {
+                    rail + row.chars().skip(rail + 1).position(|c| c == '│').unwrap()
+                }))
+                .collect();
+            assert_eq!(columns.len(), 1, "{columns:?}\n{screen}");
+        }
+    }
+
+    #[test]
     fn review_spacing_preserves_compact_rows_and_drawer_targets() {
         let (_tmp, mut app) = sample_app(128);
         let wide = render_to_string(&app, 128, 36);
         let rows: Vec<_> = wide.lines().collect();
-        assert!(rows[1].trim().is_empty());
         assert!(rows[3].split('│').next().unwrap().trim().is_empty());
-        assert!(rows[4].contains("src/"), "{wide}");
+        assert!(rows[4].contains("Start here"), "{wide}");
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         for (width, height) in [(128, 36), (80, 24), (40, 10)] {
             app.on_resize(width);
             let screen = render_to_string(&app, width, height);
             let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
             let first = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(0)));
-            assert_eq!(first.y - modal.y, if height == 10 { 1 } else { 2 });
+            assert_eq!(first.y - modal.y, if height == 10 { 1 } else { 3 }, "{screen}");
             assert!(screen.lines().nth(first.y as usize).unwrap().contains("T1"), "{screen}");
         }
     }
@@ -7346,17 +6141,15 @@ mod tests {
             "static rex-scope badge must not appear in header:\n{header_line}"
         );
         assert!(
-            header_line.contains("1 ├ Symbols 2 Δ 3 ≡"),
-            "header should start with interactive view tabs:\n{header_line}"
+            screen.contains("Symbols   Symbol diff   File diff"),
+            "the header should have view tabs:\n{header_line}"
         );
 
-        assert!(screen.contains("Files (2)"), "expected file rail:\n{screen}");
+        assert!(screen.contains("  Start here "), "expected file rail:\n{screen}");
         assert!(screen.contains("src/auth.rs"), "expected file in viewport:\n{screen}");
-        assert!(screen.contains("src/"), "expected folder row in rail:\n{screen}");
-        assert!(screen.contains("auth.rs"), "expected file leaf in rail:\n{screen}");
-        assert!(screen.contains("Muted (1)"), "expected collapsible muted group:\n{screen}");
+        assert!(screen.contains("1 generated file hidden"), "expected collapsible muted group:\n{screen}");
         assert!(
-            screen.contains("Agent Review Brief"),
+            screen.contains("Agent’s brief"),
             "expected brief banner:\n{screen}"
         );
         assert!(
@@ -7368,10 +6161,10 @@ mod tests {
             "expected symbol row or preview:\n{screen}"
         );
         assert!(
-            screen.lines().any(|line| line.contains("verify_token") && line.contains("+1 -1")),
+            screen.lines().any(|line| line.contains("verify_token") && line.contains("+1  −1")),
             "expected change counts next to the symbol:\n{screen}"
         );
-        assert!(screen.contains("[T1]"), "expected inline thread badge:\n{screen}");
+        assert!(screen.contains("🤖   +1"), "expected a reply mark:\n{screen}");
     }
 
     #[test]
@@ -7391,8 +6184,8 @@ mod tests {
             "file rail must be hidden on <72 cols:\n{screen}"
         );
         assert!(
-            screen.contains("[Files z] 1/2"),
-            "expected compact top file breadcrumb with [Files z] toggle:\n{screen}"
+            screen.contains("Files 1/2"),
+            "expected a files tab:\n{screen}"
         );
         assert!(
             screen.contains("verify_token"),
@@ -7465,15 +6258,15 @@ mod tests {
             let resolved = app.state.clone();
             assert_eq!(resolved.threads[0].status, ThreadStatus::Resolved);
             let folded = render_to_string(&app, 130, 35);
-            assert!(folded.contains("▸  [T1]") && !folded.contains("Reject empty"), "{folded}");
+            assert!(folded.contains("✓  Reject empty") && !folded.contains("Added empty check"), "{folded}");
             app.handle_key(enter);
             assert!(render_to_string(&app, 130, 35).contains("Added empty check"));
             app.handle_key(enter);
             app.handle_key(key('t'));
-            assert!(!render_to_string(&app, 130, 35).contains("(resolved)"));
+            assert!(!render_to_string(&app, 130, 35).contains("resolved  fix"));
             app.handle_key(key('t'));
             let restored = render_to_string(&app, 130, 35);
-            assert!(restored.contains("(resolved)") && !restored.contains("Added empty check"));
+            assert!(restored.contains("resolved  fix") && !restored.contains("Added empty check"));
             assert_eq!(app.state, resolved);
         }
     }
@@ -7489,13 +6282,14 @@ mod tests {
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.current_diff_cursor_line(), Some(11));
-        assert!(!render_to_string(&app, 80, 24).contains("[T1]"));
+        let hidden = render_to_string(&app, 80, 24);
+        assert!(!hidden.contains("resolved"), "{hidden}");
         app.handle_key(key('t'));
         let restored = render_to_string(&app, 80, 24);
-        assert!(restored.contains("(resolved)") && !restored.contains("Reject empty"));
+        assert!(restored.contains("resolved  fix") && !restored.contains("Added empty"));
         app.handle_key(key('n'));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(render_to_string(&app, 80, 24).contains("Reject empty"));
+        assert!(render_to_string(&app, 80, 24).contains("Added empty"));
     }
 
     #[test]
@@ -7537,10 +6331,10 @@ mod tests {
         let rows: Vec<_> = composer_screen.lines().collect();
         let code = rows.iter().position(|row| row.contains("constant_time_eq")).unwrap();
         assert_eq!(composer_screen.matches("constant_time_eq").count(), 1);
-        assert!(rows[code + 1].contains("question · L11"), "{composer_screen}");
-        assert!(rows[code + 2].contains("Why this secret?"));
-        assert!(rows[code + 6].contains("Enter Save") && rows[code + 6].contains("Review"));
-        assert!(rows[code + 7].contains("[T1]"));
+        assert!(rows[code + 1].contains("● Question") && rows[code + 1].contains("line 11"), "{composer_screen}");
+        assert!(rows[code + 3].contains("Why this secret?"));
+        assert!(rows[code + 7].contains("Enter  Save draft") && rows[code + 7].contains("review and send"));
+        assert!(rows[code + 9].contains("T1"));
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.composer.is_none());
@@ -7550,11 +6344,11 @@ mod tests {
         assert_eq!(app.state.threads[1].body, "Why this secret?");
         assert_eq!(app.state.threads[1].anchor.start_line, 11);
 
-        // Header should now show clickable [1 draft · Preview] pill.
+        // Header should now show the draft.
         let after_draft = render_to_string(&app, 120, 35);
         assert!(
-            after_draft.contains("[1 draft · Preview]"),
-            "expected pending drafts pill in header:\n{after_draft}"
+            after_draft.contains("You, 1 draft ready"),
+            "expected the draft in the header:\n{after_draft}"
         );
     }
 
@@ -7565,7 +6359,10 @@ mod tests {
         assert_eq!(app.build_osc7501_report().progress, Some(0));
         app.handle_key(space);
         assert_eq!(app.review_progress(), (1, 1, 100));
+        assert_eq!(app.overlay, Overlay::Finish);
+        // Other keys go on with the review.
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Overlay::None);
         assert_eq!(app.focus, Focus::Main);
         app.handle_key(space);
         assert_eq!(app.review_progress(), (0, 1, 0));
@@ -7620,7 +6417,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         let drawer_pending = render_to_string(&app, 120, 35);
         assert!(
-            drawer_pending.contains("[Preview 1 draft (p)]"),
+            drawer_pending.contains("p  Send 1 draft"),
             "expected batch Send All banner in threads drawer:\n{drawer_pending}"
         );
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -7628,7 +6425,7 @@ mod tests {
         // Help overlay (`?`) renders platform-aware Rex toggle and closes with Esc.
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         let help_screen = render_to_string(&app, 120, 35);
-        assert!(help_screen.contains("Shortcuts") && help_screen.contains("Here · "));
+        assert!(help_screen.contains("Keys for this") && help_screen.contains("? all keys"));
         for ch in "/toggle rex".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
@@ -7682,7 +6479,7 @@ mod tests {
             app.selection_anchor = Some(323);
             let screen = render_to_string(&app, 140, 28);
             assert!(
-                screen.contains("cell-325") && screen.contains("L323–325"),
+                screen.contains("cell-325") && screen.contains("lines 323–325"),
                 "{screen}"
             );
             assert_eq!(app.active_diff_row_count(), 502);
@@ -7829,7 +6626,7 @@ mod tests {
     }
 
     #[test]
-    fn change_markers_sit_next_to_file_symbol_and_hunk_counts() {
+    fn counts_and_line_numbers_follow_file_symbol_and_hunk_titles() {
         let (_tmp, mut app) = sample_app(140);
         app.state.threads.clear();
         app.diffs = vcs::parse_unified_diff(
@@ -7844,26 +6641,27 @@ mod tests {
         for layout in [DiffLayout::Unified, DiffLayout::Split] {
             app.diff_layout = layout;
             let screen = render_to_string(&app, 140, 36);
-            assert!(screen.contains("demo.rs (M +2 -2)"), "{screen}");
-            assert!(screen.contains("@@ -1,2 +1,3 @@ A +1"), "{screen}");
-            assert!(screen.contains("@@ -20,3 +21,2 @@ D -1  mod late"), "{screen}");
-            assert!(screen.contains("@@ -40,1 +40,1 @@ M +1 -1"), "{screen}");
+            assert!(screen.contains("demo.rs  +2 −2"), "{screen}");
+            assert!(screen.contains("─ +1  line 1 "), "{screen}");
+            assert!(screen.contains("mod late ─") && screen.contains("─ −1  line 21 "), "{screen}");
+            assert!(screen.contains("─ +1 −1  line 40 "), "{screen}");
         }
         app.diffs[0].status = crate::model::FileStatus::Untracked;
-        assert!(render_to_string(&app, 140, 36).contains("demo.rs (A +2 -2)"));
+        assert!(render_to_string(&app, 140, 36).contains("new file"));
 
         let content = "fn b() {}\n";
         app.diffs[0].symbols = crate::symbols::extract_symbols("demo.rs", content, &[]);
         app.view_mode = ViewMode::SymbolTree;
+        app.diffs[0].symbols[0].added = 7;
         for (change, marker) in [
-            (SymbolChange::Added, "A +7"),
-            (SymbolChange::Changed, "M +7"),
-            (SymbolChange::Removed, "D +7"),
+            (SymbolChange::Added, "A fn    b"),
+            (SymbolChange::Changed, "· fn    b"),
+            (SymbolChange::Removed, "D fn    b"),
         ] {
             app.diffs[0].symbols[0].change = change;
-            app.diffs[0].symbols[0].added = 7;
             let screen = render_to_string(&app, 140, 36);
-            assert!(screen.contains(&format!("{marker}  L1")), "{screen}");
+            let row = screen.lines().find(|r| r.contains(marker)).unwrap_or_else(|| panic!("{screen}"));
+            assert!(row.contains("+7"), "{row}");
         }
     }
 
@@ -7914,10 +6712,10 @@ mod tests {
             .collect();
         // Every symbol row's right-side column starts at the same display column and ends flush right.
         let marker_cols: Vec<usize> = [
-            (sym_lines[0], "M +12  -2    L189–200"),
-            (sym_lines[1], "M  +6  -5   L960–1242"),
-            (sym_lines[2], "A  +1      L1110–1146"),
-            (sym_lines[3], "D     -14  L1200–1215"),
+            (sym_lines[0], "+12  −2    189–200"),
+            (sym_lines[1], " +6  −5   960–1242"),
+            (sym_lines[2], " +1      1110–1146"),
+            (sym_lines[3], "    −14  1200–1215"),
         ]
         .into_iter()
         .map(|(line, needle)| {
@@ -7946,7 +6744,7 @@ mod tests {
             "rail +added columns misaligned:\n{alpha_rail}\n{cargo_rail}"
         );
 
-        // Code diff gutters keep the separator aligned when crossing 9999 -> 10000 lines.
+        // Code diff keeps its column when crossing 9999 -> 10000 lines.
         app.diffs[0].hunks = vcs::parse_unified_diff(
             "diff --git a/src/alpha.rs b/src/alpha.rs\n--- a/src/alpha.rs\n+++ a/src/alpha.rs\n\
              @@ -9999,2 +9999,2 @@\n keep();\n-old_ten_k();\n+new_ten_k();\n",
@@ -7956,20 +6754,20 @@ mod tests {
         app.view_mode = ViewMode::FullFileDiff;
         app.diff_layout = DiffLayout::Unified;
         let diff_screen = render_to_string(&app, 120, 36);
-        let pipe_cols: Vec<usize> = ["keep();", "old_ten_k();", "new_ten_k();"]
+        let code_cols: Vec<usize> = ["keep();", "old_ten_k();", "new_ten_k();"]
             .into_iter()
             .map(|code| {
                 let line = diff_screen.lines().find(|l| l.contains(code)).expect(code);
                 let after_rail: String = line.chars().skip(rail_w).collect();
                 after_rail
                     .chars()
-                    .position(|c| c == '│')
-                    .unwrap_or_else(|| panic!("missing gutter bar in `{after_rail}`\n{diff_screen}"))
+                    .position(|c| c.is_alphabetic())
+                    .unwrap()
             })
             .collect();
         assert!(
-            pipe_cols.windows(2).all(|w| w[0] == w[1]),
-            "unified gutter bar shifted at 10k lines: {pipe_cols:?}\n{diff_screen}"
+            code_cols.windows(2).all(|w| w[0] == w[1]),
+            "code shifted at 10k lines: {code_cols:?}\n{diff_screen}"
         );
     }
 
@@ -7977,6 +6775,7 @@ mod tests {
     fn help_uses_the_screen_height_and_fits_results_while_finding() {
         let (_tmp, mut app) = sample_app(140);
         let press = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        press(&mut app, KeyCode::Char('?'));
         press(&mut app, KeyCode::Char('?'));
         let frame = |app: &App, width, height| {
             let screen = render_to_string(app, width, height);
@@ -7988,8 +6787,9 @@ mod tests {
         assert!(screen.contains("Here · ") && screen.contains("Shift+drag"), "{screen}");
 
         for (width, height) in [(140, 36), (80, 24), (40, 10)] {
-            press(&mut app, KeyCode::Char('?'));
-            press(&mut app, KeyCode::Char('?'));
+            for _ in 0..3 {
+                press(&mut app, KeyCode::Char('?'));
+            }
             let (modal, _) = frame(&app, width, height);
             assert_eq!(modal.height, height - 2);
             // A page overlaps by one row, so no shortcut is skipped.
@@ -8015,15 +6815,15 @@ mod tests {
         let top = screen_row(&app, "row-100-").unwrap();
 
         // Clicking a row near the bottom leaves every row in place.
-        let target = screen_row(&app, "row-110-").unwrap();
+        let target = screen_row(&app, "row-108-").unwrap();
         app.handle_mouse(click_left(60, target as u16));
         app.handle_mouse(release_left(60, target as u16));
-        assert_eq!(app.diff_cursor, 110);
+        assert_eq!(app.diff_cursor, 108);
         assert_eq!(screen_row(&app, "row-100-"), Some(top));
 
         press(&mut app, KeyCode::Up);
         assert_eq!(screen_row(&app, "row-100-"), Some(top));
-        for _ in 0..40 {
+        for _ in 0..42 {
             press(&mut app, KeyCode::Down);
             screen_row(&app, "");
         }
@@ -8112,8 +6912,8 @@ mod tests {
             app.on_resize(width);
             let screen = render_to_string(&app, width, 24);
             let header = screen.lines().next().unwrap();
-            assert!(header.contains("[1 draft") && header.contains("agent:"), "{width}: {header}");
-            assert!(header.contains("[uncommitted]"), "{width}: {header}");
+            assert!(header.contains("You, 1 draft ready"), "{width}: {header}");
+            assert!(screen.contains("Uncommitted ▾"), "{width}: {header}");
         }
     }
 
@@ -8289,13 +7089,7 @@ mod tests {
             let height = 32;
             let before = render_to_string(&app, width, height);
             assert!(!before.contains("NEW_END") && before.contains("H/L pan"), "{before}");
-            let gutter = if layout == DiffLayout::Split {
-                "11 - "
-            } else {
-                "11 │ + "
-            };
-            // Compact unified mode omits the space before the gutter divider.
-            let gutter = if width == 60 { "11│+ " } else { gutter };
+            let gutter = if layout == DiffLayout::Split { "11  − " } else { "11  + " };
             assert!(before.contains(gutter), "{before}");
             let original_cursor = (app.diff_cursor, app.symbol_row_cursor);
             let hits = app.hit_map.borrow().regions.clone();
@@ -8352,7 +7146,7 @@ mod tests {
         // Before expanding, bottom preview is shown.
         let before = render_to_string(&app, 130, 36);
         assert!(
-            before.contains("Preview · verify_token"),
+            before.contains("fn verify_token ─"),
             "expected preview before expand:\n{before}"
         );
 
@@ -8361,7 +7155,7 @@ mod tests {
         assert!(app.is_active_symbol_expanded());
         let expanded_screen = render_to_string(&app, 130, 36);
         assert!(
-            !expanded_screen.contains("Preview · verify_token"),
+            !expanded_screen.contains("fn verify_token ─"),
             "preview must hide when active symbol is expanded:\n{expanded_screen}"
         );
         assert!(
@@ -8446,7 +7240,7 @@ mod tests {
         ));
         let screen_gap = render_to_string(&app, 140, 36);
         assert!(
-            screen_gap.contains("Expand 9 unchanged line(s)"),
+            screen_gap.contains("⋯  9 unchanged lines"),
             "expected ContextGap row:\n{screen_gap}"
         );
 
@@ -8474,7 +7268,7 @@ mod tests {
         assert_eq!(app.effective_diff_layout(140), DiffLayout::Split);
         let wide_split = render_to_string(&app, 140, 36);
         assert!(
-            wide_split.contains("Split |"),
+            wide_split.lines().nth(1).unwrap().contains(" split "),
             "expected Split header:\n{wide_split}"
         );
         // Both deleted and added sides of line 11 render side by side on one row!
@@ -8492,7 +7286,7 @@ mod tests {
         assert!(app.is_split_degraded(60));
         let narrow_screen = render_to_string(&app, 60, 28);
         assert!(
-            narrow_screen.contains("Split→Unified"),
+            narrow_screen.contains("too narrow to split"),
             "expected Split→Unified indicator on narrow terminal:\n{narrow_screen}"
         );
 
@@ -8503,6 +7297,88 @@ mod tests {
             rows_after.get(app.diff_cursor),
             Some(DiffRow::ThreadHeader { thread_id }) if thread_id == "T1"
         ));
+    }
+
+    #[test]
+    fn rail_keys_skip_the_blank_rows_between_brief_groups() {
+        let (_tmp, mut app) = sample_app(130);
+        let template = app.diffs[0].clone();
+        for path in ["src/types.rs", "CHANGELOG.md"] {
+            app.diffs.push(FileDiff { path: path.into(), ..template.clone() });
+        }
+        app.state.brief.as_mut().unwrap().annotations = vec![crate::model::BriefAnnotation {
+            file: "CHANGELOG.md".into(),
+            symbol: None,
+            priority: ReviewSalience::Low,
+            reason: "Release notes".into(),
+        }];
+        app.focus = Focus::FileRail;
+
+        // A brief that arrives later regroups the files under the same cursor.
+        let mut brief = app.state.brief.take();
+        brief.as_mut().unwrap().updated_at += 1;
+        app.rail_index = app
+            .rail_entries()
+            .iter()
+            .position(|e| matches!(e, RailEntry::File { file_idx: 2, .. }))
+            .unwrap();
+        let publish = |state: &mut crate::model::ReviewState| {
+            state.brief = brief;
+            Ok(())
+        };
+        app.store.as_ref().unwrap().mutate(app.state.id.as_str(), publish).unwrap();
+        app.reload_state_only();
+        assert!(matches!(app.rail_entries()[app.rail_index], RailEntry::File { file_idx: 2, .. }));
+
+        let screen = render_to_string(&app, 130, 30);
+        let at = |text: &str| screen.find(text).unwrap_or_else(|| panic!("{text}:\n{screen}"));
+        assert!(at("  Start here ") < at("· src/auth.rs") && at("· src/auth.rs") < at("  Then "));
+        assert!(at("· src/types.rs") < at("  Skim ") && at("  Skim ") < at("· CHANGELOG.md"));
+
+        for key in [KeyCode::Char('j'), KeyCode::Char('k')] {
+            for _ in 0..app.rail_entries().len() {
+                app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+                assert!(!matches!(app.rail_entries()[app.rail_index], RailEntry::Gap));
+            }
+        }
+    }
+
+    #[test]
+    fn finishing_a_review_says_what_is_open_and_enter_closes_it() {
+        let (_tmp, mut app) = sample_app(120);
+        let press = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        press(&mut app, KeyCode::Char(' '));
+        let screen = render_to_string(&app, 120, 35);
+        assert!(screen.contains("1 change in 1 file"), "{screen}");
+        assert!(screen.contains("1 thread still open"), "{screen}");
+        assert!(screen.contains("Not checked here: cargo test"), "{screen}");
+
+        press(&mut app, KeyCode::Char('y'));
+        let copied = crate::rex::TEST_CLIPBOARD.take();
+        assert!(copied.contains("Reject empty token explicitly."), "{copied}");
+        assert!(!app.should_quit);
+
+        // Taking the mark back returns to the review.
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!((app.overlay.clone(), app.review_progress().0), (Overlay::None, 0));
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.should_quit && app.explicit_quit);
+    }
+
+    #[test]
+    fn hunks_are_named_after_the_symbol_they_change() {
+        let (_tmp, mut app) = sample_app(120);
+        app.state.brief = None;
+        app.view_mode = ViewMode::FullFileDiff;
+        // Git names the function above the hunk.
+        app.diffs[0].hunks[0].header = "@@ -10,3 +10,3 @@ fn earlier() {".into();
+        let screen = render_to_string(&app, 120, 30);
+        assert!(screen.contains("fn verify_token ─") && !screen.contains("fn earlier"), "{screen}");
+        // Outside every symbol, its name is the best there is.
+        app.diffs[0].symbols.clear();
+        let screen = render_to_string(&app, 120, 30);
+        assert!(screen.contains("fn earlier ─"), "{screen}");
     }
 
     #[test]
@@ -8521,7 +7397,7 @@ mod tests {
             app.diffs.rotate_left(1);
             app.active_file_idx = 0;
             app.focus = Focus::Main;
-            let brief = app.state.brief.as_mut().unwrap();
+            let mut brief = app.state.brief.take().unwrap();
             brief.annotations = ["src/tui/mod.rs", "src/lib.rs"]
                 .into_iter()
                 .map(|file| crate::model::BriefAnnotation {
@@ -8566,10 +7442,12 @@ mod tests {
             drive(&mut app, ']', "src/editor.rs", false);
             app.collapsed_folders.clear();
 
+            // With a brief the rail lists its files first, so the keys visit them first.
+            app.state.brief = Some(brief);
             drive(&mut app, 'I', "src/editor.rs", false);
             drive(&mut app, '[', "src/tui/mod.rs", true);
-            drive(&mut app, ']', "src/lib.rs", true);
-            drive(&mut app, '[', "src/tui/mod.rs", true);
+            drive(&mut app, '[', "src/lib.rs", true);
+            drive(&mut app, ']', "src/tui/mod.rs", true);
         }
     }
 
@@ -8724,6 +7602,7 @@ mod tests {
     #[test]
     fn mouse_clicks_drive_header_tabs_rail_folders_and_gutter_comment() {
         let (_tmp, mut app) = sample_app_with_source_file(130);
+        app.state.brief = None;
 
         // 1. Render initial view and click `3 ≡` in the header.
         let _ = render_to_string(&app, 130, 36);
@@ -8783,9 +7662,8 @@ mod tests {
         assert_eq!(app.diff_cursor, add_row_idx);
         assert!(app.composer.is_none());
 
-        // Re-render and verify clickable `[c:Comment]` chip appears, and click the line-number gutter!
-        let selected_screen = render_to_string(&app, 130, 36);
-        assert!(selected_screen.contains("[c:Comment]"), "\n{selected_screen}");
+        // Click the line-number gutter to comment.
+        let _ = render_to_string(&app, 130, 36);
         let gutter_rect = find_hit_rect(&app, |t| {
             matches!(t, ClickTarget::DiffLineGutter { row_idx, .. } if *row_idx == add_row_idx)
         });
@@ -8804,16 +7682,16 @@ mod tests {
             } if anchor.start_line == 11
         ));
 
-        // Click outside the inline editor to dismiss it, then click Explain.
+        // Click outside the inline editor to dismiss it, then right-click to explain.
         let _ = render_to_string(&app, 130, 36);
         app.handle_mouse(click_left(0, 0));
         assert!(app.composer.is_none());
         let _ = render_to_string(&app, 130, 36);
-        let explain_chip = find_hit_rect(&app, |t| {
-            matches!(t, ClickTarget::DiffLineExplain { row_idx } if *row_idx == add_row_idx)
-        });
         let before_explain = app.state.threads.len();
-        app.handle_mouse(click_left(explain_chip.x + 1, explain_chip.y));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            ..click_left(line_rect.x + 20, line_rect.y)
+        });
         assert!(app.composer.is_none());
         assert_eq!(app.state.threads.len(), before_explain + 1);
         assert_eq!(app.state.threads.last().unwrap().intent, ThreadIntent::Explain);
@@ -8851,6 +7729,7 @@ mod tests {
         assert_eq!(app.focus, Focus::Main);
         app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT));
         assert_eq!(app.review_progress(), (1, 1, 100));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // Click the symbol expand caret in SymbolTree to expand in place via mouse.
         let _ = render_to_string(&app, 120, 35);
@@ -8864,7 +7743,7 @@ mod tests {
         app.diffs.clear();
         let empty_screen = render_to_string(&app, 120, 35);
         assert!(
-            empty_screen.contains("No changed files in `uncommitted` scope."),
+            empty_screen.contains("No changed files here."),
             "\n{empty_screen}"
         );
         assert!(empty_screen.contains("Open scope menu"), "\n{empty_screen}");
@@ -8898,7 +7777,7 @@ mod tests {
         assert!(!app.theme.is_light);
         let dark_screen = render_to_string(&app, 130, 36);
         assert!(!dark_screen.lines().next().unwrap().contains("rex-scope"));
-        assert!(dark_screen.contains("1 ├ Symbols"));
+        assert!(dark_screen.contains("Symbols   Symbol diff"));
 
         let light_vt = concat!(
             "\x1b]4;0;rgb:2e2e/3434/4040\x1b\\",
@@ -8984,11 +7863,11 @@ mod tests {
 
         let range_screen = render_to_string(&app, 130, 36);
         assert!(
-            range_screen.contains("L10–12"),
+            range_screen.contains("lines 10–12"),
             "expected inline range action strip:\n{range_screen}"
         );
         assert!(
-            range_screen.contains("[c: Comment]") && range_screen.contains("[x: Explain]"),
+            range_screen.contains("c comment") && range_screen.contains("x explain"),
             "expected clickable range action buttons:\n{range_screen}"
         );
 
@@ -9001,10 +7880,10 @@ mod tests {
         }
         let comp_screen = render_to_string(&app, 130, 36);
         let rows: Vec<_> = comp_screen.lines().collect();
-        let field = rows.iter().position(|row| row.contains("fix · L10–12")).unwrap();
+        let field = rows.iter().position(|row| row.contains("lines 10–12")).unwrap();
         assert!(rows[field - 1].contains("12"), "{comp_screen}");
-        assert!(rows[field + 1].contains("Check whole verify_token body."));
-        assert!(!comp_screen.contains("[c: Comment]"));
+        assert!(rows[field + 2].contains("Check whole verify_token body."));
+        assert!(!comp_screen.contains("Esc clear"));
 
         // Submit with Enter -> saved as Draft (NOT sent yet).
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -9090,8 +7969,8 @@ mod tests {
             "expected agent explanation:\n{explained_screen}"
         );
         assert!(
-            explained_screen.contains("[✕ Dismiss (a)]"),
-            "expected dismiss chip on explained card:\n{explained_screen}"
+            explained_screen.contains("a dismiss"),
+            "expected dismiss action on explained card:\n{explained_screen}"
         );
         let dismiss_rect = find_hit_rect(&app, |t| {
             matches!(t, ClickTarget::DismissThread(tid) if tid == "T99")
@@ -9160,22 +8039,12 @@ mod tests {
         assert!(!app.is_file_reviewed(&app.diffs[1]));
 
         let screen = render_to_string(&app, 130, 36);
-        assert!(
-            screen.contains("[All|Focus I]"),
-            "expected Focus filter pill in header:\n{screen}"
-        );
-        assert!(
-            screen.contains("★ auth.rs") || screen.contains("★ verify_token"),
-            "expected Focus star marker:\n{screen}"
-        );
-        assert!(
-            screen.contains("★ Focus: Security critical verification path"),
-            "expected salience reason banner in viewport:\n{screen}"
-        );
-        assert!(
-            screen.contains("○ M types.rs"),
-            "low-salience file must stay unreviewed (○):\n{screen}"
-        );
+        let rows: Vec<&str> = screen.lines().collect();
+        let row = |text: &str| rows.iter().position(|r| r.contains(text)).expect(text);
+        assert!(row("  Start here") < row("· src/auth.rs"), "{screen}");
+        assert!(row("· src/auth.rs") < row("  Skim"), "{screen}");
+        assert!(row("  Skim") < row("· src/types.rs"), "low priority is not reviewed:\n{screen}");
+        assert!(screen.contains("Start here  Security critical verification path"), "{screen}");
 
         // Press `I` to filter rail to Focus-only files (`types.rs` hidden), then `I` again to restore.
         app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT));
@@ -9215,7 +8084,7 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         let files_screen = render_to_string(&app, 130, 36);
-        assert!(files_screen.contains("[Files]"), "\n{files_screen}");
+        assert!(files_screen.contains("Files   Content"), "\n{files_screen}");
         assert!(files_screen.contains("README.md"), "\n{files_screen}");
 
         // 2. Press Tab to switch to Content mode, clear query, type `CONSTANT_TIME`.
@@ -9232,9 +8101,9 @@ mod tests {
             "expected case-insensitive content match count:\n{content_ci}"
         );
         assert!(content_ci.contains("src/auth.rs (1)"), "\n{content_ci}");
-        assert!(content_ci.contains("[Aa]") && content_ci.contains("[Changed only]"));
+        assert!(content_ci.contains("Aa") && content_ci.contains("Changed only"));
 
-        // Click `[Aa]` toggle -> case-sensitive search should now yield 0 matches for uppercase `CONSTANT_TIME`.
+        // Click the `Aa` toggle -> case-sensitive search should now yield 0 matches for uppercase `CONSTANT_TIME`.
         let aa_rect = find_hit_rect(&app, |t| matches!(t, ClickTarget::QuickSearchToggleCase));
         app.handle_mouse(click_left(aa_rect.x + 1, aa_rect.y));
         let content_cs = render_to_string(&app, 130, 36);
@@ -9267,7 +8136,7 @@ mod tests {
         let header = render_to_string(&app, 150, 36);
         let header_row = header.lines().next().unwrap_or("");
         assert!(
-            header_row.contains("agent:antigravity · Create Rex code rev…"),
+            header_row.contains("Antigravity replied"),
             "expected human-readable agent label in header:\n{header_row}"
         );
         assert!(
@@ -9309,7 +8178,7 @@ mod tests {
         assert!(picker_screen.contains("claude (maturin)"), "\n{picker_screen}");
         assert!(picker_screen.contains("#3058c816"), "\n{picker_screen}");
         assert!(
-            picker_screen.contains("[Flush 1 queued thread(s) now (f)]"),
+            picker_screen.contains("f  Send 1 queued thread now"),
             "\n{picker_screen}"
         );
 
@@ -9420,7 +8289,7 @@ mod tests {
         assert_eq!(app.active_file().map(|f| f.path.as_str()), Some("Cargo.toml"));
         assert_eq!(app.view_mode, ViewMode::FullFileDiff);
         let screen = render_to_string(&app, 130, 30);
-        assert!(screen.contains("Repo File · Cargo.toml (read-only)"), "\n{screen}");
+        assert!(screen.contains("not in this review"), "\n{screen}");
         assert!(screen.contains("name = \"demo\""), "\n{screen}");
 
         app.reload_all(false);
@@ -9885,7 +8754,7 @@ while True:
             "expected cursor on src/defs.rs:4, got {cur_row:?}"
         );
         let header = render_to_string(&app, 130, 30);
-        assert!(header.contains("[← Back]"), "\n{header}");
+        assert!(header.contains("← back"), "\n{header}");
 
         // Press Ctrl+T to jump back to src/main.rs:3!
         app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
@@ -9941,22 +8810,22 @@ while True:
         app.show_status("No agent brief attached yet.".into());
         let buf_info = render_footer_buf(&app);
         let footer_y = 23u16;
-        assert_eq!(buf_info[(1, footer_y)].symbol(), "N");
-        assert_eq!(buf_info[(1, footer_y)].fg, app.theme.text_dim);
+        assert_eq!(buf_info[(2, footer_y)].symbol(), "N");
+        assert_eq!(buf_info[(2, footer_y)].fg, app.theme.text_dim);
 
         // Warning message uses changed_fg.
         app.show_warning("Agent busy; queued thread.".into());
         let buf_warn = render_footer_buf(&app);
-        assert_eq!(buf_warn[(1, footer_y)].symbol(), "!");
-        assert_eq!(buf_warn[(1, footer_y)].fg, app.theme.changed_fg);
-        assert_eq!(buf_warn[(3, footer_y)].fg, app.theme.changed_fg);
+        assert_eq!(buf_warn[(2, footer_y)].symbol(), "!");
+        assert_eq!(buf_warn[(2, footer_y)].fg, app.theme.changed_fg);
+        assert_eq!(buf_warn[(5, footer_y)].fg, app.theme.changed_fg);
 
         // Error message uses deleted_fg.
         app.show_error("Diff reload error: failed".into());
         let buf_err = render_footer_buf(&app);
-        assert_eq!(buf_err[(1, footer_y)].symbol(), "✕");
-        assert_eq!(buf_err[(1, footer_y)].fg, app.theme.deleted_fg);
-        assert_eq!(buf_err[(3, footer_y)].fg, app.theme.deleted_fg);
+        assert_eq!(buf_err[(2, footer_y)].symbol(), "✕");
+        assert_eq!(buf_err[(2, footer_y)].fg, app.theme.deleted_fg);
+        assert_eq!(buf_err[(5, footer_y)].fg, app.theme.deleted_fg);
     }
 
     #[test]
@@ -10031,9 +8900,8 @@ while True:
         assert!(!app.expire_status(start + Duration::from_secs(6)));
         let after = render_to_string(&app, 80, 24);
         let footer = after.lines().last().unwrap();
-        assert!(footer.contains(&app.active_file().unwrap().path), "{footer}");
         assert!(!footer.contains("Agent notes visible") && !footer.contains("Inline threads hidden"));
-        assert!(footer.contains("gn next") && footer.contains("t show") && footer.contains("? help"));
+        assert!(footer.contains("gn next") && footer.contains("t show") && footer.contains("? more"));
         assert!(app.guidance.visible && app.inline_threads.hidden);
         assert_eq!(app.hit_map.borrow().main_area, viewport);
         assert!(before.lines().take(23).eq(after.lines().take(23)));
@@ -10112,7 +8980,7 @@ while True:
         app.show_status_at(StatusSeverity::Error, "Could not save note".into(), start + Duration::from_secs(4));
         assert!(!app.expire_status(start + Duration::from_secs(60)));
         let screen = render_to_string(&app, 80, 24);
-        assert!(screen.lines().last().unwrap().contains("✕ Could not save note"));
+        assert!(screen.lines().last().unwrap().contains("✕  Could not save note"));
         app.show_status_at(StatusSeverity::Info, "Saved".into(), start + Duration::from_secs(61));
         assert!(app.expire_status(start + Duration::from_secs(66)));
         assert!(app.status_message.is_none());
@@ -10144,7 +9012,7 @@ while True:
                 assert_eq!(app.hit_map.borrow().main_area, Some(viewport));
                 assert_eq!(app.guidance.visible, visible);
                 assert!(app.status_message.is_none());
-                assert!(footer.ends_with("? help "), "{screen}");
+                assert!(footer.trim_end().ends_with("? more"), "{screen}");
                 assert_eq!(footer.contains("gn next"), visible, "{screen}");
                 if visible && width >= 80 {
                     assert!(footer.contains("gn next note") && footer.contains("c comment"), "{screen}");
@@ -10160,7 +9028,7 @@ while True:
         let screen = render_to_string(&app, 40, 10);
         let footer = screen.lines().last().unwrap();
         assert!(footer.contains("Cannot load") && footer.contains('…'), "{screen}");
-        assert!(footer.ends_with("? help "), "{screen}");
+        assert!(footer.trim_end().ends_with("? more"), "{screen}");
 
         for ch in ['g', '/'] {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -10179,15 +9047,15 @@ while True:
         let (_tmp, mut app) = sample_app(60);
         app.focus = Focus::Main;
         app.view_mode = ViewMode::FullFileDiff;
-        app.show_status("Opened 文件.rs in Full Diff.".into());
+        app.show_status("Opened 文件.rs in the file diff.".into());
         let standard = render_to_string(&app, 60, 24);
         let rows: Vec<_> = standard.lines().collect();
-        assert!(rows[23].contains("Opened 文件.rs in Full Diff."), "{}", rows[23]);
+        assert!(rows[23].contains("Opened 文件.rs in the file diff."), "{}", rows[23]);
         assert_eq!(truncate_ellipsis("文件.rs", 5), "文件…");
-        assert!(rows[23].contains("c comment") && rows[23].contains("? help"));
+        assert!(rows[23].contains("c comment") && rows[23].contains("? more"));
 
         let minimum = render_to_string(&app, 40, 10);
-        assert!(minimum.lines().last().unwrap().contains("? help"));
+        assert!(minimum.lines().last().unwrap().contains("? more"));
         assert!(render_to_string(&app, 39, 10).contains("Terminal too small"));
     }
 
@@ -10290,28 +9158,21 @@ while True:
         });
         app.view_mode = ViewMode::FullFileDiff;
         app.focus = Focus::Main;
+        app.state.threads.clear();
 
         let narrow_80 = render_to_string(&app, 80, 24);
-        assert!(narrow_80.contains("[Files z]"), "\n{narrow_80}");
-        let header = narrow_80.lines().next().unwrap_or_default();
-        assert!(header.contains("3 ≡") && !header.contains("FullDiff"), "{header}");
-
+        assert!(narrow_80.contains("Files 1/2"), "\n{narrow_80}");
         assert!(
             narrow_80.contains("check_desktop_viewport_width_without_tr"),
             "at 80 cols with auto-hidden rail, Unified Diff should show ~60 chars of code:\n{narrow_80}"
         );
 
-        // Clicking [Files z] toggles the rail open, switching to compact gutter (<72 main inner)
-        // and hiding 24-char inline chips so code stays readable.
+        // Clicking Files opens the rail.
         let toggle_rect = find_hit_rect(&app, |t| matches!(t, ClickTarget::ToggleRail));
         app.handle_mouse(click_left(toggle_rect.x + 1, toggle_rect.y));
         assert!(app.is_rail_visible(80));
         let pinned_80 = render_to_string(&app, 80, 24);
-        assert!(pinned_80.contains("Files ("), "\n{pinned_80}");
-        assert!(
-            !pinned_80.contains("[c:Comment]"),
-            "inline 24-char chips should hide when main inner width < 82:\n{pinned_80}"
-        );
+        assert!(pinned_80.contains("Start here"), "\n{pinned_80}");
         // Toggle rail back off with z.
         app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
         assert!(!app.is_rail_visible(80));
@@ -10326,13 +9187,13 @@ while True:
 
         // 2. Medium desktop split (104 cols) & wide desktop (140 cols) keep rail + readable diff.
         app.on_resize(104);
-        let med_104 = render_to_string(&app, 104, 28);
-        assert!(med_104.contains("Files ("), "\n{med_104}");
+        let med_104 = render_to_string(&app, 104, 36);
+        assert!(med_104.contains("Start here"), "\n{med_104}");
         assert!(med_104.contains("check_desktop_viewport_width"), "\n{med_104}");
 
         app.on_resize(140);
         let wide_140 = render_to_string(&app, 140, 32);
-        assert!(wide_140.contains("Files ("), "\n{wide_140}");
+        assert!(wide_140.contains("Start here"), "\n{wide_140}");
         assert!(
             wide_140.contains("check_desktop_viewport_width_without_truncation"),
             "\n{wide_140}"
@@ -10350,7 +9211,7 @@ while True:
             !sym_80.contains("~ changed") && !sym_80.contains("+ added"),
             "smaller desktop width (80 cols) should omit verbose status words to give signature space:\n{sym_80}"
         );
-        assert!(sym_80.contains("+1") && sym_80.contains("-1"), "\n{sym_80}");
+        assert!(sym_80.contains("+1") && sym_80.contains("−1"), "\n{sym_80}");
         assert!(
             sym_80.contains("verify_desktop_token_signature_with_context"),
             "longer signature should fit at 80 cols once status word is omitted:\n{sym_80}"
@@ -10362,16 +9223,17 @@ while True:
             !sym_104.contains("~ changed"),
             "medium desktop half-split (104 cols, main inner <90) should omit verbose status words:\n{sym_104}"
         );
-        assert!(sym_104.contains("+1") && sym_104.contains("-1"), "\n{sym_104}");
+        assert!(sym_104.contains("+1") && sym_104.contains("−1"), "\n{sym_104}");
 
         app.on_resize(140);
         let sym_140 = render_to_string(&app, 140, 32);
         assert!(
-            !sym_140.contains("~ changed") && sym_140.contains("+1") && sym_140.contains("-1"),
+            !sym_140.contains("~ changed") && sym_140.contains("+1") && sym_140.contains("−1"),
             "wide desktop keeps change counts without repeating the change label:\n{sym_140}"
         );
 
         // 4. `?` Help overlay on tight 76x18 pane scrolls cleanly so bottom Mouse section is reachable.
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         assert!(matches!(app.overlay, Overlay::Help { scroll: 0, .. }));
         let help_top = render_to_string(&app, 76, 18);
@@ -10475,7 +9337,7 @@ while True:
         // Threads drawer (`d`) shows full reply in detail preview!
         app.overlay = Overlay::Threads { selected: 0, scroll: 0 };
         let drawer = render_to_string(&app, 110, 26);
-        assert!(drawer.contains("T1 Details"), "\n{drawer}");
+        assert!(drawer.contains("T1  "), "\n{drawer}");
         assert!(drawer.contains("tail_sentinel_ok"), "\n{drawer}");
     }
 
@@ -10544,7 +9406,7 @@ while True:
         }
         let narrow_bot = render_to_string(&app, 78, 24);
         assert!(
-            narrow_bot.contains("Checks:") && narrow_bot.contains("returns true"),
+            narrow_bot.contains("Checks") && narrow_bot.contains("returns true"),
             "scrolling expanded Brief must reveal Checks without raw backticks:\n{narrow_bot}"
         );
 
@@ -10579,7 +9441,7 @@ while True:
             app.on_resize(width);
             let screen = render_to_string(&app, width, 34);
             let body = screen.lines()
-                .filter_map(|line| line.rsplit_once('│').map(|(_, text)| text.trim()))
+                .filter_map(|line| line.rsplit_once('▎').map(|(_, text)| text.trim()))
                 .skip_while(|text| !text.starts_with("Section-01"))
                 .take_while(|text| !text.is_empty())
                 .collect::<Vec<_>>()
@@ -10591,7 +9453,7 @@ while True:
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         let drawer = render_to_string(&app, 90, 26);
         let detail = drawer.lines()
-            .skip_while(|line| !line.contains("T1 Details"))
+            .skip_while(|line| !line.contains("T1  fix"))
             .skip(1)
             .filter_map(|line| line.split('│').nth(1))
             .flat_map(str::split_whitespace)
@@ -10701,7 +9563,7 @@ esac
         fs::write(&mode,"idle").unwrap();
         for ch in ['s','j',' '] { app.handle_key(key(ch)); }
         let screen = render_to_string(&app,100,24);
-        assert!(screen.contains("#12345678") && screen.contains("1/2 selected"),"{screen}");
+        assert!(screen.contains("#12345678") && screen.contains("1 of 2 selected"),"{screen}");
         assert!(!log.exists());
         app.handle_key(key('s'));
         let sent = fs::read_to_string(&log).unwrap();
@@ -10816,13 +9678,13 @@ esac
         assert!(app.state.threads.iter().all(|t| t.status == ThreadStatus::Sent));
         let msg_after_s = app.status_message.clone().unwrap_or_default();
         assert!(
-            msg_after_s.contains("Pasted 2 thread(s)") && msg_after_s.contains("Shift+S to submit"),
+            msg_after_s.contains("Pasted 2 comments") && msg_after_s.contains("Shift+S to submit"),
             "unexpected status after `s`: {msg_after_s}"
         );
         let screen_after_s = render_to_string(&app, 130, 30);
         assert!(
-            screen_after_s.contains("[Submit pasted (S)]"),
-            "expected [Submit pasted (S)] pill after paste:\n{screen_after_s}"
+            screen_after_s.contains("press S to submit"),
+            "expected the next step in the header after paste:\n{screen_after_s}"
         );
 
         // Pressing `s` again must NOT duplicate-paste.
@@ -10837,7 +9699,7 @@ esac
             app.status_message
                 .as_deref()
                 .unwrap_or_default()
-                .contains("Already pasted 2 thread(s)"),
+                .contains("Already pasted 2 comments"),
             "unexpected status after second `s`: {:?}",
             app.status_message
         );
@@ -10863,7 +9725,7 @@ esac
             app.status_message
                 .as_deref()
                 .unwrap_or_default()
-                .contains("Submitted 2 pasted thread(s)"),
+                .contains("Submitted 2 pasted comments"),
             "unexpected status after Shift+S: {:?}",
             app.status_message
         );
@@ -10995,7 +9857,7 @@ esac
             app.state.threads.clear();
             add_draft(app, 16, body);
             app.open_preview();
-            app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             let calls = fs::read_to_string(&log_file).unwrap();
             let count = |call: &str| calls.lines().filter(|l| *l == call).count();
             assert_eq!(app.state.threads[0].status, ThreadStatus::Sent);
@@ -11008,7 +9870,7 @@ esac
         let long = "x".repeat(200_000);
         assert_eq!(send_now(&mut app, &long), 1);
         assert!(app.pending_paste_submit.is_none());
-        assert!(app.status_message.as_ref().unwrap().contains("Sent & submitted 1"));
+        assert!(app.status_message.as_ref().unwrap().contains("Sent 1 comment to "));
 
         // Enter is never pressed on an input box that does not show the prompt.
         let hidden = stable_rex.replacen("body=$(cat)", "cat > /dev/null; body='something else'", 1);
@@ -11217,7 +10079,7 @@ EOF\n",
             .pending_editor_launch
             .take()
             .expect("historical scope should still allow opening existing working-tree file");
-        assert_eq!(hist_req.historical_scope_note.as_deref(), Some("last-commit"));
+        assert_eq!(hist_req.historical_scope_note.as_deref(), Some("Last commit"));
 
         // 5. Lowercase `o` still routes to Rex viewer (NOT $EDITOR), and `?` Help shows both `o` and `O`.
         app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
@@ -11313,7 +10175,7 @@ EOF\n",
 
         let close_rect = find_hit_rect(&app, |t| matches!(t, ClickTarget::ToggleRail));
         assert_eq!(close_rect.y, rail_83.y);
-        assert!(narrow_ipad.contains("[×]"), "expected [×] close button on narrow rail:\n{narrow_ipad}");
+        assert!(narrow_ipad.contains(" × │"), "expected a close button on narrow rail:\n{narrow_ipad}");
         app.handle_mouse(click_left(close_rect.x, close_rect.y));
         assert!(!app.is_rail_visible(83));
 
@@ -11378,7 +10240,7 @@ EOF\n",
         let other_rect = find_hit_rect(&app, |t| {
             matches!(t, ClickTarget::RailFileSelect { file_idx, .. } if *file_idx == second_idx)
         });
-        app.handle_mouse(click_left(other_rect.x + 2, other_rect.y));
+        app.handle_mouse(click_left(other_rect.x + 6, other_rect.y));
         assert_eq!(app.active_file_idx, second_idx);
         assert_eq!(app.focus, Focus::Main);
 
@@ -11469,11 +10331,11 @@ EOF\n",
         );
         let screen = render_to_string(&app, 103, 36);
         assert!(
-            screen.contains("Preview · Commands"),
+            screen.contains("enum Commands ─"),
             "Preview title must match highlighted symbol `Commands`:\n{screen}"
         );
         assert!(
-            !screen.contains("Preview · notes"),
+            !screen.contains("mod notes; ─"),
             "Preview must never point at hidden unchanged `mod notes;`:\n{screen}"
         );
 
@@ -11484,8 +10346,7 @@ EOF\n",
         app.view_mode = ViewMode::SymbolDiff;
         let narrow = render_to_string(&app, 48, 24);
         assert!(
-            narrow.contains("No diff hunks overlap")
-                && narrow.contains("3 for Full Diff."),
+            narrow.contains("No changes inside") && narrow.contains("3 opens the file"),
             "expected wrapped EmptyNotice text:\n{narrow}"
         );
         assert!(
@@ -11520,11 +10381,6 @@ EOF\n",
             .position(|r| matches!(r, SplitRow::Pair { left: None, right: Some(s) } if s.text == "let first = 1;"))
             .expect("expected pure-added Split row");
         app.diff_cursor = first_add_row;
-        let split_single = render_to_string(&app, 140, 28);
-        assert!(
-            split_single.lines().any(|l| l.contains("▸") && l.contains("let first = 1;")),
-            "pure-added Split row must render ▸ cursor on right half:\n{split_single}"
-        );
 
         app.selection_anchor = Some(first_add_row);
         app.diff_cursor = first_add_row + 1;
@@ -11927,7 +10783,7 @@ EOF\n",
         wt_app.handle_mouse(click_left(0, 0));
         assert!(wt_app.checkout.is_none());
 
-        app.overlay = Overlay::Help { scroll: 0, filter: None };
+        app.overlay = Overlay::Help { all: true, scroll: 0, filter: None };
         let _ = render_to_string(&app, 120, 30);
         let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
         app.hit_map.borrow_mut().push(
@@ -13014,10 +11870,10 @@ EOF\n",
         app.diff_cursor = 1;
 
         let wide = render_to_string(&app, 130, 28);
-        let header = wide.lines().next().unwrap_or("");
+        let header = wide.lines().nth(1).unwrap_or("");
         let footer = wide.lines().last().unwrap_or("");
-        assert!(header.contains("3 ≡ File diff"), "{header}");
-        assert!(!header.contains("1 ├") && !header.contains("2 Δ"), "{header}");
+        assert!(header.contains("File diff"), "{header}");
+        assert!(!header.contains("Symbol"), "{header}");
         assert!(
             !app.hit_map
                 .borrow()
@@ -13030,9 +11886,9 @@ EOF\n",
 
         app.on_resize(80);
         let narrow = render_to_string(&app, 80, 24);
-        let narrow_header = narrow.lines().next().unwrap_or("");
+        let narrow_header = narrow.lines().nth(1).unwrap_or("");
         let narrow_footer = narrow.lines().last().unwrap_or("");
-        assert!(narrow_header.contains("3 ≡"), "{narrow_header}");
+        assert!(narrow_header.contains("Diff"), "{narrow_header}");
         assert!(
             !app.hit_map
                 .borrow()
@@ -13218,7 +12074,7 @@ EOF\n",
         app.rail_index = muted_row;
         let on_muted = render_to_string(&app, 130, 28);
         let muted_footer = on_muted.lines().last().unwrap_or("");
-        assert!(muted_footer.contains("Enter show muted"), "{muted_footer}");
+        assert!(muted_footer.contains("Enter show"), "{muted_footer}");
         assert!(!muted_footer.contains("Space reviewed"), "{muted_footer}");
 
         app.focus = Focus::Main;
@@ -13262,7 +12118,7 @@ EOF\n",
         app.symbol_row_cursor = thread_row;
         let on_open_thread = render_to_string(&app, 130, 28);
         let thread_footer = on_open_thread.lines().last().unwrap_or("");
-        assert!(thread_footer.contains("a resolve"), "{thread_footer}");
+        assert!(thread_footer.contains("p send"), "{thread_footer}");
         assert!(!thread_footer.contains("Enter expand"), "{thread_footer}");
 
         app.state
@@ -13274,7 +12130,7 @@ EOF\n",
         let on_resolved = render_to_string(&app, 130, 28);
         let resolved_footer = on_resolved.lines().last().unwrap_or("");
         assert!(
-            resolved_footer.contains("Enter toggle") && resolved_footer.contains("R reopen"),
+            resolved_footer.contains("Enter open or fold") && resolved_footer.contains("R reopen"),
             "{resolved_footer}"
         );
     }
@@ -13527,7 +12383,7 @@ EOF\n",
         assert!(diffs[imports_idx]
             .symbols
             .iter()
-            .all(|s| s.change == SymbolChange::Unchanged));
+            .all(|s| s.change == SymbolChange::Unchanged || s.kind == LOOSE_KIND));
 
         // 1. Launching directly on a file with hunks outside any symbol opens FullFileDiff.
         let mut app = App::new(
@@ -13550,7 +12406,7 @@ EOF\n",
             "expected import hunk in FullFileDiff:\n{imports_screen}"
         );
         assert!(
-            !imports_screen.contains("No diff hunks overlap"),
+            !imports_screen.contains("No changes inside"),
             "must not land on an empty symbol preview:\n{imports_screen}"
         );
 
@@ -13564,7 +12420,7 @@ EOF\n",
         );
         let model_screen = render_to_string(&app, 120, 28);
         assert!(
-            model_screen.contains("Preview · FileStatus")
+            model_screen.contains("FileStatus ─")
                 && model_screen.contains("#[derive(Debug, Clone, Copy, Hash)]"),
             "expected FileStatus preview to include edited attribute:\n{model_screen}"
         );
@@ -13577,6 +12433,7 @@ EOF\n",
     #[test]
     fn delete_matches_backspace_in_navigation_and_left_right_switch_between_files_and_diff() {
         let (_tmp, mut app) = sample_app_with_source_file(130);
+        app.state.brief = None; // A brief groups files by order, without folders.
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
         // 1. Right from FileRail enters Main; Left on collapsed symbol returns to FileRail.

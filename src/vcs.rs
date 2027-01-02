@@ -1906,7 +1906,7 @@ deleted file mode 100644
 
             // Hunks that no longer match the file cannot say what it used to hold.
             let stale = extract_symbols("s.rs", &format!("// new\n{new}"), &files[0].hunks);
-            assert!(stale.iter().all(|s| !s.is_removed()), "{name}");
+            assert!(stale.iter().all(|s| !s.is_removed() || s.kind == crate::symbols::LOOSE_KIND), "{name}");
         }
     }
 
