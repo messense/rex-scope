@@ -138,7 +138,7 @@ impl App {
                     && let Err(err) =
                         store.set_tests_hidden(&self.state.repo_root, self.nav.hide_tests)
                 {
-                    self.show_status(format!("Could not remember test visibility: {err}"));
+                    self.show_error(format!("Could not remember test visibility: {err}"));
                 }
             }
             KeyCode::Char('U') => {

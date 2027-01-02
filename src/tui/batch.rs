@@ -112,7 +112,7 @@ impl App {
                     }
                     if let Err(e) = self.save_batch_edits(&before) {
                         self.state.threads = before;
-                        self.show_status(format!("Could not save note: {e}"));
+                        self.show_error(format!("Could not save note: {e}"));
                         return;
                     }
                 }
@@ -317,7 +317,7 @@ impl App {
 
     fn deliver(&mut self, ids: Vec<ThreadId>, submit: bool, queue: bool) {
         if let Err(err) = self.try_deliver(ids, submit, queue) {
-            self.show_status(format!("Cannot deliver: {err}"));
+            self.show_error(format!("Cannot deliver: {err}"));
         }
     }
 
@@ -364,7 +364,7 @@ impl App {
                 self.open_preview();
             }
             self.batch.offer = Some(QueueOffer { block, submit, ids });
-            self.show_status("Agent busy or composer occupied · Q queue · Esc keep drafts".into());
+            self.show_warning("Agent busy or composer occupied · Q queue · Esc keep drafts".into());
             return Ok(());
         }
         // A busy check or preview must never create a round or touch the index.
@@ -454,16 +454,18 @@ impl App {
         }
         self.overlay = Overlay::None;
         self.batch.picking = false;
-        self.show_status(if queue {
-            format!(
+        if queue {
+            self.show_warning(format!(
                 "Queued {count} for {} when idle",
                 if submit { "submission" } else { "paste only" }
-            )
+            ));
         } else if submit {
-            format!("Sent & submitted {count} thread(s) to agent ({block}).")
+            self.show_status(format!("Sent & submitted {count} thread(s) to agent ({block})."));
         } else {
-            format!("Pasted {count} thread(s) to agent ({block}) · Shift+S to submit")
-        });
+            self.show_status(format!(
+                "Pasted {count} thread(s) to agent ({block}) · Shift+S to submit"
+            ));
+        }
         if let Some(review) = self.review_block_id() {
             let _ = rex.ensure_watcher_running(
                 &block,

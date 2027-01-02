@@ -119,7 +119,7 @@ impl App {
         if let Some(store) = &self.store
             && let Err(err) = store.set_rail_width(&self.state.repo_root, width)
         {
-            self.show_status(format!("Could not remember rail width: {err}"));
+            self.show_error(format!("Could not remember rail width: {err}"));
         }
     }
 
@@ -168,7 +168,7 @@ impl App {
                     {
                         if let Err(err) = crate::editor::open_url(url) {
                             drop(map);
-                            self.show_status(format!("Opening link failed: {err}"));
+                            self.show_error(format!("Opening link failed: {err}"));
                         }
                         return true;
                     }
@@ -254,10 +254,12 @@ impl App {
                                 None,
                             );
                             if !text.is_empty() {
-                                self.show_status(match RexClient::copy_to_clipboard(&text) {
-                                    Ok(()) => "Copied selected code.".into(),
-                                    Err(err) => format!("Clipboard copy failed: {err}"),
-                                });
+                                match RexClient::copy_to_clipboard(&text) {
+                                    Ok(()) => self.show_status("Copied selected code.".into()),
+                                    Err(err) => {
+                                        self.show_error(format!("Clipboard copy failed: {err}"))
+                                    }
+                                }
                             }
                         }
                     }

@@ -328,7 +328,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 ],
             ),
         };
-        frame.render_widget(Line::styled(status, muted), row);
+        let (status, style) = if comp.needs_text && comp.body.trim().is_empty() {
+            ("Write something first", Style::default().fg(t.changed_fg))
+        } else {
+            (status, muted)
+        };
+        frame.render_widget(Line::styled(status, style), row);
         frame.render_widget(
             hints(t, keys.iter().copied(), width - status.width() - 2, false).right_aligned(),
             row,
@@ -399,7 +404,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     let message = app.status_message.as_deref();
-    let (marker, color) = match message.map(classify_status_severity) {
+    let (marker, color) = match message.map(|_| app.status_severity) {
         Some(StatusSeverity::Error) => ("✕ ", t.deleted_fg),
         Some(StatusSeverity::Warning) => ("! ", t.changed_fg),
         _ => ("", t.text_dim),

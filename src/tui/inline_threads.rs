@@ -143,14 +143,14 @@ impl App {
     pub(super) fn resolve_inline_thread(&mut self, id: &str) {
         let before = self.thread_rows();
         if let Err(e) = store::resolve_thread(&mut self.state, id) {
-            self.show_status(format!("Failed to resolve {id}: {e}"));
+            self.show_error(format!("Failed to resolve {id}: {e}"));
             return;
         }
         self.inline_threads.expanded.remove(id);
         self.restore_thread_position(before);
-        self.show_status(match self.save_review() {
-            Ok(()) => format!("Resolved {id}."),
-            Err(e) => format!("Failed to save resolve: {e}"),
-        });
+        match self.save_review() {
+            Ok(()) => self.show_status(format!("Resolved {id}.")),
+            Err(e) => self.show_error(format!("Failed to save resolve: {e}")),
+        }
     }
 }

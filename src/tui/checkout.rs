@@ -184,7 +184,7 @@ impl App {
             return;
         }
         match destinations(&self.repo) {
-            Err(e) => self.show_status(format!("Cannot list checkouts: {e}")),
+            Err(e) => self.show_error(format!("Cannot list checkouts: {e}")),
             Ok(choices) if choices.is_empty() => {
                 self.show_status("No other worktrees or initialized submodules.".into())
             }

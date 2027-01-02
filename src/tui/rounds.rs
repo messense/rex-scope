@@ -568,7 +568,7 @@ impl App {
             })
         {
             self.rounds = None;
-            self.show_status(format!("Cannot start comparison: {e}"));
+            self.show_error(format!("Cannot start comparison: {e}"));
         }
     }
 

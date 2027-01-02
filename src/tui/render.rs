@@ -1,5 +1,5 @@
 mod batch;
-use super::status::{StatusSeverity, classify_status_severity};
+use super::status::StatusSeverity;
 mod notes;
 mod threads;
 pub(super) mod popup;
@@ -9534,23 +9534,6 @@ while True:
 
     #[test]
     fn footer_status_bar_dims_normal_messages_while_preserving_warning_and_error_visibility() {
-        assert_eq!(
-            classify_status_severity("No agent brief attached yet (`rex-scope brief --summary ...`)."),
-            StatusSeverity::Info
-        );
-        assert_eq!(
-            classify_status_severity("Agent is busy; queued 1 thread(s) for automatic flush."),
-            StatusSeverity::Warning
-        );
-        assert_eq!(
-            classify_status_severity("LSP: No LSP server installed for .rs"),
-            StatusSeverity::Error
-        );
-        assert_eq!(
-            classify_status_severity("Diff reload error: git exited with 128"),
-            StatusSeverity::Error
-        );
-
         let (_tmp, mut app) = sample_app(120);
         let rex_dark = "\x1b]4;0;rgb:1f1f/2525/2727\x1b\\\x1b]4;1;rgb:dddd/7a7a/7272\x1b\\\x1b]4;2;rgb:7c7c/bfbf/a0a0\x1b\\\x1b]4;3;rgb:d2d2/b0b0/7171\x1b\\\x1b]4;4;rgb:7272/9f9f/c0c0\x1b\\\x1b]4;5;rgb:a6a6/8f8f/c0c0\x1b\\\x1b]4;6;rgb:6666/c2c2/b5b5\x1b\\\x1b]4;7;rgb:c8c8/d3d3/d3d3\x1b\\";
         app.theme = crate::theme::Theme::from_rex_vt_palette(rex_dark, Some(false)).unwrap();
@@ -9570,14 +9553,14 @@ while True:
         assert_eq!(buf_info[(1, footer_y)].fg, app.theme.text_dim);
 
         // Warning message uses changed_fg.
-        app.show_status("Agent busy; queued thread.".into());
+        app.show_warning("Agent busy; queued thread.".into());
         let buf_warn = render_footer_buf(&app);
         assert_eq!(buf_warn[(1, footer_y)].symbol(), "!");
         assert_eq!(buf_warn[(1, footer_y)].fg, app.theme.changed_fg);
         assert_eq!(buf_warn[(3, footer_y)].fg, app.theme.changed_fg);
 
         // Error message uses deleted_fg.
-        app.show_status("Diff reload error: failed".into());
+        app.show_error("Diff reload error: failed".into());
         let buf_err = render_footer_buf(&app);
         assert_eq!(buf_err[(1, footer_y)].symbol(), "✕");
         assert_eq!(buf_err[(1, footer_y)].fg, app.theme.deleted_fg);
@@ -9647,7 +9630,7 @@ while True:
         app.guidance.visible = true;
         app.inline_threads.hidden = true;
         let start = Instant::now();
-        app.show_status_at("Agent notes visible".into(), start);
+        app.show_status_at(StatusSeverity::Info, "Agent notes visible".into(), start);
         assert!(!app.expire_status(start + Duration::from_millis(4999)));
         let before = render_to_string(&app, 80, 24);
         assert!(before.lines().last().unwrap().contains("Agent notes visible"));
@@ -9665,21 +9648,65 @@ while True:
     }
 
     #[test]
+    fn file_names_never_change_the_severity_of_feedback() {
+        let (_tmp, mut app) = sample_app(120);
+        app.diffs[0].path = "src/failed_error.rs".into();
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE));
+        let message = app.status_message.clone().unwrap();
+        assert!(message.contains("src/failed_error.rs"), "{message}");
+        let screen = render_to_string(&app, 120, 24);
+        assert!(!screen.lines().last().unwrap().contains('✕'), "{screen}");
+        assert!(app.expire_status(std::time::Instant::now() + std::time::Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn composer_keeps_text_when_saving_is_refused_or_interrupted() {
+        let (_tmp, mut app) = sample_app(120);
+        let press = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let before = app.state.threads.len();
+        press(&mut app, KeyCode::Char('c'));
+
+        press(&mut app, KeyCode::Enter);
+        assert!(app.composer.is_some());
+        assert!(render_to_string(&app, 120, 24).contains("Write something first"));
+
+        while !app.composer.as_ref().unwrap().is_suggestion() {
+            press(&mut app, KeyCode::Tab);
+        }
+        press(&mut app, KeyCode::Down);
+        app.handle_paste("let fixed = 1;".into());
+        let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.handle_key(interrupt);
+        assert!(app.composer.is_none() && !app.should_quit);
+        press(&mut app, KeyCode::Char('U'));
+        assert_eq!(&*app.composer.as_ref().unwrap().suggestion, "let fixed = 1;");
+
+        press(&mut app, KeyCode::Enter);
+        let saved = app.state.threads.last().unwrap();
+        assert_eq!(app.state.threads.len(), before + 1);
+        assert_eq!(saved.suggestion.as_deref(), Some("let fixed = 1;"));
+        assert!(!saved.body.is_empty());
+
+        app.handle_key(interrupt);
+        assert!(app.should_quit);
+    }
+
+    #[test]
     fn newer_feedback_restarts_the_timeout_even_for_identical_text() {
         use std::time::{Duration, Instant};
         let (_tmp, mut app) = sample_app(80);
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
-        app.show_status_at("First".into(), start);
-        app.show_status_at("Second".into(), at(4));
+        app.show_status_at(StatusSeverity::Info, "First".into(), start);
+        app.show_status_at(StatusSeverity::Info, "Second".into(), at(4));
         assert!(!app.expire_status(at(5)));
         assert_eq!(app.status_message.as_deref(), Some("Second"));
-        app.show_status_at("Second".into(), at(8));
+        app.show_status_at(StatusSeverity::Info, "Second".into(), at(8));
         assert!(!app.expire_status(at(9)));
         assert!(app.expire_status(at(13)));
-        app.show_status_at("Agent busy".into(), at(14));
+        app.show_status_at(StatusSeverity::Warning, "Agent busy".into(), at(14));
         assert!(app.expire_status(at(19)));
-        app.show_status_at("Cleared early".into(), at(20));
+        app.show_status_at(StatusSeverity::Info, "Cleared early".into(), at(20));
         app.clear_status();
         assert!(!app.expire_status(at(25)));
     }
@@ -9689,12 +9716,12 @@ while True:
         use std::time::{Duration, Instant};
         let (_tmp, mut app) = sample_app(80);
         let start = Instant::now();
-        app.show_status_at("First".into(), start);
-        app.show_status_at("Could not save note".into(), start + Duration::from_secs(4));
+        app.show_status_at(StatusSeverity::Info, "First".into(), start);
+        app.show_status_at(StatusSeverity::Error, "Could not save note".into(), start + Duration::from_secs(4));
         assert!(!app.expire_status(start + Duration::from_secs(60)));
         let screen = render_to_string(&app, 80, 24);
         assert!(screen.lines().last().unwrap().contains("✕ Could not save note"));
-        app.show_status_at("Saved".into(), start + Duration::from_secs(61));
+        app.show_status_at(StatusSeverity::Info, "Saved".into(), start + Duration::from_secs(61));
         assert!(app.expire_status(start + Duration::from_secs(66)));
         assert!(app.status_message.is_none());
     }
@@ -9737,7 +9764,7 @@ while True:
     #[test]
     fn minimum_footer_preserves_help_and_reserves_space_for_the_filter_cursor() {
         let (_tmp, mut app) = sample_app(40);
-        app.show_status(format!("Cannot load {}", "路径".repeat(30)));
+        app.show_error(format!("Cannot load {}", "路径".repeat(30)));
         let screen = render_to_string(&app, 40, 10);
         let footer = screen.lines().last().unwrap();
         assert!(footer.contains("Cannot load") && footer.contains('…'), "{screen}");

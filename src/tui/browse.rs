@@ -152,7 +152,7 @@ impl App {
                 self.repo_files_cache = Some(files);
                 self.refresh_natural_rail_width();
             }
-            Err(e) => self.show_status(format!("Cannot list worktree files: {e}")),
+            Err(e) => self.show_error(format!("Cannot list worktree files: {e}")),
         }
     }
 

@@ -1,17 +1,48 @@
 use super::App;
+use crate::editor::{self, EditorExecOutcome, EditorLaunchRequest};
 use std::time::{Duration, Instant};
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl App {
     pub(super) fn show_status(&mut self, message: String) {
-        self.show_status_at(message, Instant::now());
+        self.show_status_at(StatusSeverity::Info, message, Instant::now());
     }
 
-    pub(super) fn show_status_at(&mut self, message: String, now: Instant) {
-        self.status_deadline = (classify_status_severity(&message) != StatusSeverity::Error)
-            .then_some(now + STATUS_TIMEOUT);
+    pub(super) fn show_warning(&mut self, message: String) {
+        self.show_status_at(StatusSeverity::Warning, message, Instant::now());
+    }
+
+    /// Errors stay until another message replaces them.
+    pub(super) fn show_error(&mut self, message: String) {
+        self.show_status_at(StatusSeverity::Error, message, Instant::now());
+    }
+
+    pub(super) fn show_status_at(
+        &mut self,
+        severity: StatusSeverity,
+        message: String,
+        now: Instant,
+    ) {
+        self.status_deadline = (severity != StatusSeverity::Error).then_some(now + STATUS_TIMEOUT);
+        self.status_severity = severity;
         self.status_message = Some(message);
+    }
+
+    pub(super) fn show_editor_outcome(
+        &mut self,
+        request: &EditorLaunchRequest,
+        outcome: &EditorExecOutcome,
+    ) {
+        let severity = match outcome {
+            EditorExecOutcome::ExitedNonZero { .. } | EditorExecOutcome::SpawnFailed { .. } => {
+                StatusSeverity::Error
+            }
+            _ if request.historical_scope_note.is_some() => StatusSeverity::Warning,
+            _ => StatusSeverity::Info,
+        };
+        let message = editor::format_outcome_status(request, outcome);
+        self.show_status_at(severity, message, Instant::now());
     }
 
     pub(super) fn clear_status(&mut self) {
@@ -28,39 +59,10 @@ impl App {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StatusSeverity {
+    #[default]
     Info,
     Warning,
     Error,
-}
-
-pub(super) fn classify_status_severity(msg: &str) -> StatusSeverity {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("error")
-        || lower.contains("failed")
-        || lower.contains("cannot ")
-        || lower.starts_with("could not ")
-        || lower.contains("no lsp server")
-        || lower.contains("timed out")
-        || lower.contains("not found")
-        || lower.contains("exited unexpectedly")
-        || lower.contains("exited with status")
-        || lower.contains("terminated unexpectedly")
-        || lower.contains("unable to")
-    {
-        StatusSeverity::Error
-    } else if lower.contains("warn")
-        || lower.contains("busy")
-        || lower.contains("queued")
-        || lower.contains("drift")
-        || lower.contains("stale")
-        || lower.contains("fallback")
-        || lower.contains("not opening in $editor")
-        || lower.contains("historical scope")
-    {
-        StatusSeverity::Warning
-    } else {
-        StatusSeverity::Info
-    }
 }

@@ -237,6 +237,8 @@ pub enum ComposerField {
 pub struct ComposerState {
     editing: Option<ThreadId>,
     recovered_note: Option<String>,
+    /// Set when saving was refused because nothing was written yet.
+    needs_text: bool,
     pub mode: ComposerMode,
     pub body: String,
     pub suggestion: String,
@@ -254,6 +256,7 @@ impl ComposerState {
         Self {
             editing: None,
             recovered_note: None,
+            needs_text: false,
             mode: ComposerMode::NewThread {
                 anchor,
                 intent,
@@ -270,6 +273,7 @@ impl ComposerState {
         Self {
             editing: None,
             recovered_note: None,
+            needs_text: false,
             mode: ComposerMode::ReopenThread { thread_id },
             body: String::new(),
             suggestion: String::new(),
@@ -991,6 +995,7 @@ pub struct App {
     pub hit_map: RefCell<UiHitMap>,
 
     pub status_message: Option<String>,
+    status_severity: status::StatusSeverity,
     status_deadline: Option<Instant>,
     rounds: Option<rounds::Panel>,
     pub should_quit: bool,
@@ -1116,6 +1121,7 @@ impl App {
             last_width: initial_width,
             hit_map: RefCell::new(UiHitMap::default()),
             status_message: None,
+            status_severity: status::StatusSeverity::default(),
             status_deadline: None,
             rounds: None,
             should_quit: false,
@@ -3361,8 +3367,15 @@ impl App {
             self.display.wrap_offset = 0;
         }
 
-        // Ctrl+C quits immediately (non-explicit quit -> does NOT clear OSC 7577 resume).
+        // Ctrl+C leaves text being written recoverable first, then quits
+        // (non-explicit quit -> does NOT clear OSC 7577 resume).
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if self.composer.is_some()
+                || matches!(self.overlay, Overlay::Preview { edit: Some(_), .. })
+            {
+                self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                return;
+            }
             self.should_quit = true;
             return;
         }
@@ -4963,7 +4976,7 @@ impl App {
         {
             Ok(b) => b,
             Err(e) => {
-                self.show_status(format!("Cannot open `{rel_path}`: {e}"));
+                self.show_error(format!("Cannot open `{rel_path}`: {e}"));
                 return;
             }
         };
@@ -5343,7 +5356,7 @@ impl App {
                 Ok(())
             })
         {
-            self.show_status(format!("Cannot link agent: {err}"));
+            self.show_error(format!("Cannot link agent: {err}"));
             return;
         }
         let display = pane.display_name();
@@ -5433,7 +5446,7 @@ impl App {
         let content = match content {
             Ok(c) => c,
             Err(e) => {
-                self.show_status(format!("LSP: cannot read `{}`: {e}", file.path));
+                self.show_error(format!("LSP: cannot read `{}`: {e}", file.path));
                 return;
             }
         };
@@ -5457,7 +5470,7 @@ impl App {
                 }
             }
             Err(e) => {
-                self.show_status(format!("LSP: {e}"));
+                self.show_error(format!("LSP: {e}"));
             }
         }
     }
@@ -5480,7 +5493,7 @@ impl App {
         let content = match content {
             Ok(c) => c,
             Err(e) => {
-                self.show_status(format!("LSP: cannot read `{}`: {e}", file.path));
+                self.show_error(format!("LSP: cannot read `{}`: {e}", file.path));
                 return;
             }
         };
@@ -5521,7 +5534,7 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    self.show_status(format!("LSP: {e}"));
+                    self.show_error(format!("LSP: {e}"));
                     return;
                 }
             }
@@ -6626,10 +6639,17 @@ impl App {
         let Some(comp) = self.composer.take() else {
             return;
         };
-        let body = comp.body.trim().to_string();
+        let mut body = comp.body.trim().to_string();
         if body.is_empty() {
-            self.show_status("Empty comment discarded.".into());
-            return;
+            if comp.is_suggestion() && !comp.suggestion.trim().is_empty() {
+                body = DEFAULT_SUGGESTION_COMMENT.to_string();
+            } else {
+                self.composer = Some(ComposerState {
+                    needs_text: true,
+                    ..comp
+                });
+                return;
+            }
         }
 
         match comp.mode {
@@ -6673,7 +6693,7 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        self.show_status(format!("Failed to save thread: {e}"));
+                        self.show_error(format!("Failed to save thread: {e}"));
                     }
                 }
             }
@@ -6694,11 +6714,11 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            self.show_status(format!("Failed to save reopen: {e}"));
+                            self.show_error(format!("Failed to save reopen: {e}"));
                         }
                     },
                     Err(e) => {
-                        self.show_status(format!("Cannot reopen {thread_id}: {e}"));
+                        self.show_error(format!("Cannot reopen {thread_id}: {e}"));
                     }
                 }
             }
@@ -6721,7 +6741,7 @@ impl App {
             let removed = self.state.threads.remove(selected);
             if let Err(err) = self.save_batch_edits(&before) {
                 self.state.threads.insert(selected, removed);
-                self.show_status(format!("Could not delete draft: {err}"));
+                self.show_error(format!("Could not delete draft: {err}"));
                 return;
             }
             self.batch.forget(&removed.id);
@@ -6741,10 +6761,11 @@ impl App {
             return;
         }
         let prompt = agent::build_dispatch_prompt(&self.state, &drafts, DispatchMode::Inline);
-        self.show_status(match RexClient::copy_to_clipboard(&prompt) {
-            Ok(()) => format!("Copied {} thread(s) · drafts kept", drafts.len()),
-            Err(err) => format!("Could not copy review: {err}"),
-        });
+        let count = drafts.len();
+        match RexClient::copy_to_clipboard(&prompt) {
+            Ok(()) => self.show_status(format!("Copied {count} thread(s) · drafts kept")),
+            Err(err) => self.show_error(format!("Could not copy review: {err}")),
+        }
     }
 
     fn handle_threads_overlay_key(&mut self, key: KeyEvent, selected: usize, scroll: usize) {
@@ -7089,7 +7110,7 @@ impl App {
                 self.after_mark(now_reviewed);
             }
             Err(e) => {
-                self.show_status(format!("Failed to persist review mark: {e}"));
+                self.show_error(format!("Failed to persist review mark: {e}"));
             }
         }
     }
@@ -7122,7 +7143,7 @@ impl App {
                 self.after_mark(mark);
             }
             Err(e) => {
-                self.show_status(format!("Failed to persist review mark: {e}"));
+                self.show_error(format!("Failed to persist review mark: {e}"));
             }
         }
     }
@@ -7184,7 +7205,7 @@ impl App {
                 self.after_mark(now_reviewed);
             }
             Err(e) => {
-                self.show_status(format!("Failed to persist review mark: {e}"));
+                self.show_error(format!("Failed to persist review mark: {e}"));
             }
         }
     }
@@ -7515,7 +7536,7 @@ impl App {
         );
         self.clear_selection();
         if let Err(e) = self.save_review() {
-            self.show_status(format!("Failed to save explain thread: {e}"));
+            self.show_error(format!("Failed to save explain thread: {e}"));
             return;
         }
         self.dispatch_thread_ids(vec![tid], true);
@@ -7631,7 +7652,7 @@ impl App {
             return;
         }
         if let Err(e) = store::apply_suggestion_to_file(&self.repo.root, &thread) {
-            self.show_status(format!("Failed to apply suggestion {}: {e}", thread.id));
+            self.show_error(format!("Failed to apply suggestion {}: {e}", thread.id));
             return;
         }
         if let Some(t) = self.state.threads.iter_mut().find(|t| t.id == thread.id) {
@@ -7639,7 +7660,7 @@ impl App {
             t.drift = Some(LineDrift::AppliedLocally);
         }
         if let Err(e) = self.save_review() {
-            self.show_status(format!("Applied file change, but failed saving state: {e}"));
+            self.show_error(format!("Applied file change, but failed saving state: {e}"));
             return;
         }
         self.reload_all(false);
@@ -7704,7 +7725,7 @@ impl App {
         if self.state.rex.agent_block_id.as_ref() != Some(&pending.block_id)
             || !matches!(rex.agent_status(&pending.block_id), Ok(AgentActivity::Idle | AgentActivity::Done)) {
             self.pending_paste_submit = None;
-            self.show_status(format!(
+            self.show_error(format!(
                 "Cannot verify idle agent ({}). Pasted prompt was not re-submitted.",
                 pending.block_id
             ));
@@ -7722,13 +7743,13 @@ impl App {
             }
             PastedPromptCheck::DifferentDraftPresent => {
                 self.pending_paste_submit = None;
-                self.show_status(format!(
+                self.show_warning(format!(
                     "Agent ({}) input box changed; kept unsent draft without auto-submitting.",
                     pending.block_id
                 ));
             }
             PastedPromptCheck::Unavailable => {
-                self.show_status(format!(
+                self.show_error(format!(
                     "Could not verify agent ({}) input box; press Enter in agent pane to submit.",
                     pending.block_id
                 ));
@@ -7744,7 +7765,7 @@ impl App {
                         ));
                     }
                     Err(e) => {
-                        self.show_status(format!(
+                        self.show_error(format!(
                             "Failed to submit pasted prompt in agent ({}): {e}",
                             pending.block_id
                         ));
@@ -7780,7 +7801,7 @@ impl App {
                     self.show_status(format!("Synced `{file_path}` to Rex viewer (auto-sync active)."));
                 }
                 Err(e) => {
-                    self.show_status(format!("Failed opening/syncing Rex viewer: {e}"));
+                    self.show_error(format!("Failed opening/syncing Rex viewer: {e}"));
                 }
             }
         } else if let Some(viewer_id) = self.state.rex.viewer_block_id.as_deref() {
@@ -7789,11 +7810,11 @@ impl App {
                     self.show_status(format!("Synced `{file_path}` to Rex viewer."));
                 }
                 Err(e) => {
-                    self.show_status(format!("Failed syncing Rex viewer: {e}"));
+                    self.show_error(format!("Failed syncing Rex viewer: {e}"));
                 }
             }
         } else {
-            self.show_status(
+            self.show_error(
                 "No Rex review block detected (REX_BLOCK unset) — cannot create viewer split."
                     .into(),
             );
@@ -7824,7 +7845,7 @@ impl App {
                 self.diff_snapshots.push(files);
                 self.pending_editor_launch = Some(request);
             }
-            Err(err) => self.show_status(format!("Cannot open diff: {err}")),
+            Err(err) => self.show_error(format!("Cannot open diff: {err}")),
         }
     }
 
@@ -7862,7 +7883,7 @@ impl App {
                 self.pending_editor_launch = Some(req);
             }
             Err(err) => {
-                self.show_status(err.to_string());
+                self.show_error(err.to_string());
             }
         }
     }
@@ -8150,7 +8171,7 @@ impl App {
                 self.pending_hashes = view.pending_hashes;
             }
             Err(e) => {
-                self.show_status(format!("Diff reload error: {e}"));
+                self.show_error(format!("Diff reload error: {e}"));
                 return;
             }
         }
@@ -8794,6 +8815,7 @@ fn find_containing_symbol(file: &FileDiff, line: u32) -> Option<&SymbolNode> {
         .max_by_key(|s| s.depth)
 }
 
+const DEFAULT_SUGGESTION_COMMENT: &str = "Use this replacement.";
 const INSTANT_EXPLAIN_PROMPT: &str = "Explain this code concisely without editing files.";
 
 fn push_symbol_thread_rows(inline: &inline_threads::InlineThreads, rows: &mut Vec<SymbolTreeRow>, sym_idx: usize, thread: &ReviewThread) {
@@ -9247,7 +9269,7 @@ fn run_editor_request(
     match req.launch_mode {
         LaunchMode::DetachedGui => {
             let outcome = editor::execute_editor_launch(&req);
-            app.show_status(editor::format_outcome_status(&req, &outcome));
+            app.show_editor_outcome(&req, &outcome);
         }
         LaunchMode::BlockingTerminal => {
             let outcome = {
@@ -9271,7 +9293,7 @@ fn run_editor_request(
                 while rx.try_recv().is_ok() {}
             }
             app.reload_all(false);
-            app.show_status(editor::format_outcome_status(&req, &outcome));
+            app.show_editor_outcome(&req, &outcome);
         }
     }
 }
@@ -9540,7 +9562,7 @@ pub fn run_tui(
                         sync.last_viewer_file = None;
                         sync.last_resume_file = None;
                     }
-                    Err(err) => app.show_status(format!("Cannot switch checkout: {err}")),
+                    Err(err) => app.show_error(format!("Cannot switch checkout: {err}")),
                 }
                 continue;
             }

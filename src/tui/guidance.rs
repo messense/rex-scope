@@ -116,7 +116,7 @@ impl App {
                     Ok(())
                 })
             {
-                self.show_status(format!("Cannot dismiss note: {err}"));
+                self.show_error(format!("Cannot dismiss note: {err}"));
                 return;
             }
             if let Some(n) = self.state.agent_notes.iter_mut().find(|n| n.id == note.id) {

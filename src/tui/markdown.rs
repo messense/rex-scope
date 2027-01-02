@@ -256,7 +256,7 @@ impl App {
 
     fn visit_url(&mut self, url: &str) {
         if let Err(e) = crate::editor::open_url(url) {
-            self.show_status(format!("Cannot open link: {e}"));
+            self.show_error(format!("Cannot open link: {e}"));
         }
     }
 

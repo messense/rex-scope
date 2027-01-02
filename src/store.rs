@@ -844,6 +844,27 @@ pub fn recompute_drift(state: &mut ReviewState, diffs: &[FileDiff]) {
     }
 }
 
+/// Whether `current`, the lines now at the anchored range, are the code the reviewer selected.
+fn anchor_matches(anchor: &crate::model::ThreadAnchor, content: &str, current: &[&str]) -> bool {
+    let same = |a: &str, b: &str| a.trim_end() == b.trim_end();
+    let selected: Vec<&str> = anchor.snippet.split('\n').collect();
+    if selected.len() == current.len() && selected.iter().zip(current).all(|(a, b)| same(a, b)) {
+        return true;
+    }
+    // A symbol keeps only its signature, a long range only its first lines, and a range over a
+    // replaced block also holds the deleted lines. Trust those only while the file is unchanged.
+    let unchanged = anchor.file_sha.as_deref()
+        == Some(hex::encode(Sha256::digest(content.as_bytes())).as_str());
+    unchanged
+        && current.first().is_some_and(|first| {
+            selected.iter().any(|line| same(line, first))
+                || (current.len() > 1
+                    && !selected[0].is_empty()
+                    && first.trim_start().starts_with(selected[0]))
+                || first.trim() == selected[0]
+        })
+}
+
 /// Replaces the anchored 1-indexed inclusive line range in the working-tree file
 /// with `thread.suggestion` atomically.
 pub fn apply_suggestion_to_file(repo_root: &Path, thread: &ReviewThread) -> Result<()> {
@@ -882,6 +903,13 @@ pub fn apply_suggestion_to_file(repo_root: &Path, thread: &ReviewThread) -> Resu
             thread.anchor.start_line,
             thread.anchor.end_line,
             lines.len()
+        );
+    }
+
+    if !anchor_matches(&thread.anchor, &content, &lines[start_idx..end_idx]) {
+        bail!(
+            "{} no longer contains the code this suggestion replaces",
+            thread.anchor.location()
         );
     }
 
@@ -1290,6 +1318,7 @@ mod tests {
         del_thread.anchor.start_line = 2;
         del_thread.anchor.end_line = 4;
         del_thread.suggestion = Some(String::new());
+        del_thread.anchor.snippet = "new2\nnew3a\nnew3b".into();
         apply_suggestion_to_file(dir.path(), &del_thread).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "line1\nline4\n");
 
@@ -1298,6 +1327,53 @@ mod tests {
         bad_thread.anchor.start_line = 10;
         bad_thread.anchor.end_line = 12;
         assert!(apply_suggestion_to_file(dir.path(), &bad_thread).is_err());
+    }
+
+    #[test]
+    fn apply_suggestion_refuses_code_that_changed_since_it_was_selected() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("demo.rs");
+        let original = "fn a() {\n    1\n}\nfn b() {\n    2\n}\n";
+        let apply = |content: &str, range: (u32, u32), snippet: &str| {
+            fs::write(&file, content).unwrap();
+            let mut state = Store::fresh("/repo", VcsKind::Git, DiffScope::Uncommitted, None);
+            let mut anchor = sample_anchor("demo.rs", None, range.0, range.1);
+            anchor.snippet = snippet.into();
+            anchor.file_sha = Some(hex::encode(Sha256::digest(original)));
+            add_thread(
+                &mut state,
+                anchor,
+                ThreadIntent::Suggestion,
+                "swap".into(),
+                Some("NEW".into()),
+            );
+            let result = apply_suggestion_to_file(dir.path(), &state.threads[0]);
+            (result.is_ok(), fs::read_to_string(&file).unwrap())
+        };
+
+        // The same line number now holds unrelated code.
+        let rewritten = "use std::fs;\nconst KEEP: u8 = 1;\n";
+        assert_eq!(apply(rewritten, (2, 2), "    1"), (false, rewritten.into()));
+        // The line is intact although the rest of the file changed.
+        let edited = "fn a() {\n    1\n}\n// more\n";
+        assert_eq!(
+            apply(edited, (2, 2), "    1"),
+            (true, "fn a() {\nNEW\n}\n// more\n".into())
+        );
+        // A symbol stores only its signature, so an edited body must also be refused.
+        assert_eq!(
+            apply(original, (1, 3), "fn a()"),
+            (true, "NEW\nfn b() {\n    2\n}\n".into())
+        );
+        let new_body = original.replace("    1", "    compute()");
+        assert_eq!(apply(&new_body, (1, 3), "fn a()"), (false, new_body.clone()));
+        // A deleted line's old number points at other code in the new file.
+        assert_eq!(apply(original, (5, 5), "    old()"), (false, original.into()));
+        // A replaced block also selects the deleted line.
+        assert_eq!(
+            apply(original, (5, 5), "    old()\n    2"),
+            (true, "fn a() {\n    1\n}\nfn b() {\nNEW\n}\n".into())
+        );
     }
 
     #[test]
