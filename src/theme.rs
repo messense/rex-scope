@@ -10,6 +10,16 @@ pub enum ThemeSource {
     TerminalOsc,
     RexPalette,
     AnsiFallback,
+    NoColor,
+}
+
+/// Returns `true` when the `NO_COLOR` environment variable is set to a non-empty value.
+pub fn no_color_requested() -> bool {
+    is_no_color_env(env::var_os("NO_COLOR").as_deref())
+}
+
+fn is_no_color_env(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,7 +333,7 @@ impl Theme {
     /// (for example from [`detect_colorfgbg_light`]) used when OSC 11 background is absent.
     pub fn from_palette_with_hint(palette: TerminalPalette, light_hint: Option<bool>) -> Self {
         if !palette.has_colors() {
-            return Self::ansi_fallback();
+            return Self::ansi_fallback_with_light(light_hint.unwrap_or(false));
         }
 
         let (is_light, bg, fg) = resolve_base_colors(&palette, light_hint);
@@ -442,15 +452,90 @@ impl Theme {
         Some(Self::from_palette_with_hint(palette, light_hint))
     }
 
+    /// Monochrome theme respecting `NO_COLOR` with `Color::Reset` across all slots.
+    pub fn no_color() -> Self {
+        Self {
+            source: ThemeSource::NoColor,
+            is_light: false,
+            canvas_bg: Color::Reset,
+            surface_bg: Color::Reset,
+            text: Color::Reset,
+            text_dim: Color::Reset,
+            text_muted: Color::Reset,
+            border_active: Color::Reset,
+            border_inactive: Color::Reset,
+            accent: Color::Reset,
+            accent_soft_bg: Color::Reset,
+            selected_bg: Color::Reset,
+            selected_fg: Color::Reset,
+            selected_unfocused_bg: Color::Reset,
+            added_fg: Color::Reset,
+            added_bg: Color::Reset,
+            added_word_bg: Color::Reset,
+            deleted_fg: Color::Reset,
+            deleted_bg: Color::Reset,
+            deleted_word_bg: Color::Reset,
+            changed_fg: Color::Reset,
+            focus_fg: Color::Reset,
+            thread_fg: Color::Reset,
+            thread_bg: Color::Reset,
+            syn_keyword: Color::Reset,
+            syn_type: Color::Reset,
+            syn_function: Color::Reset,
+            syn_string: Color::Reset,
+            syn_number: Color::Reset,
+            syn_attribute: Color::Reset,
+        }
+    }
+
+    pub fn uses_no_color(&self) -> bool {
+        self.source == ThemeSource::NoColor
+    }
+
     /// Portable ANSI-16 fallback theme when neither Rex palette nor OSC colors are available.
     pub fn ansi_fallback() -> Self {
         Self::ansi_fallback_with_light(false)
     }
 
-    fn ansi_fallback_with_light(is_light: bool) -> Self {
+    pub fn ansi_fallback_with_light(is_light: bool) -> Self {
+        if is_light {
+            return Self {
+                source: ThemeSource::AnsiFallback,
+                is_light: true,
+                canvas_bg: Color::Reset,
+                surface_bg: Color::Reset,
+                text: Color::Reset,
+                text_dim: Color::DarkGray,
+                text_muted: Color::DarkGray,
+                border_active: Color::Blue,
+                border_inactive: Color::Gray,
+                accent: Color::Blue,
+                accent_soft_bg: Color::Reset,
+                selected_bg: Color::LightBlue,
+                selected_fg: Color::Black,
+                selected_unfocused_bg: Color::Gray,
+                added_fg: Color::Green,
+                added_bg: Color::Reset,
+                added_word_bg: Color::Gray,
+                deleted_fg: Color::Red,
+                deleted_bg: Color::Reset,
+                deleted_word_bg: Color::Gray,
+                changed_fg: Color::Yellow,
+                focus_fg: Color::Magenta,
+                thread_fg: Color::Yellow,
+                thread_bg: Color::Reset,
+                syn_keyword: Color::Magenta,
+                syn_type: Color::Yellow,
+                syn_function: Color::Blue,
+                syn_string: Color::Green,
+                syn_number: Color::Red,
+                syn_attribute: Color::Cyan,
+            };
+        }
+
         Self {
             source: ThemeSource::AnsiFallback,
-            is_light,
+            is_light: false,
             canvas_bg: Color::Reset,
             surface_bg: Color::Reset,
             text: Color::Reset,
@@ -511,6 +596,7 @@ impl Theme {
             (ThemeSource::TerminalOsc, true) => "osc-palette (light)",
             (ThemeSource::AnsiFallback, false) => "ansi-fallback",
             (ThemeSource::AnsiFallback, true) => "ansi-fallback (light)",
+            (ThemeSource::NoColor, _) => "no-color",
         }
     }
 }
@@ -814,5 +900,75 @@ mod tests {
     fn da1_reply_detection_recognizes_sentinel() {
         assert!(has_da1_reply(b"\x1b]11;rgb:00/00/00\x1b\\\x1b[?62;22c"));
         assert!(!has_da1_reply(b"\x1b]11;rgb:00/00/00\x1b\\"));
+    }
+
+    #[test]
+    fn no_color_theme_resets_all_colors_and_detects_env_value() {
+        use std::ffi::OsStr;
+
+        assert!(!is_no_color_env(None));
+        assert!(!is_no_color_env(Some(OsStr::new(""))));
+        assert!(is_no_color_env(Some(OsStr::new("1"))));
+        assert!(is_no_color_env(Some(OsStr::new("0"))));
+
+        let theme = Theme::no_color();
+        assert_eq!(theme.source, ThemeSource::NoColor);
+        assert!(theme.uses_no_color());
+        assert_eq!(theme.label(), "no-color");
+        for color in [
+            theme.canvas_bg,
+            theme.surface_bg,
+            theme.text,
+            theme.text_dim,
+            theme.text_muted,
+            theme.border_active,
+            theme.border_inactive,
+            theme.accent,
+            theme.accent_soft_bg,
+            theme.selected_bg,
+            theme.selected_fg,
+            theme.selected_unfocused_bg,
+            theme.added_fg,
+            theme.added_bg,
+            theme.added_word_bg,
+            theme.deleted_fg,
+            theme.deleted_bg,
+            theme.deleted_word_bg,
+            theme.changed_fg,
+            theme.focus_fg,
+            theme.thread_fg,
+            theme.thread_bg,
+        ] {
+            assert_eq!(color, Color::Reset);
+        }
+        for kind in [
+            TokenKind::Plain,
+            TokenKind::Keyword,
+            TokenKind::Type,
+            TokenKind::Function,
+            TokenKind::String,
+            TokenKind::Comment,
+            TokenKind::Number,
+            TokenKind::Attribute,
+            TokenKind::Operator,
+        ] {
+            assert_eq!(theme.token_style(kind).fg, Some(Color::Reset));
+        }
+    }
+
+    #[test]
+    fn ansi_fallback_with_light_provides_legible_light_background_contrast() {
+        let dark = Theme::ansi_fallback_with_light(false);
+        let light = Theme::ansi_fallback_with_light(true);
+
+        assert!(!dark.is_light);
+        assert!(light.is_light);
+        assert!(!light.uses_no_color());
+        assert_eq!(light.label(), "ansi-fallback (light)");
+        assert_eq!(light.selected_fg, Color::Black);
+        assert_ne!(light.selected_fg, dark.selected_fg);
+        assert_ne!(light.token_style(TokenKind::Number).fg, Some(Color::LightYellow));
+        assert_eq!(light.text_dim, Color::DarkGray);
+        assert_eq!(light.selected_unfocused_bg, Color::Gray);
     }
 }

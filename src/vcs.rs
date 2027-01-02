@@ -27,6 +27,10 @@ pub fn list_repo_files(repo: &RepoContext) -> Result<Vec<String>> {
     Ok(files)
 }
 
+pub fn read_review_file_bytes(repo: &RepoContext, state: &ReviewState, path: &str) -> Result<Vec<u8>> {
+    ReviewFiles::for_state(repo, state).bytes(path)
+}
+
 pub(crate) fn list_worktree_files(repo: &RepoContext) -> Result<Vec<String>> {
     let mut files: Vec<String> = match repo.vcs {
         VcsKind::Git => {
@@ -1565,8 +1569,11 @@ mod tests {
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")

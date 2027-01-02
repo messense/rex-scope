@@ -25,7 +25,7 @@ pub struct StyledSpan {
 
 // Above 1 MiB, lex only the visible rows. Treat exceptionally long lines
 // (for example, embedded notebook images) as plain text in every language.
-const MAX_HIGHLIGHT_FILE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_HIGHLIGHT_FILE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_HIGHLIGHT_LINE_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
@@ -175,7 +175,6 @@ pub fn highlight_symbol_signature(path: &str, sym_kind: &str, sig: &str) -> Vec<
 
 fn is_recognized_code_path(path: &str) -> bool {
     detect_lang(path).is_some()
-        || Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zsh"))
 }
 
 /// Computes changed byte ranges `(old_range, new_range)` between a paired deleted and added line
@@ -427,9 +426,7 @@ fn lex_fallback_line(path: &str, line: &str) -> Vec<(Range<usize>, TokenKind)> {
                 | LangKind::Yaml
                 | LangKind::Bash
         )
-    ) || Path::new(path)
-        .extension()
-        .is_none_or(|ext| ext.eq_ignore_ascii_case("zsh"));
+    ) || Path::new(path).extension().is_none();
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -956,5 +953,27 @@ mod tests {
         assert_eq!(unknown.len(), 1);
         assert_eq!(unknown[0].kind, TokenKind::Plain);
         assert_eq!(unknown[0].text, "foo(&self) -> Bar");
+    }
+
+    #[test]
+    fn zsh_highlights_comments_and_functions_via_centralized_language_detection() {
+        let source = "# setup\nrun_job() {\n  echo ok\n}\n";
+        let hl = FileHighlights::build("scripts/deploy.zsh", source);
+        let comment = hl.highlight_line(Some(1), "# setup", None, "scripts/deploy.zsh");
+        assert_eq!(comment[0].kind, TokenKind::Comment);
+
+        let standalone = highlight_standalone_line("scripts/deploy.zsh", "# inline note", None);
+        assert_eq!(standalone[0].kind, TokenKind::Comment);
+
+        #[cfg(feature = "extra-languages")]
+        {
+            let fn_line = hl.highlight_line(Some(2), "run_job() {", None, "scripts/deploy.zsh");
+            assert!(
+                fn_line
+                    .iter()
+                    .any(|s| s.text == "run_job" && s.kind == TokenKind::Function),
+                "{fn_line:?}"
+            );
+        }
     }
 }

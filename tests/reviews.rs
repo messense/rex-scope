@@ -6,13 +6,15 @@ use std::process::{Command, Output};
 fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")
         .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([
             "-c",
             "user.name=Test",
             "-c",
             "user.email=test@example.org",
             "-c",
-            "commit.gpgSign=false",
+            "commit.gpgsign=false",
         ])
         .args(args)
         .output()
@@ -240,4 +242,50 @@ fn git_range_pins_both_endpoints_and_omits_later_changes() {
         ],
     );
     assert_eq!(status["files_changed"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_exits_zero_without_panicking_on_broken_pipe() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    for idx in 0..40 {
+        fs::write(
+            repo.join(format!("file_{idx:02}.rs")),
+            format!("pub fn func_{idx}() -> usize {{ {idx} }}\n"),
+        )
+        .unwrap();
+    }
+    let created = json(&repo, &["review", "create", "--json"]);
+    let id = created["id"].as_str().unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rex-scope"))
+        .current_dir(&repo)
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .args(["review", "outline", "--review", id, "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Read a few bytes and drop stdout immediately so the child hits BrokenPipe on write.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut prefix = [0u8; 8];
+    stdout.read_exact(&mut prefix).unwrap();
+    drop(stdout);
+
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "expected exit 0 on BrokenPipe, got {status}, stderr: {stderr}");
+    assert!(stderr.is_empty(), "expected empty stderr on BrokenPipe, got: {stderr}");
 }

@@ -16,8 +16,32 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) fn write_stdout(text: &str) -> Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
+pub(crate) fn write_stdout_line(line: &str) -> Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(line.as_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+    })
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -535,9 +559,9 @@ fn parse_brief_annotation(raw: &str, priority: ReviewSalience) -> BriefAnnotatio
     }
 }
 
-fn file_sha_for_thread(repo_root: &Path, state: &ReviewState, thread_id: &str) -> Option<String> {
+fn file_sha_for_thread(repo: &RepoContext, state: &ReviewState, thread_id: &str) -> Option<String> {
     let thread = state.threads.iter().find(|t| t.id.as_str() == thread_id)?;
-    let bytes = fs::read(repo_root.join(&thread.anchor.file)).ok()?;
+    let bytes = vcs::read_review_file_bytes(repo, state, &thread.anchor.file).ok()?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     Some(hex::encode(hasher.finalize()))
@@ -671,11 +695,14 @@ fn cmd_repos(args: ReposArgs) -> Result<()> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        write_stdout_line(&serde_json::to_string_pretty(&output)?)?;
     } else if let Some(root) = output.repo_root {
-        println!("inside repo: {root}");
+        write_stdout_line(&format!("inside repo: {root}"))?;
     } else if output.repos.is_empty() {
-        println!("No Git or jj repositories found under {}", dir.display());
+        write_stdout_line(&format!(
+            "No Git or jj repositories found under {}",
+            dir.display()
+        ))?;
     } else {
         for r in output.repos {
             let status = if r.dirty_count > 0 {
@@ -683,14 +710,14 @@ fn cmd_repos(args: ReposArgs) -> Result<()> {
             } else {
                 "clean".to_string()
             };
-            println!("[{}] {} ({})", r.vcs, r.rel_path, status);
+            write_stdout_line(&format!("[{}] {} ({})", r.vcs, r.rel_path, status))?;
         }
     }
     Ok(())
 }
 
-fn print_review_line(state: &ReviewState) {
-    println!(
+fn print_review_line(state: &ReviewState) -> Result<()> {
+    write_stdout_line(&format!(
         "{}  {}  {}  {}  {}  {}",
         state.id,
         state.status,
@@ -698,7 +725,7 @@ fn print_review_line(state: &ReviewState) {
         state.branch.as_deref().unwrap_or("-"),
         state.name.as_deref().unwrap_or("(unnamed)"),
         state.repo_root,
-    );
+    ))
 }
 
 fn set_review_status(store: &Store, id: &str, status: ReviewStatus) -> Result<()> {
@@ -706,7 +733,7 @@ fn set_review_status(store: &Store, id: &str, status: ReviewStatus) -> Result<()
         state.status = status;
         Ok(())
     })?;
-    println!("Review {id} is {status}.");
+    write_stdout_line(&format!("Review {id} is {status}."))?;
     Ok(())
 }
 
@@ -760,9 +787,9 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
             }
             store.create(&state)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&state)?);
+                write_stdout_line(&serde_json::to_string_pretty(&state)?)?;
             } else {
-                print_review_line(&state);
+                print_review_line(&state)?;
             }
         }
         ReviewCommands::List {
@@ -783,10 +810,10 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
                     "vcs": state.vcs, "created_at": state.created_at, "updated_at": state.updated_at,
                     "base_ref": state.base_ref, "commit_ref": state.commit_ref,
                 })).collect();
-                println!("{}", serde_json::to_string_pretty(&summaries)?);
+                write_stdout_line(&serde_json::to_string_pretty(&summaries)?)?;
             } else {
                 for state in &states {
-                    print_review_line(state);
+                    print_review_line(state)?;
                 }
             }
         }
@@ -794,21 +821,25 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
         ReviewCommands::Show { id, json } => {
             let state = store.load_by_id(&id)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&state)?);
+                write_stdout_line(&serde_json::to_string_pretty(&state)?)?;
             } else {
-                print_review_line(&state);
+                print_review_line(&state)?;
                 if let Some(reference) = state.active_ref() {
-                    println!("Reference: {reference}");
+                    write_stdout_line(&format!("Reference: {reference}"))?;
                 }
-                println!("Round {} · {} threads", state.round, state.threads.len());
+                write_stdout_line(&format!(
+                    "Round {} · {} threads",
+                    state.round,
+                    state.threads.len()
+                ))?;
                 for thread in &state.threads {
-                    println!(
+                    write_stdout_line(&format!(
                         "{}  {}  {}  {}",
                         thread.id,
                         thread.status.label(),
                         thread.anchor.location(),
                         thread.body
-                    );
+                    ))?;
                 }
             }
         }
@@ -817,14 +848,14 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
                 state.name = Some(name);
                 Ok(())
             })?;
-            println!("Renamed review {id}.");
+            write_stdout_line(&format!("Renamed review {id}."))?;
         }
         ReviewCommands::Complete { id } => set_review_status(&store, &id, ReviewStatus::Completed)?,
         ReviewCommands::Archive { id } => set_review_status(&store, &id, ReviewStatus::Archived)?,
         ReviewCommands::Reopen { id } => set_review_status(&store, &id, ReviewStatus::Active)?,
         ReviewCommands::Delete { id } => {
             store.delete(&id)?;
-            println!("Deleted review {id}.");
+            write_stdout_line(&format!("Deleted review {id}."))?;
         }
     }
     Ok(())
@@ -902,15 +933,15 @@ fn cmd_pick(args: PickArgs) -> Result<()> {
 
     if args.json {
         let out = serde_json::to_string_pretty(&PickOutput { items })?;
-        println!("{out}");
+        write_stdout_line(&out)?;
     } else if items.is_empty() {
-        println!("No changed files in {} scope.", scope.label());
+        write_stdout_line(&format!("No changed files in {} scope.", scope.label()))?;
     } else {
         for item in items {
-            println!(
+            write_stdout_line(&format!(
                 "[{}] {} ({}) {}",
                 item.kind, item.title, item.subtitle, item.detail
-            );
+            ))?;
         }
     }
     Ok(())
@@ -936,7 +967,7 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                 }
             }
             if json {
-                println!("{}", agent::format_agent_list_json(&state, all)?);
+                write_stdout_line(&agent::format_agent_list_json(&state, all)?)?;
             } else {
                 let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
                 let diffs = if state.threads.iter().any(|t| {
@@ -948,7 +979,7 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                 } else {
                     Vec::new()
                 };
-                print!("{}", agent::format_agent_list_markdown(&state, &diffs, all));
+                write_stdout(&agent::format_agent_list_markdown(&state, &diffs, all))?;
             }
             Ok(())
         }
@@ -958,7 +989,7 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
             review,
         } => {
             let (repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
-            let file_sha = file_sha_for_thread(&repo.root, &state, &thread_id);
+            let file_sha = file_sha_for_thread(&repo, &state, &thread_id);
             store.mutate(state.id.as_str(), |st| {
                 store::apply_agent_reply(
                     st,
@@ -968,7 +999,10 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                     file_sha,
                 )
             })?;
-            println!("Marked {thread_id} as in_progress (review {}).", state.id);
+            write_stdout_line(&format!(
+                "Marked {thread_id} as in_progress (review {}).",
+                state.id
+            ))?;
             Ok(())
         }
         AgentCommands::FlushQueued {
@@ -1005,7 +1039,9 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                     .iter()
                     .filter(|t| t.status == ThreadStatus::Queued)
                     .count();
-                println!("Agent {block_id} is still busy; keeping {n} thread(s) queued.");
+                write_stdout_line(&format!(
+                    "Agent {block_id} is still busy; keeping {n} thread(s) queued."
+                ))?;
                 return Ok(());
             }
 
@@ -1029,10 +1065,10 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
             // Refuse to paste/submit if the user already has an unsent draft in the input box.
             if !auto_ids.is_empty() {
                 if has_draft {
-                    println!(
+                    write_stdout_line(&format!(
                         "Agent {block_id} input box has an unsent draft; keeping {} auto-submit thread(s) queued.",
                         auto_ids.len()
-                    );
+                    ))?;
                 } else {
                     // Atomically claim queued threads under lock BEFORE sending so concurrent
                     // watchers or UI actions can never duplicate-send the same thread.
@@ -1087,7 +1123,9 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
             }
 
             if total_flushed > 0 {
-                println!("Flushed {total_flushed} queued thread(s) to agent block {block_id}.");
+                write_stdout_line(&format!(
+                    "Flushed {total_flushed} queued thread(s) to agent block {block_id}."
+                ))?;
             }
             Ok(())
         }
@@ -1114,7 +1152,9 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                 store::recompute_drift(st, &diffs);
                 Ok(count)
             })?;
-            println!("Harvested {applied} reply(ies) from block {block_id}.");
+            write_stdout_line(&format!(
+                "Harvested {applied} reply(ies) from block {block_id}."
+            ))?;
             Ok(())
         }
         AgentCommands::Status { cwd, review, json } => {
@@ -1141,15 +1181,15 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                     detected_panes,
                     threads,
                 };
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
             } else {
-                println!(
+                write_stdout_line(&format!(
                     "Review {}: linked agent = {} ({})",
                     state.id,
                     linked_id.unwrap_or("none"),
                     linked_activity.label()
-                );
-                println!(
+                ))?;
+                write_stdout_line(&format!(
                     "Threads: {} total ({} draft, {} queued, {} sent, {} in_progress, {} addressed, {} explained, {} needs_human, {} resolved)",
                     threads.total,
                     threads.draft,
@@ -1160,17 +1200,17 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                     threads.explained,
                     threads.needs_human,
                     threads.resolved
-                );
+                ))?;
                 if !detected_panes.is_empty() {
-                    println!("Detected Rex agent panes:");
+                    write_stdout_line("Detected Rex agent panes:")?;
                     for pane in detected_panes {
-                        println!(
+                        write_stdout_line(&format!(
                             "  - {} [{}] ({}) {}",
                             pane.block_id,
                             pane.program,
                             pane.status.label(),
                             pane.cwd.as_deref().unwrap_or("")
-                        );
+                        ))?;
                     }
                 }
             }
@@ -1183,17 +1223,17 @@ fn cmd_reply(args: ReplyArgs) -> Result<()> {
     let store = Store::new()?;
     let (repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
     let status = ThreadStatus::from(args.status);
-    let file_sha = file_sha_for_thread(&repo.root, &state, &args.thread_id);
+    let file_sha = file_sha_for_thread(&repo, &state, &args.thread_id);
 
     store.mutate(state.id.as_str(), |st| {
         store::apply_agent_reply(st, &args.thread_id, status, args.message, file_sha)
     })?;
-    println!(
+    write_stdout_line(&format!(
         "Updated {} -> {} (review {}).",
         args.thread_id,
         status.label(),
         state.id
-    );
+    ))?;
     Ok(())
 }
 
@@ -1249,10 +1289,10 @@ fn cmd_brief(args: BriefArgs) -> Result<()> {
         st.brief = Some(brief);
         Ok(())
     })?;
-    println!(
+    write_stdout_line(&format!(
         "Saved Agent Review Brief for {} ({step_count} walkthrough step(s), {ann_count} salience annotation(s)).",
         state.id
-    );
+    ))?;
     Ok(())
 }
 
@@ -1290,9 +1330,9 @@ fn cmd_status(args: StatusArgs) -> Result<()> {
             has_brief: state.brief.is_some(),
             threads,
         };
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
     } else {
-        println!(
+        write_stdout_line(&format!(
             "Review {} {} ({} · {} · scope: {} · round {})",
             state.id,
             state.name.as_deref().unwrap_or("(unnamed)"),
@@ -1300,12 +1340,12 @@ fn cmd_status(args: StatusArgs) -> Result<()> {
             state.vcs,
             state.scope.label(),
             state.round
-        );
-        println!("Repo: {}", state.repo_root);
-        println!(
+        ))?;
+        write_stdout_line(&format!("Repo: {}", state.repo_root))?;
+        write_stdout_line(&format!(
             "Diff: {files_changed} file(s), {symbols_changed} changed symbol(s) · Reviewed: {reviewed_items}/{total_items} ({progress_percent}%)"
-        );
-        println!(
+        ))?;
+        write_stdout_line(&format!(
             "Threads: {} total (draft={}, queued={}, sent={}, in_progress={}, addressed={}, explained={}, needs_human={}, resolved={}, reopened={})",
             threads.total,
             threads.draft,
@@ -1317,7 +1357,7 @@ fn cmd_status(args: StatusArgs) -> Result<()> {
             threads.needs_human,
             threads.resolved,
             threads.reopened
-        );
+        ))?;
     }
     Ok(())
 }
@@ -1339,7 +1379,7 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
         dry_run: args.dry_run,
     };
     for line in install::install_rex(&opts)? {
-        println!("{line}");
+        write_stdout_line(&line)?;
     }
     Ok(())
 }
@@ -1349,10 +1389,10 @@ fn cmd_uninstall() -> Result<()> {
     let skill_dir = default_skill_dir()?;
     let lines = install::uninstall_rex(&rex_dir, &skill_dir)?;
     if lines.is_empty() {
-        println!("Nothing to uninstall.");
+        write_stdout_line("Nothing to uninstall.")?;
     } else {
         for line in lines {
-            println!("{line}");
+            write_stdout_line(&line)?;
         }
     }
     Ok(())
@@ -1366,19 +1406,22 @@ fn cmd_skill(cmd: SkillCommands) -> Result<()> {
                 None => default_skill_dir()?,
             };
             let installed = install::install_skill_only(&target_dir)?;
-            println!("Installed rex-scope skill to {}", installed.display());
+            write_stdout_line(&format!(
+                "Installed rex-scope skill to {}",
+                installed.display()
+            ))?;
             Ok(())
         }
     }
 }
 
-fn main() -> Result<()> {
+fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         None => cmd_view(ViewArgs::default()),
         Some(Commands::View(args)) => cmd_view(args),
         Some(Commands::Action { block, action }) => {
-            println!("{}", tui::actions::request(&block, action)?);
+            write_stdout_line(&tui::actions::request(&block, action)?)?;
             Ok(())
         }
         Some(Commands::Review { command }) => cmd_review(command),
@@ -1392,6 +1435,14 @@ fn main() -> Result<()> {
         Some(Commands::Install(args)) => cmd_install(args),
         Some(Commands::Uninstall) => cmd_uninstall(),
         Some(Commands::Skill { command }) => cmd_skill(command),
+    }
+}
+
+fn main() -> Result<()> {
+    match run() {
+        Ok(()) => Ok(()),
+        Err(err) if is_broken_pipe(&err) => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
@@ -1590,5 +1641,105 @@ mod tests {
         assert_eq!(items[1].symbol.as_deref(), Some("verify_token"));
         assert_eq!(items[2].kind, "repo");
         assert_eq!(items[2].file, "Cargo.toml");
+    }
+
+    #[test]
+    fn broken_pipe_detector_matches_direct_and_contextualized_io_errors() {
+        let direct: anyhow::Error = io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed").into();
+        assert!(is_broken_pipe(&direct));
+        let wrapped = direct.context("writing output");
+        assert!(is_broken_pipe(&wrapped));
+        let other: anyhow::Error = io::Error::new(io::ErrorKind::NotFound, "missing").into();
+        assert!(!is_broken_pipe(&other));
+    }
+
+    #[test]
+    fn file_sha_for_thread_reads_pinned_commit_blob_instead_of_worktree() {
+        use rex_scope::model::{AnchorKind, ThreadAnchor, ThreadId, ThreadIntent, VcsKind};
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(&repo_dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo_dir.join("a.rs"), "fn v1() {}\n").unwrap();
+        git(&["add", "a.rs"]);
+        git(&["commit", "-m", "v1"]);
+        let v1_sha_out = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let v1_commit = String::from_utf8(v1_sha_out.stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Overwrite working tree after pinning v1.
+        fs::write(repo_dir.join("a.rs"), "fn v2_dirty() {}\n").unwrap();
+
+        let repo = RepoContext {
+            root: repo_dir.clone(),
+            vcs: VcsKind::Git,
+            default_branch: Some("main".into()),
+        };
+        let mut state = Store::fresh(
+            &repo_dir.to_string_lossy(),
+            VcsKind::Git,
+            DiffScope::Commit,
+            Some("main".into()),
+        );
+        state.commit_ref = Some(v1_commit);
+        state.threads.push(ReviewThread {
+            review_note: None,
+            id: ThreadId::from_index(1),
+            anchor: ThreadAnchor {
+                kind: AnchorKind::File,
+                file: "a.rs".into(),
+                symbol_path: None,
+                start_line: 1,
+                end_line: 1,
+                hunk_hash: String::new(),
+                file_sha: None,
+                snippet: String::new(),
+            },
+            intent: ThreadIntent::Question,
+            status: ThreadStatus::Sent,
+            body: "check".into(),
+            suggestion: None,
+            drift: None,
+            auto_submit: false,
+            round: 1,
+            created_at: 0,
+            replies: Vec::new(),
+        });
+
+        let expected = {
+            let mut h = Sha256::new();
+            h.update(b"fn v1() {}\n");
+            hex::encode(h.finalize())
+        };
+        assert_eq!(
+            file_sha_for_thread(&repo, &state, "T1").as_deref(),
+            Some(expected.as_str())
+        );
     }
 }

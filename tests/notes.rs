@@ -15,6 +15,8 @@ fn outline_and_atomic_notes_follow_review_anchors_without_creating_threads() {
         assert!(
             Command::new("git")
                 .current_dir(&repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .args([
                     "-c",
                     "user.name=Test",

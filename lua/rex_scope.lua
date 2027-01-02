@@ -161,13 +161,35 @@ local function find_rex_scope_block(cfg)
   return nil
 end
 
-local function find_viewer_block()
-  for _, block in ipairs(list_session_blocks()) do
-    if block.label == "rex-scope-viewer" or block.flavor == "com.superlogical.viewer.file" then
-      return block
+local function current_window_id(blocks, ctx)
+  if type(ctx) == "table" and type(ctx.window_id) == "string" and ctx.window_id ~= "" then
+    return ctx.window_id
+  end
+  local block_id = type(ctx) == "table" and ctx.block_id or nil
+  if type(block_id) == "string" and block_id ~= "" then
+    for _, block in ipairs(blocks) do
+      if block.block_id == block_id and type(block.window_id) == "string" and block.window_id ~= "" then
+        return block.window_id
+      end
     end
   end
   return nil
+end
+
+local function find_viewer_block(blocks, window_id)
+  local fallback = nil
+  for _, block in ipairs(blocks) do
+    local is_viewer = block.label == "rex-scope-viewer" or block.flavor == "com.superlogical.viewer.file"
+    if is_viewer and (window_id == nil or block.window_id == window_id) then
+      if block.label == "rex-scope-viewer" then
+        return block
+      end
+      if fallback == nil then
+        fallback = block
+      end
+    end
+  end
+  return fallback
 end
 
 local function close_block(ctx, block_id)
@@ -558,13 +580,15 @@ function M.setup(opts)
         path = detect_cwd(ctx)
       end
 
-      local existing = find_viewer_block()
+      local blocks = list_session_blocks()
+      local window_id = current_window_id(blocks, ctx)
+      local existing = find_viewer_block(blocks, window_id)
       if existing and existing.block_id then
         if type(path) == "string" and path ~= "" then
           pcall(rex.block.call, "com.superlogical.viewer", "open", {
             block_id = existing.block_id,
             items = {
-              { kind = "file", path = path },
+              { kind = "file", name = path_basename(path) or path, path = path },
             },
             index = 0,
           })

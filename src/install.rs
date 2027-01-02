@@ -22,9 +22,11 @@ pub struct InstallOptions {
 }
 
 /// Resolves the default Rex configuration directory across platforms:
-/// `$XDG_CONFIG_HOME/rex`, `%APPDATA%\rex` on Windows, or `$HOME/.config/rex`.
+/// `$REX_CONFIG` (directory or parent of a `.lua` file), `$XDG_CONFIG_HOME/rex`,
+/// `%APPDATA%\rex` on Windows, or `$HOME/.config/rex`.
 pub fn default_rex_config_dir() -> Result<PathBuf> {
     resolve_rex_config_dir(
+        env::var_os("REX_CONFIG"),
         env::var_os("XDG_CONFIG_HOME"),
         env::var_os("APPDATA"),
         env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")),
@@ -33,11 +35,27 @@ pub fn default_rex_config_dir() -> Result<PathBuf> {
 }
 
 fn resolve_rex_config_dir(
+    rex_config: Option<OsString>,
     xdg_config_home: Option<OsString>,
     appdata: Option<OsString>,
     home: Option<OsString>,
     is_windows: bool,
 ) -> Result<PathBuf> {
+    if let Some(cfg) = rex_config
+        && !cfg.is_empty()
+    {
+        let p = PathBuf::from(cfg);
+        if p.is_dir() {
+            return Ok(p);
+        }
+        if p.is_file() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lua")) {
+            return Ok(p
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf));
+        }
+        return Ok(p);
+    }
     if let Some(xdg) = xdg_config_home
         && !xdg.is_empty()
     {
@@ -54,7 +72,9 @@ fn resolve_rex_config_dir(
     {
         return Ok(PathBuf::from(dir).join(".config").join("rex"));
     }
-    bail!("could not determine Rex config directory (set XDG_CONFIG_HOME, APPDATA, or HOME)")
+    bail!(
+        "could not determine Rex config directory (set REX_CONFIG, XDG_CONFIG_HOME, APPDATA, or HOME)"
+    )
 }
 
 pub fn install_rex(opts: &InstallOptions) -> Result<Vec<String>> {
@@ -374,9 +394,64 @@ mod tests {
     }
 
     #[test]
-    fn resolve_rex_config_dir_handles_xdg_windows_appdata_and_unix_home() {
+    fn resolve_rex_config_dir_handles_rex_config_xdg_windows_appdata_and_unix_home() {
+        let tmp = tempdir().unwrap();
+        let existing_dir = tmp.path().join("custom-rex-dir");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let existing_file = existing_dir.join("init.lua");
+        fs::write(&existing_file, "-- config\n").unwrap();
+
+        // `$REX_CONFIG` directory takes highest precedence.
         assert_eq!(
             resolve_rex_config_dir(
+                Some(existing_dir.as_os_str().to_owned()),
+                Some(OsString::from("/xdg")),
+                Some(OsString::from("C:\\AppData")),
+                Some(OsString::from("/home/u")),
+                true,
+            )
+            .unwrap(),
+            existing_dir
+        );
+        // `$REX_CONFIG` pointing to an `init.lua` file (existing or not) resolves to its parent directory.
+        assert_eq!(
+            resolve_rex_config_dir(
+                Some(existing_file.as_os_str().to_owned()),
+                Some(OsString::from("/xdg")),
+                None,
+                Some(OsString::from("/home/u")),
+                false,
+            )
+            .unwrap(),
+            existing_dir
+        );
+        assert_eq!(
+            resolve_rex_config_dir(
+                Some(OsString::from("/custom/rex/init.lua")),
+                Some(OsString::from("/xdg")),
+                None,
+                Some(OsString::from("/home/u")),
+                false,
+            )
+            .unwrap(),
+            PathBuf::from("/custom/rex")
+        );
+        // Non-existent non-.lua `$REX_CONFIG` path is treated as the config directory itself.
+        assert_eq!(
+            resolve_rex_config_dir(
+                Some(OsString::from("/custom/rex-dir")),
+                Some(OsString::from("/xdg")),
+                None,
+                Some(OsString::from("/home/u")),
+                false,
+            )
+            .unwrap(),
+            PathBuf::from("/custom/rex-dir")
+        );
+        // Empty `$REX_CONFIG` falls through to `$XDG_CONFIG_HOME/rex`.
+        assert_eq!(
+            resolve_rex_config_dir(
+                Some(OsString::new()),
                 Some(OsString::from("/xdg")),
                 Some(OsString::from("C:\\AppData")),
                 Some(OsString::from("/home/u")),
@@ -388,6 +463,7 @@ mod tests {
         assert_eq!(
             resolve_rex_config_dir(
                 None,
+                None,
                 Some(OsString::from("C:\\Users\\u\\AppData\\Roaming")),
                 Some(OsString::from("C:\\Users\\u")),
                 true,
@@ -398,6 +474,7 @@ mod tests {
         assert_eq!(
             resolve_rex_config_dir(
                 None,
+                None,
                 Some(OsString::from("/ignored-on-unix")),
                 Some(OsString::from("/home/u")),
                 false,
@@ -405,6 +482,6 @@ mod tests {
             .unwrap(),
             PathBuf::from("/home/u/.config/rex")
         );
-        assert!(resolve_rex_config_dir(None, None, None, false).is_err());
+        assert!(resolve_rex_config_dir(None, None, None, None, false).is_err());
     }
 }

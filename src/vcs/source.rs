@@ -25,6 +25,8 @@ impl<'a> ReviewFiles<'a> {
                 let rev = reference.unwrap_or("HEAD");
                 Some(rev.split_once("..").map_or(rev, |(_, head)| head))
             }
+            (VcsKind::Jj, DiffScope::LastCommit) => Some("@-"),
+            (VcsKind::Jj, DiffScope::Commit) => Some(reference.unwrap_or("@")),
             _ => None,
         };
         Self {
@@ -38,6 +40,10 @@ impl<'a> ReviewFiles<'a> {
         let Some(rev) = self.revision else {
             return Ok(read(&mut std::fs::File::open(self.repo.root.join(path))?)?);
         };
+        if self.repo.vcs == VcsKind::Jj {
+            let bytes = super::read_revision(self.repo, rev, path)?;
+            return Ok(read(&mut bytes.as_slice())?);
+        }
         // Workers share a single streaming Git process. Only blob reads are
         // serialized; parsing and highlighting stay outside the lock.
         let mut slot = self.batch.lock().unwrap();
@@ -54,7 +60,7 @@ impl<'a> ReviewFiles<'a> {
         result
     }
 
-    pub(super) fn bytes(&self, path: &str) -> Result<Vec<u8>> {
+    pub(crate) fn bytes(&self, path: &str) -> Result<Vec<u8>> {
         self.read(path, |input| {
             let mut bytes = Vec::new();
             input.read_to_end(&mut bytes)?;
@@ -119,5 +125,58 @@ impl Drop for Batch {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn selects_pinned_revisions_for_git_and_jujutsu_historical_scopes() {
+        let git_repo = RepoContext {
+            root: PathBuf::from("/tmp/repo"),
+            vcs: VcsKind::Git,
+            default_branch: Some("main".into()),
+        };
+        assert_eq!(
+            ReviewFiles::new(&git_repo, DiffScope::Uncommitted, None).revision,
+            None
+        );
+        assert_eq!(
+            ReviewFiles::new(&git_repo, DiffScope::LastCommit, None).revision,
+            Some("HEAD")
+        );
+        assert_eq!(
+            ReviewFiles::new(&git_repo, DiffScope::Commit, Some("abc123..def456")).revision,
+            Some("def456")
+        );
+
+        let jj_repo = RepoContext {
+            root: PathBuf::from("/tmp/jj-repo"),
+            vcs: VcsKind::Jj,
+            default_branch: None,
+        };
+        assert_eq!(
+            ReviewFiles::new(&jj_repo, DiffScope::Uncommitted, None).revision,
+            None
+        );
+        assert_eq!(
+            ReviewFiles::new(&jj_repo, DiffScope::Branch, Some("main")).revision,
+            None
+        );
+        assert_eq!(
+            ReviewFiles::new(&jj_repo, DiffScope::LastCommit, None).revision,
+            Some("@-")
+        );
+        assert_eq!(
+            ReviewFiles::new(&jj_repo, DiffScope::Commit, Some("kxyz")).revision,
+            Some("kxyz")
+        );
+        assert_eq!(
+            ReviewFiles::new(&jj_repo, DiffScope::Commit, None).revision,
+            Some("@")
+        );
     }
 }

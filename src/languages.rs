@@ -58,7 +58,7 @@ pub(crate) fn detect_lang(path: &str) -> Option<LangKind> {
         "kt" | "kts" => Kotlin,
         "rb" | "rake" | "gemspec" | "ru" => Ruby,
         "php" | "phtml" => Php,
-        "sh" | "bash" => Bash,
+        "sh" | "bash" | "zsh" => Bash,
         "zig" => Zig,
         "hcl" | "tf" | "tfvars" | "tofu" | "tofuvars" => Hcl,
         "toml" => Toml,

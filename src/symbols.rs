@@ -99,8 +99,9 @@ struct RawSymbol {
 /// Extracts a Tree-sitter (or Markdown heading) symbol tree from `content` and maps
 /// diff `hunks` onto each symbol to compute `change`, `added`, `deleted`, and `span_hash`.
 pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<SymbolNode> {
-    // Avoid indexing every package in generated JSON and YAML lockfiles.
+    // Avoid indexing every package in generated JSON/YAML lockfiles or oversized files.
     if content.is_empty()
+        || content.len() > crate::highlight::MAX_HIGHLIGHT_FILE_BYTES
         || Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -113,6 +114,12 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
     };
 
     let lines: Vec<&str> = content.lines().collect();
+    if lines
+        .iter()
+        .any(|line| line.len() > crate::highlight::MAX_HIGHLIGHT_LINE_BYTES)
+    {
+        return Vec::new();
+    }
     let mut raw_symbols = match lang_kind {
         LangKind::Markdown => extract_markdown_symbols(&lines),
         other => {
@@ -1188,5 +1195,46 @@ mod inner {
                 ("fn", "nested", 1, SymbolChange::Removed),
             ]
         );
+    }
+
+    #[test]
+    fn skips_oversized_files_and_long_lines_immediately() {
+        let large_rs = "pub fn generated() {}\n".repeat(60_000);
+        assert!(large_rs.len() > crate::highlight::MAX_HIGHLIGHT_FILE_BYTES);
+        let start = std::time::Instant::now();
+        assert!(extract_symbols("src/generated.rs", &large_rs, &[]).is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(5),
+            "oversized .rs guard took {:?}",
+            start.elapsed()
+        );
+
+        let large_json = format!(
+            "{{\n{}\"tail\": 1\n}}\n",
+            "  \"key\": \"value\",\n".repeat(70_000)
+        );
+        assert!(large_json.len() > crate::highlight::MAX_HIGHLIGHT_FILE_BYTES);
+        let start = std::time::Instant::now();
+        assert!(extract_symbols("data/large.json", &large_json, &[]).is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(5),
+            "oversized .json guard took {:?}",
+            start.elapsed()
+        );
+
+        let long_line_rs = format!("pub fn ok() {{ let s = \"{}\"; }}\n", "a".repeat(20_000));
+        assert!(extract_symbols("src/minified.rs", &long_line_rs, &[]).is_empty());
+
+        let long_line_json = format!("{{\"blob\":\"{}\"}}", "x".repeat(20_000));
+        assert!(extract_symbols("data/minified.json", &long_line_json, &[]).is_empty());
+    }
+
+    #[cfg(feature = "extra-languages")]
+    #[test]
+    fn extracts_symbols_from_zsh_scripts() {
+        let src = "deploy() {\n  echo ok\n}\n\ncleanup() {\n  return 0\n}\n";
+        let syms = extract_symbols("scripts/release.zsh", src, &[]);
+        let ids: Vec<&str> = syms.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["deploy", "cleanup"]);
     }
 }

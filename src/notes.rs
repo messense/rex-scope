@@ -1,4 +1,4 @@
-use crate::load_review_context;
+use crate::{load_review_context, write_stdout_line};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use rex_scope::model::{
@@ -100,36 +100,39 @@ pub fn outline(store: &Store, review: &str, json: bool) -> Result<()> {
                 })).collect::<Vec<_>>(),
             }));
         } else {
-            println!(
+            write_stdout_line(&format!(
                 "{} {} (+{} -{})",
                 file.status.code(),
                 file.path,
                 file.added,
                 file.deleted
-            );
+            ))?;
             for sym in symbols {
-                println!("  {}  L{}–{}", sym.id, sym.start_line, sym.end_line);
+                write_stdout_line(&format!(
+                    "  {}  L{}–{}",
+                    sym.id, sym.start_line, sym.end_line
+                ))?;
             }
             for (i, h) in hunks {
-                println!(
+                write_stdout_line(&format!(
                     "  #{}  -{},{} +{},{}",
                     i + 1,
                     h.old_start,
                     h.old_count,
                     h.new_start,
                     h.new_count
-                );
+                ))?;
             }
         }
     }
     if json {
-        println!(
+        write_stdout_line(&format!(
             "{}",
             json!({
                 "review_id": review, "scope": state.scope, "reference": state.active_ref(),
                 "round": state.round, "files": files
             })
-        );
+        ))?;
     }
     Ok(())
 }
@@ -265,7 +268,7 @@ fn publish(store: &Store, review: &str, inputs: Vec<NoteInput>) -> Result<()> {
         }
         Ok(ids)
     })?;
-    println!("Agent notes for {review} · {}", ids.join(", "));
+    write_stdout_line(&format!("Agent notes for {review} · {}", ids.join(", ")))?;
     Ok(())
 }
 
@@ -286,18 +289,18 @@ pub fn run(command: NoteCommand) -> Result<()> {
         NoteCommand::List { review, json } => {
             let state = store.load_by_id(&review)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&state.agent_notes)?);
+                write_stdout_line(&serde_json::to_string_pretty(&state.agent_notes)?)?;
             } else {
                 for note in state.agent_notes {
                     let status = if note.dismissed { " (dismissed)" } else { "" };
-                    println!(
+                    write_stdout_line(&format!(
                         "{}  {}{}  {}  {}",
                         note.id,
                         note.kind.label(),
                         status,
                         note.anchor.location(),
                         note.body
-                    );
+                    ))?;
                 }
             }
             Ok(())
@@ -312,7 +315,7 @@ pub fn run(command: NoteCommand) -> Result<()> {
                 note.dismissed = true;
                 Ok(())
             })?;
-            println!("Dismissed {id}.");
+            write_stdout_line(&format!("Dismissed {id}."))?;
             Ok(())
         }
     }

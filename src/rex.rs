@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -137,10 +138,14 @@ pub fn short_block_id(block_id: &str) -> &str {
 
 pub fn detect() -> Option<RexClient> {
     let rex_bin = find_rex_binary()?;
-    let current_block = env::var("REX_BLOCK")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let current_block = if cfg!(test) {
+        None
+    } else {
+        env::var("REX_BLOCK")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
     Some(RexClient {
         rex_bin,
         current_block,
@@ -148,27 +153,36 @@ pub fn detect() -> Option<RexClient> {
 }
 
 fn find_rex_binary() -> Option<PathBuf> {
+    resolve_rex_binary(
+        env::var_os("REX_BIN_DIR").as_deref(),
+        env::var_os("PATH").as_deref(),
+    )
+}
+
+fn resolve_rex_binary(rex_bin_dir: Option<&OsStr>, path_var: Option<&OsStr>) -> Option<PathBuf> {
     let bin_names: &[&str] = if cfg!(windows) {
         &["rex.exe", "rex"]
     } else {
         &["rex"]
     };
 
-    if let Ok(bin_dir) = env::var("REX_BIN_DIR") {
+    if let Some(bin_dir) = rex_bin_dir
+        && !bin_dir.is_empty()
+    {
         let dir = PathBuf::from(bin_dir);
         for bin_name in bin_names {
             let candidate = dir.join(bin_name);
-            if is_executable_file(&candidate) {
+            if is_usable_rex_binary(&candidate) {
                 return Some(candidate);
             }
         }
     }
 
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
+    if let Some(path_var) = path_var {
+        for dir in env::split_paths(path_var) {
             for bin_name in bin_names {
                 let candidate = dir.join(bin_name);
-                if is_executable_file(&candidate) {
+                if is_usable_rex_binary(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -176,6 +190,54 @@ fn find_rex_binary() -> Option<PathBuf> {
     }
 
     None
+}
+
+fn is_usable_rex_binary(path: &Path) -> bool {
+    is_executable_file(path) && !is_macos_gui_rex_binary(path)
+}
+
+fn is_macos_gui_rex_binary(path: &Path) -> bool {
+    if path_is_macos_gui_rex_binary(path) {
+        return true;
+    }
+    fs::canonicalize(path)
+        .ok()
+        .is_some_and(|canon| path_is_macos_gui_rex_binary(&canon))
+}
+
+fn path_is_macos_gui_rex_binary(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(macos_dir) = path.parent() else {
+        return false;
+    };
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    let Some(bundle_dir) = contents_dir.parent() else {
+        return false;
+    };
+    let macos_ok = macos_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("MacOS"));
+    let contents_ok = contents_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Contents"));
+    let bundle_name = bundle_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !macos_ok || !contents_ok || !bundle_name.to_ascii_lowercase().ends_with(".app") {
+        return false;
+    }
+    // Reject the macOS GUI app binary (`Rex.app/Contents/MacOS/Rex`, including case-insensitive
+    // `rex` lookups inside `Rex.app`), while keeping `Rex Server.app/Contents/MacOS/rex` valid.
+    file_name == "Rex"
+        || (bundle_name.eq_ignore_ascii_case("Rex.app")
+            && file_name.eq_ignore_ascii_case("rex"))
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -235,6 +297,14 @@ impl BlockSummary {
 #[derive(Debug, Deserialize)]
 struct FormatBlockResponse {
     content: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BlockSizeResponse {
+    #[serde(default)]
+    cell_width_px: Option<u16>,
+    #[serde(default)]
+    cell_height_px: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -542,6 +612,11 @@ impl RexClient {
         Ok(resp.content)
     }
 
+    pub fn query_block_size(&self, block_id: &str) -> Result<Option<(u16, u16)>> {
+        let raw = self.run_rex(&["block", "call", "-b", block_id, "size"])?;
+        parse_block_size(&raw)
+    }
+
     pub fn find_or_open_viewer(
         &self,
         anchor_block_id: &str,
@@ -802,6 +877,15 @@ fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_block_size(raw: &str) -> Result<Option<(u16, u16)>> {
+    let resp: BlockSizeResponse =
+        serde_json::from_str(raw).context("failed to parse block size JSON")?;
+    match (resp.cell_width_px, resp.cell_height_px) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Ok(Some((w, h))),
+        _ => Ok(None),
+    }
 }
 
 fn parse_block_list(raw: &str) -> Result<Vec<BlockSummary>> {
@@ -1716,5 +1800,84 @@ mod tests {
             "rev_17997f5b",
             &["T2", "T3"]
         ));
+    }
+
+    #[test]
+    fn parses_block_size_json_cell_dimensions() {
+        assert_eq!(
+            parse_block_size(r#"{"rows":57,"cols":83,"cell_width_px":16,"cell_height_px":30}"#)
+                .unwrap(),
+            Some((16, 30))
+        );
+        assert_eq!(
+            parse_block_size(r#"{"cell_width_px":0,"cell_height_px":16}"#).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_block_size(r#"{"cell_width_px":8,"cell_height_px":0}"#).unwrap(),
+            None
+        );
+        assert_eq!(parse_block_size(r#"{"rows":24,"cols":80}"#).unwrap(), None);
+        assert!(parse_block_size("not json").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_rex_binary_rejects_macos_gui_bundle_and_allows_rex_server_cli() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gui_dir = tmp.path().join("Applications/Rex.app/Contents/MacOS");
+        let server_dir = tmp
+            .path()
+            .join("RexServer/Versions/Current/Rex Server.app/Contents/MacOS");
+        let symlink_dir = tmp.path().join("shims");
+        fs::create_dir_all(&gui_dir).unwrap();
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::create_dir_all(&symlink_dir).unwrap();
+
+        let make_exec = |path: &Path| {
+            fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        };
+
+        let gui_bin = gui_dir.join("Rex");
+        make_exec(&gui_bin);
+        // Also ensure lowercase `rex` inside `Rex.app/Contents/MacOS` is rejected on case-sensitive FS.
+        let gui_lower = gui_dir.join("rex");
+        if !gui_lower.exists() {
+            make_exec(&gui_lower);
+        }
+        symlink(&gui_bin, symlink_dir.join("rex")).unwrap();
+
+        let server_bin = server_dir.join("rex");
+        make_exec(&server_bin);
+
+        // `Rex.app/Contents/MacOS` alone or via symlink must be rejected.
+        assert_eq!(resolve_rex_binary(Some(gui_dir.as_os_str()), None), None);
+        assert_eq!(
+            resolve_rex_binary(Some(symlink_dir.as_os_str()), None),
+            None
+        );
+
+        // `Rex Server.app/Contents/MacOS/rex` must be accepted even when `Rex.app` comes first in PATH.
+        let joined_path = env::join_paths([&gui_dir, &symlink_dir, &server_dir]).unwrap();
+        assert_eq!(
+            resolve_rex_binary(None, Some(joined_path.as_os_str())),
+            Some(server_bin.clone())
+        );
+        assert_eq!(
+            resolve_rex_binary(Some(server_dir.as_os_str()), None),
+            Some(server_bin)
+        );
+    }
+
+    #[test]
+    fn detect_ignores_ambient_rex_block_under_test() {
+        if let Some(client) = detect() {
+            assert_eq!(client.current_block, None);
+        }
     }
 }

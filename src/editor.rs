@@ -318,6 +318,22 @@ pub fn prepare_editor_launch(
         );
     }
 
+    let canonical_root = repo_root.canonicalize().map_err(|err| {
+        anyhow::anyhow!(
+            "Failed to resolve repository root `{}`: {err}",
+            repo_root.display()
+        )
+    })?;
+    let canonical_path = abs_path
+        .canonicalize()
+        .map_err(|err| anyhow::anyhow!("Failed to resolve path `{}`: {err}", file.path))?;
+    if !canonical_path.starts_with(&canonical_root) {
+        bail!(
+            "Refusing to open path outside repository root: `{}` — not opening in $EDITOR.",
+            file.path
+        );
+    }
+
     let raw_editor = match editor_override {
         Some(v) => {
             if v.trim().is_empty() {
@@ -805,24 +821,104 @@ mod tests {
             "{miss_out:?}"
         );
 
-        // 4. Fast-exit GUI wrapper (exits 0 immediately without modifying file) notes watching for saves.
-        let fast_ed = bin_dir.join("fast-wrapper");
-        fs::write(&fast_ed, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut p3 = fs::metadata(&fast_ed).unwrap().permissions();
+        // 4. Zero-exit command without file changes completes cleanly.
+        let noop_ed = bin_dir.join("noop-wrapper");
+        fs::write(&noop_ed, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut p3 = fs::metadata(&noop_ed).unwrap().permissions();
         p3.set_mode(0o755);
-        fs::set_permissions(&fast_ed, p3).unwrap();
-        let fast_val = format!("\"{}\"", fast_ed.display());
-        let fast_req = prepare_editor_launch(
+        fs::set_permissions(&noop_ed, p3).unwrap();
+        let noop_val = format!("\"{}\"", noop_ed.display());
+        let noop_req = prepare_editor_launch(
             &repo,
             &diff,
             Some(2),
             DiffScope::Uncommitted,
             "uncommitted",
-            Some(&fast_val),
+            Some(&noop_val),
         )
         .unwrap();
-        let fast_out = execute_editor_launch(&fast_req);
-        let fast_msg = format_outcome_status(&fast_req, &fast_out);
+        let noop_out = execute_editor_launch(&noop_req);
+        assert!(
+            matches!(noop_out, EditorExecOutcome::Completed { modified: false, .. }),
+            "expected unmodified Completed outcome, got {noop_out:?}"
+        );
+    }
+
+    #[test]
+    fn formats_fast_exit_and_normal_close_deterministically() {
+        let req = EditorLaunchRequest {
+            program: "fast-wrapper".into(),
+            args: vec!["/repo/src/mod.rs".into()],
+            cwd: PathBuf::from("/repo"),
+            display_path: "src/mod.rs".into(),
+            abs_path: PathBuf::from("/repo/src/mod.rs"),
+            line: Some(2),
+            launch_mode: LaunchMode::BlockingTerminal,
+            historical_scope_note: None,
+        };
+
+        let fast_msg = format_outcome_status(
+            &req,
+            &EditorExecOutcome::Completed {
+                modified: false,
+                elapsed_ms: 50,
+            },
+        );
+        assert!(fast_msg.contains("exited quickly"), "{fast_msg}");
         assert!(fast_msg.contains("watching workspace for saves"), "{fast_msg}");
+
+        let slow_msg = format_outcome_status(
+            &req,
+            &EditorExecOutcome::Completed {
+                modified: false,
+                elapsed_ms: 500,
+            },
+        );
+        assert!(slow_msg.contains("Closed `src/mod.rs` (no file changes)."), "{slow_msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_escaping_repository_root() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let outside = tmp.path().join("secret.txt");
+        fs::write(&outside, "outside secret\n").unwrap();
+        let escape_link = repo.join("src/escape.rs");
+        symlink(&outside, &escape_link).unwrap();
+
+        let escape_diff = sample_diff("src/escape.rs", FileStatus::Modified, false);
+        let err = prepare_editor_launch(
+            &repo,
+            &escape_diff,
+            Some(1),
+            DiffScope::Uncommitted,
+            "uncommitted",
+            Some("vim"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("outside repository root"), "{err}");
+
+        // A symlink staying inside the repository root remains allowed.
+        let inside = repo.join("src/real.rs");
+        fs::write(&inside, "fn ok() {}\n").unwrap();
+        let inside_link = repo.join("src/alias.rs");
+        symlink(&inside, &inside_link).unwrap();
+        let inside_diff = sample_diff("src/alias.rs", FileStatus::Modified, false);
+        assert!(
+            prepare_editor_launch(
+                &repo,
+                &inside_diff,
+                Some(1),
+                DiffScope::Uncommitted,
+                "uncommitted",
+                Some("vim"),
+            )
+            .is_ok()
+        );
     }
 }
