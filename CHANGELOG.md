@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.1
+
+- Render inline `Compare`, `Pixel Diff`, `After`, and `Before` image previews in Kitty-capable terminals. Browse PNG, JPEG, WebP, GIF, BMP, and ICO assets directly from All Files and Quick Open.
+- Preview `.svg` files visually with `m` by default. Markdown preview and Walkthrough Briefs render repository-local images and fenced `svg` blocks inline. Remote Markdown images appear as clickable links without network fetches.
+- Fit the Files rail to visible filenames on narrow splits and drop diff counts before truncating names. Manual rail widths now persist per repository, and Symbol Tree keeps its inline preview synced with the cursor.
+- Show footer hints, header view tabs, and prompt shortcuts only when the active row and review state support them.
+- Use a blinking hardware cursor across all text inputs, block background clicks behind popups, and anchor interactive panels near the top of the viewport. Mouse capture no longer requests `1003` motion events, and themes honor `NO_COLOR` and `COLORFGBG`.
+- Honor `$REX_CONFIG` during `install` and `uninstall`, read historical Jujutsu files from the selected revision, and handle broken stdout pipes cleanly. Symbol parsing skips files over 1 MiB, and `$EDITOR` rejects symlinks that resolve outside the repository.
+
 ## 1.1.0
 
 - Curate draft batches in Preview, scope `rex-scope agent list --threads` to selected threads, and validate queued delivery.
