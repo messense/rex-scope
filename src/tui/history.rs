@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Location {
     file: String,
     symbol: Option<String>,
@@ -131,6 +131,10 @@ impl App {
         if let Some(here) = here {
             to.push(here);
         }
+        self.go_to(dest);
+    }
+
+    pub(super) fn go_to(&mut self, dest: Location) {
         self.open_repo_file(&dest.file, None);
         let Some(file) = self.active_file().filter(|file| file.path == dest.file) else {
             return;

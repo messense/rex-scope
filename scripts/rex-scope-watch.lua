@@ -10,6 +10,15 @@ local cwd = args.cwd
 
 local last_state = {}
 
+-- An agent that is already working must not look like one that starts now.
+if target_agent and target_agent ~= "" then
+  local ok, status = pcall(rex.block.call, "com.superlogical.terminal", "program_status", { block_id = target_agent })
+  local records = ok and type(status) == "table" and status.records or {}
+  for _, record in ipairs(records) do
+    last_state[target_agent] = record.state
+  end
+end
+
 local function run_scope_cmd(subargs)
   local cmd = { binary }
   for _, a in ipairs(subargs) do
@@ -56,7 +65,10 @@ rex.on("terminal.program_status_changed", function(ctx, ev)
   local prev = last_state[block_id]
   last_state[block_id] = state
 
-  if (state == "idle" or state == "done") and prev ~= state then
+  -- Coming back from "blocked" continues the same turn.
+  if state == "working" and prev ~= "working" and prev ~= "blocked" then
+    run_scope_cmd({ "agent", "turn" })
+  elseif (state == "idle" or state == "done") and prev ~= state then
     -- flush-queued honors each thread's auto_submit intent (Explain / Send Now auto-submits),
     -- refuses to clobber an unsent user draft in the input box, and uses atomic lock claiming.
     run_scope_cmd({ "agent", "flush-queued", "--block", block_id })

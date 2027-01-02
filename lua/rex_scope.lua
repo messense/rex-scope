@@ -148,17 +148,43 @@ local function list_session_blocks()
   return {}
 end
 
-local function find_rex_scope_block(cfg)
-  local target_label = cfg and cfg.label or "rex-scope"
-  for _, block in ipairs(list_session_blocks()) do
-    local label = block.label
-    if type(label) == "string" then
-      if label == target_label or label:sub(1, 8) == "Review: " or label:sub(1, 10) == "rex-scope " then
-        return block
-      end
+-- The checkout a block reviews, or nil when Scope is not running in it. Labels outlive the
+-- program, so they cannot tell.
+local function review_root(block)
+  if type(block.flavor) == "string" and not block.flavor:find("terminal", 1, true) then
+    return nil
+  end
+  local terminal, args = "com.superlogical.terminal", { block_id = block.block_id }
+  local ok, res = pcall(rex.block.call, terminal, "program_resume_records", args)
+  for _, record in ipairs(ok and type(res) == "table" and res.records or {}) do
+    if record.program == "rex-scope" and type(record.owner) == "table" and record.cwd then
+      return record.cwd
     end
   end
+  ok, res = pcall(rex.block.call, terminal, "process", args)
+  local program = ok and type(res) == "table" and res.foreground
+  if type(program) == "table" and program.name == "rex-scope" then
+    return program.cwd
+  end
   return nil
+end
+
+-- The review to act on: the focused one, or the one for the checkout in cwd. On a remote session
+-- cwd may be a directory inside the checkout, so the innermost review around it counts.
+local function find_review(ctx, cwd)
+  local remote = ctx and ctx.server ~= nil
+  local found, found_root
+  for _, block in ipairs(list_session_blocks()) do
+    local root = review_root(block)
+    if root and ctx and block.block_id == ctx.block_id then
+      return block
+    end
+    if root and cwd and (cwd == root or remote and cwd:sub(1, #root + 1) == root .. "/")
+      and (not found_root or #root > #found_root) then
+      found, found_root = block, root
+    end
+  end
+  return found
 end
 
 local function current_window_id(blocks, ctx)
@@ -372,22 +398,59 @@ local function resolve_local_repo_cwd(ctx, cfg, cwd)
   return lookup[chosen_id] or cwd, false
 end
 
-local function open_or_focus_target(ctx, cfg, cwd, file, symbol)
-  local existing = find_rex_scope_block(cfg)
-  local agent_block = ctx and ctx.block_id or nil
-  if existing and existing.block_id == agent_block then
-    agent_block = nil
+local function run_action(cmd)
+  local result = rex.exec(cmd)
+  if not result or not result.ok then
+    local reason = (result and result.stderr or ""):gsub("^Error: ", ""):gsub("%s+$", "")
+    error(reason:match("%S") and reason or "Update Rex Scope and focus a local review", 0)
   end
-  if existing and existing.block_id then
-    if not file and not symbol then
-      rex.session.focus_block({ block_id = existing.block_id })
-      return existing
+  return result.stdout:match("^%s*(.-)%s*$")
+end
+
+local function open_or_focus_target(ctx, cfg, cwd, file, symbol)
+  local existing = find_review(ctx, cwd)
+  local agent_block = ctx and ctx.block_id or nil
+  -- Scope takes actions over a Unix socket, so Windows starts the review again.
+  if existing and file and detect_os() == "windows" then
+    if existing.block_id == agent_block then
+      agent_block = nil
     end
     close_block(ctx, existing.block_id)
+  elseif existing then
+    if file then
+      -- The open review goes there itself, so nothing the reviewer was doing is lost.
+      local cmd = { cfg.binary, "action", "--block", existing.block_id, "open", "--file", file }
+      if symbol then
+        table.insert(cmd, "--symbol")
+        table.insert(cmd, symbol)
+      end
+      run_action(cmd)
+    end
+    rex.session.focus_block({ block_id = existing.block_id })
+    return existing
   end
   return launch_review_block(ctx, cfg, cfg.placement, cwd, agent_block, {
     file = file,
     symbol = symbol,
+  })
+end
+
+-- Lets Rex open a review again when it restores a session. The review itself remembers the file
+-- and line, so nothing that Scope was started with comes back.
+local function trust_resume()
+  if type(rex.set) ~= "function" or type(rex.match) ~= "table" then
+    return
+  end
+  local drop = { "drop", values = 1 }
+  rex.set("resume.trust.rex-scope", {
+    command = { "rex-scope", "view", "--review", rex.match.id },
+    flags = {
+      ["--cwd"] = drop,
+      ["--agent-block"] = drop,
+      ["--file"] = drop,
+      ["--symbol"] = drop,
+      ["--scope"] = drop,
+    },
   })
 end
 
@@ -400,6 +463,9 @@ function M.setup(opts)
     ratio = opts.ratio or 0.5,
     label = opts.label or "rex-scope",
   }
+  if opts.resume ~= false then
+    trust_resume()
+  end
 
   local function live_action(name, title, command, shortcut, keywords)
     rex.action({
@@ -415,12 +481,8 @@ function M.setup(opts)
         if ctx.server ~= nil then
           error("Use " .. shortcut .. " inside the remote Scope review", 0)
         end
-        local result = rex.exec({ cfg.binary, "action", "--block", ctx.block_id, command })
-        if not result or not result.ok then
-          local reason = (result and result.stderr or ""):gsub("^Error: ", ""):gsub("%s+$", "")
-          error(reason:match("%S") and reason or "Update Rex Scope and focus a local review", 0)
-        end
-        return { block_id = ctx.block_id, status = result.stdout:match("^%s*(.-)%s*$") }
+        local status = run_action({ cfg.binary, "action", "--block", ctx.block_id, command })
+        return { block_id = ctx.block_id, status = status }
       end,
     })
   end
@@ -442,28 +504,23 @@ function M.setup(opts)
     },
     run = function(ctx, args)
       args = args or {}
-      local existing = find_rex_scope_block(cfg)
       local has_target = (args.file and args.file ~= "") or (args.symbol and args.symbol ~= "")
       local has_placement = args.placement and args.placement ~= ""
 
-      if existing and existing.block_id and not has_target and not has_placement then
-        close_block(ctx, existing.block_id)
-        return { toggled = "closed", block_id = existing.block_id }
-      end
-
-      local cwd = detect_cwd(ctx)
-      local cancelled
-      cwd, cancelled = resolve_local_repo_cwd(ctx, cfg, cwd)
+      local cwd, cancelled = resolve_local_repo_cwd(ctx, cfg, detect_cwd(ctx))
       if cancelled then
         return { toggled = "cancelled" }
       end
-
+      local existing = find_review(ctx, cwd)
       local agent_block = ctx and ctx.block_id or nil
-      if existing and existing.block_id then
+      if existing then
+        close_block(ctx, existing.block_id)
+        if not has_target and not has_placement then
+          return { toggled = "closed", block_id = existing.block_id }
+        end
         if agent_block == existing.block_id then
           agent_block = nil
         end
-        close_block(ctx, existing.block_id)
       end
 
       -- Spawning inside the session's terminal block works for both local
@@ -675,9 +732,9 @@ function M.setup(opts)
       if cancelled then
         return nil
       end
-      local existing = find_rex_scope_block(cfg)
+      local existing = find_review(ctx, cwd)
       local agent_block = ctx and ctx.block_id or nil
-      if existing and existing.block_id then
+      if existing then
         if agent_block == existing.block_id then
           agent_block = nil
         end

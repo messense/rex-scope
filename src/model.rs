@@ -523,6 +523,9 @@ pub struct ReviewState {
     pub round: u32,
     #[serde(default)]
     pub snapshots: Vec<RoundSnapshot>,
+    /// The checkout when the agent last started to work, as in `RoundSnapshot::ref_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
     #[serde(default)]
     pub rex: RexLink,
     #[serde(default)]
@@ -556,6 +559,15 @@ impl ReviewState {
 
     pub fn latest_snapshot(&self) -> Option<&RoundSnapshot> {
         self.snapshots.last()
+    }
+
+    /// What `scope` compares against when it shows changes since a moment.
+    pub fn snapshot_ref(&self, scope: DiffScope) -> Option<&str> {
+        let sent = || self.latest_snapshot().map(|s| s.ref_id.as_str());
+        match scope {
+            DiffScope::LastTurn => self.turn.as_deref().or_else(sent),
+            _ => sent(),
+        }
     }
 
     pub fn active_ref(&self) -> Option<&str> {

@@ -16,6 +16,7 @@ mod history;
 mod inline_threads;
 mod markdown;
 mod repo_search;
+mod resume;
 mod review_nav;
 mod rounds;
 mod status;
@@ -45,6 +46,7 @@ use crate::symbols::{LOOSE_KIND, classify_file, extract_symbols};
 use crate::theme::{self, Theme};
 use crate::vcs::{self, BranchInfo, CommitInfo, RepoContext};
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
@@ -75,9 +77,11 @@ pub const NARROW_WIDTH_THRESHOLD: u16 = 96;
 pub const SPLIT_MIN_WIDTH: u16 = 100;
 /// Rows kept visible around the cursor while moving it with the keyboard.
 const SCROLL_MARGIN: usize = 3;
+/// Long enough for a remote terminal, whose late answer would read as key presses.
+const THEME_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const SUGGESTION_LABEL: &str = "Replace  ";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
     SymbolTree,
     SymbolDiff,
@@ -94,7 +98,7 @@ impl ViewMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DiffLayout {
     #[default]
     Unified,
@@ -231,7 +235,7 @@ pub enum Overlay {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComposerMode {
     NewThread {
         anchor: ThreadAnchor,
@@ -243,13 +247,13 @@ pub enum ComposerMode {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComposerField {
     Body,
     Suggestion,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposerState {
     editing: Option<ThreadId>,
     recovered_note: Option<String>,
@@ -1003,6 +1007,8 @@ pub struct LaunchOptions {
     pub symbol: Option<String>,
     pub agent_block: Option<String>,
     pub scope: Option<DiffScope>,
+    /// Return to where the reviewer left off.
+    pub resume: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1022,8 +1028,12 @@ pub struct App {
     aligned_blocks: highlight::AlignedBlocks,
     pub rex: Option<RexClient>,
     pub linked_agent_label: Option<String>,
+    /// The linked pane closed, or came back from a restart without its agent.
+    linked_agent_gone: bool,
     pub pending_paste_submit: Option<PendingPasteSubmit>,
     recoverable: Option<ComposerState>,
+    /// What `save_resume` wrote last.
+    resume: resume::Resume,
     goto_line: Option<TextInput>,
     diff_snapshots: Vec<tempfile::TempDir>,
     pub pending_editor_launch: Option<EditorLaunchRequest>,
@@ -1159,8 +1169,10 @@ impl App {
             aligned_blocks: Default::default(),
             rex,
             linked_agent_label: None,
+            linked_agent_gone: false,
             pending_paste_submit: None,
             recoverable: None,
+            resume: resume::Resume::default(),
             goto_line: None,
             diff_snapshots: Vec::new(),
             pending_editor_launch: None,
@@ -1246,6 +1258,7 @@ impl App {
         app.refresh_natural_rail_width();
         app.ensure_active_file_cached();
         app.refresh_linked_agent_label();
+        app.restore_resume(launch.resume);
         app
     }
 
@@ -1473,13 +1486,17 @@ impl App {
     pub fn refresh_linked_agent_label(&mut self) {
         let Some(agent_id) = self.state.rex.agent_block_id.clone() else {
             self.linked_agent_label = None;
+            self.linked_agent_gone = false;
             return;
         };
         if let Some(rex) = self.rex.as_ref()
             && let Ok(panes) = rex.list_agent_panes()
-            && let Some(pane) = panes.into_iter().find(|p| p.block_id == agent_id)
         {
-            self.linked_agent_label = Some(pane.display_name());
+            let pane = panes.into_iter().find(|p| p.block_id == agent_id);
+            self.linked_agent_gone = pane.is_none();
+            if let Some(pane) = pane {
+                self.linked_agent_label = Some(pane.display_name());
+            }
         }
     }
 
@@ -1494,6 +1511,9 @@ impl App {
     }
 
     pub fn linked_agent_display(&self) -> Option<String> {
+        if self.linked_agent_gone {
+            return None;
+        }
         if let Some(label) = self
             .linked_agent_label
             .as_deref()
@@ -1509,7 +1529,8 @@ impl App {
             .map(|id| format!("#{}", crate::rex::short_block_id(id)))
     }
 
-    pub fn refresh_theme(&mut self, probe_pty: bool) {
+    /// Asks the terminal for its colors. Call it only when no input is waiting to be read.
+    pub fn refresh_theme(&mut self) {
         if theme::no_color_requested() {
             self.theme = Theme::no_color();
             self.kitty.set_supported(false);
@@ -1520,12 +1541,10 @@ impl App {
         }
         let light_hint = theme::detect_colorfgbg_light();
 
-        if probe_pty {
-            let caps = theme::probe_pty_capabilities(Duration::from_millis(60));
+        if self.raw_mode_active {
+            let caps = theme::probe_pty_capabilities(THEME_PROBE_TIMEOUT);
             self.kitty.set_supported(caps.kitty_graphics);
-            if self.raw_mode_active {
-                KITTY_ACTIVE_FOR_PANIC.store(caps.kitty_graphics, Ordering::SeqCst);
-            }
+            KITTY_ACTIVE_FOR_PANIC.store(caps.kitty_graphics, Ordering::SeqCst);
             self.csi16t_cell_px = caps.csi16t_cell_px;
             self.refresh_cell_pixel_size();
 
@@ -4008,6 +4027,12 @@ impl App {
             .iter()
             .filter(|t| t.status == ThreadStatus::NeedsHuman)
             .count();
+        let replied = self
+            .state
+            .threads
+            .iter()
+            .filter(|t| t.status.is_waiting_on_human())
+            .count();
         let waiting_agent = self
             .state
             .threads
@@ -4026,18 +4051,21 @@ impl App {
             .filter(|t| t.status != ThreadStatus::Resolved)
             .count();
 
+        let agent = self.agent_name();
         let (state, kind, msg) = if needs_human > 0 {
             (
                 Osc7501State::Blocked,
                 Some(Osc7501BlockedKind::Question),
-                format!("{needs_human} thread(s) need human decision"),
+                format!("{agent} needs your decision on {}", render::plural(needs_human, "comment")),
             )
         } else if waiting_agent > 0 {
             (
                 Osc7501State::Working,
                 None,
-                format!("Waiting on agent ({waiting_agent} active thread(s))"),
+                format!("{agent} has {} to work on", render::plural(waiting_agent, "comment")),
             )
+        } else if replied > 0 {
+            (Osc7501State::Done, None, format!("{agent} replied, {replied} to check"))
         } else if total > 0 && reviewed == total && open_threads == 0 {
             (
                 Osc7501State::Done,
@@ -4045,11 +4073,8 @@ impl App {
                 format!("Review complete ({reviewed}/{total})"),
             )
         } else {
-            (
-                Osc7501State::Working,
-                None,
-                format!("Reviewing ({reviewed}/{total}, {open_threads} open thread(s))"),
-            )
+            // Nothing runs while the reviewer reads.
+            (Osc7501State::Idle, None, format!("{reviewed} of {total} reviewed"))
         };
 
         let title = self
@@ -4069,19 +4094,12 @@ impl App {
     }
 
     pub fn build_osc7577_argv(&self) -> Vec<String> {
-        let mut argv = vec![
+        vec![
             "rex-scope".to_string(),
             "view".to_string(),
             "--review".to_string(),
             self.state.id.as_str().to_string(),
-            "--cwd".to_string(),
-            self.state.repo_root.clone(),
-        ];
-        if let Some(file) = self.active_file() {
-            argv.push("--file".to_string());
-            argv.push(file.path.clone());
-        }
-        argv
+        ]
     }
 
     fn handle_paste(&mut self, text: String) {
@@ -5920,6 +5938,8 @@ impl App {
         }
         self.state.rex.agent_block_id = Some(pane.block_id.clone());
         self.linked_agent_label = Some(display.clone());
+        self.linked_agent_gone = false;
+        self.watch_agent();
         self.close_picker();
         self.show_status(format!(
             "Linked agent {} ({}).",
@@ -6986,10 +7006,7 @@ impl App {
     fn handle_composer_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
-                if let Some(comp) = self.composer.take()
-                    && (!comp.body.is_empty() || !comp.suggestion.is_empty())
-                {
-                    self.recoverable = Some(comp);
+                if self.keep_composer() {
                     self.show_status("Cancelled comment · U to recover".into());
                 }
             }
@@ -8556,6 +8573,7 @@ impl App {
             || disk.brief != self.state.brief
             || disk.round != self.state.round
             || disk.snapshots != self.state.snapshots
+            || disk.turn != self.state.turn
             || disk.rex.agent_block_id != self.state.rex.agent_block_id
             || disk.rex.viewer_block_id != self.state.rex.viewer_block_id
     }
@@ -8573,6 +8591,7 @@ impl App {
         self.state.brief = fresh_state.brief;
         self.state.round = fresh_state.round;
         self.state.snapshots = fresh_state.snapshots;
+        self.state.turn = fresh_state.turn;
         self.state.updated_at = fresh_state.updated_at;
         self.state.rex.agent_block_id = fresh_state.rex.agent_block_id;
         if fresh_state.rex.viewer_block_id.is_some() {
@@ -8610,7 +8629,7 @@ impl App {
         };
         // Snapshot-scoped diffs depend on `snapshots`; fall back to full reload when they change.
         if matches!(self.state.scope, DiffScope::LastTurn | DiffScope::Interdiff)
-            && fresh_state.snapshots != self.state.snapshots
+            && (fresh_state.snapshots != self.state.snapshots || fresh_state.turn != self.state.turn)
         {
             let prev_preview = self.preview.take();
             let prev_preview_lines = prev_preview
@@ -8710,7 +8729,7 @@ impl App {
         }
 
         if harvest_replies {
-            self.refresh_theme(false);
+            self.refresh_theme();
             self.refresh_linked_agent_label();
         }
 
@@ -9790,7 +9809,7 @@ impl Drop for TerminalSuspendGuard<'_> {
 struct LoopSyncState {
     last_osc7501: String,
     active_input_cursor: bool,
-    last_resume_file: Option<Option<String>>,
+    last_resume: Option<Vec<String>>,
     last_outer_title: String,
     last_tab_title: String,
     last_viewer_file: Option<String>,
@@ -9926,7 +9945,14 @@ pub fn run_tui(
     enable_raw_mode().context("failed to enable raw terminal mode")?;
     let panic_guard = TerminalPanicGuard::enter();
     app.raw_mode_active = true;
-    app.refresh_theme(true);
+    app.refresh_theme();
+    app.watch_agent();
+    let theme_rx = app
+        .rex
+        .as_ref()
+        .zip(app.review_block_id())
+        .map(|(rex, block)| watch::start_theme_watcher(rex.clone(), block.to_owned()));
+    let mut theme_changed = false;
     crate::kitty::warm_svg_fonts_async();
     app.enable_async_graphics();
 
@@ -9989,13 +10015,13 @@ pub fn run_tui(
                 if app.state.rex.viewer_block_id.is_some() {
                     app.auto_sync_viewer_if_linked();
                 }
-                sync.last_viewer_file = cur_file.clone();
+                sync.last_viewer_file = cur_file;
             }
 
-            if Some(&cur_file) != sync.last_resume_file.as_ref()
+            let argv = app.build_osc7577_argv();
+            if Some(&argv) != sync.last_resume.as_ref()
                 && let Some(ref token) = osc7577_token
             {
-                let argv = app.build_osc7577_argv();
                 if let Ok(seq) = encode_osc7577_resume(
                     std::process::id(),
                     unix_now(),
@@ -10005,7 +10031,7 @@ pub fn run_tui(
                 ) {
                     emit_raw_osc(&seq);
                 }
-                sync.last_resume_file = Some(cur_file);
+                sync.last_resume = Some(argv);
             }
 
             let active_input = app.has_active_text_input();
@@ -10049,6 +10075,14 @@ pub fn run_tui(
                     }
                 }
 
+                theme_changed |= theme_rx.as_ref().is_some_and(|rx| rx.try_iter().count() > 0);
+                // The colors come back through the same input that carries key presses.
+                if theme_changed && !event::poll(Duration::ZERO)? {
+                    theme_changed = false;
+                    app.refresh_theme();
+                    break;
+                }
+
                 if app.rounds.as_mut().is_some_and(rounds::Panel::poll) {
                     break;
                 }
@@ -10074,6 +10108,7 @@ pub fn run_tui(
                     timeout
                 };
                 if let Some(wait) = wait && !event::poll(wait)? {
+                    app.save_resume();
                     continue;
                 }
                 match event::read()? {
@@ -10089,6 +10124,7 @@ pub fn run_tui(
             }
 
             if let Some(path) = app.pending_checkout.take() {
+                app.save_resume();
                 let kitty_supported = app.kitty.is_supported();
                 let kitty_cell_px = app.kitty.cell_pixel_size();
                 let csi16t_cell_px = app.csi16t_cell_px;
@@ -10126,6 +10162,7 @@ pub fn run_tui(
         Ok(())
     })();
 
+    app.save_resume();
     app.raw_mode_active = false;
     drop(panic_guard);
     teardown_terminal(&mut terminal, Some(&app.kitty));
@@ -10156,7 +10193,7 @@ fn probe_standalone_theme() -> Theme {
         .and_then(|r| r.current_block.as_deref())
         .filter(|s| !s.trim().is_empty());
 
-    if let Some(mut pal) = theme::probe_pty_capabilities(Duration::from_millis(60)).palette {
+    if let Some(mut pal) = theme::probe_pty_capabilities(THEME_PROBE_TIMEOUT).palette {
         if let (Some(rex), Some(block_id)) = (rex.as_ref(), block_id)
             && let Ok(vt) = rex.query_terminal_palette(block_id)
         {

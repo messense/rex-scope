@@ -4056,7 +4056,7 @@ fn draw_scope_menu_overlay(
             ScopeMenuItem::Branch { base_label } => ("All Changes", format!("Branch vs {base_label}")),
             ScopeMenuItem::Uncommitted => ("Uncommitted changes", "Working tree vs HEAD".into()),
             ScopeMenuItem::LastCommit => ("Last Commit", "HEAD".into()),
-            ScopeMenuItem::LastTurn => ("Last Turn", "Since previous snapshot".into()),
+            ScopeMenuItem::LastTurn => ("Last Turn", "Since the agent last started".into()),
             ScopeMenuItem::Interdiff => ("Round Interdiff", "Since last dispatch".into()),
             ScopeMenuItem::PickBranch => ("Compare with Branch...", "B".into()),
             ScopeMenuItem::PickCommit => ("Pick Commit...", "C".into()),
@@ -4934,6 +4934,7 @@ mod tests {
             commit_ref: None,
             round: 1,
             snapshots: vec![],
+            turn: None,
             rex: RexLink {
                 agent_block_id: Some("blk-agent-3058c816".into()),
                 ..Default::default()
@@ -8949,6 +8950,92 @@ while True:
 
         app.handle_key(interrupt);
         assert!(app.should_quit);
+    }
+
+    fn press_key(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn write_comment(app: &mut App, text: &str) {
+        for ch in ":11".chars() {
+            press_key(app, KeyCode::Char(ch));
+        }
+        press_key(app, KeyCode::Enter);
+        press_key(app, KeyCode::Char('c'));
+        app.handle_paste(text.into());
+    }
+
+    fn reopen(app: &App, launch: LaunchOptions) -> App {
+        let store = app.store.clone().unwrap();
+        let state = store.load_by_id(app.state.id.as_str()).unwrap();
+        App::new(app.repo.clone(), store, state, app.diffs.clone(), None, 120, &launch)
+    }
+
+    #[test]
+    fn reopening_returns_to_the_line_and_the_unfinished_comment() {
+        let (_tmp, mut app) = sample_app(120);
+        write_comment(&mut app, "Check the empty token");
+        app.save_resume();
+
+        let back = reopen(&app, LaunchOptions { resume: true, ..Default::default() });
+        assert_eq!(back.current_diff_cursor_line(), Some(11));
+        assert_eq!(&*back.composer.as_ref().unwrap().body, "Check the empty token");
+
+        // A review opened somewhere else says where the comment went instead of moving there.
+        let mut other = reopen(&app, LaunchOptions::default());
+        assert!(other.composer.is_none());
+        assert!(render_to_string(&other, 120, 24).contains("U to recover"));
+        other.save_resume();
+        press_key(&mut other, KeyCode::Char('U'));
+        assert_eq!(&*other.composer.as_ref().unwrap().body, "Check the empty token");
+
+        // A cancelled comment stays recoverable, and does not open by itself.
+        press_key(&mut other, KeyCode::Esc);
+        other.save_resume();
+        let mut third = reopen(&app, LaunchOptions { resume: true, ..Default::default() });
+        assert!(third.composer.is_none() && third.status_message.is_none());
+        press_key(&mut third, KeyCode::Char('U'));
+        assert!(third.composer.is_some());
+
+        // Nothing comes back once the comment is saved.
+        press_key(&mut third, KeyCode::Enter);
+        third.save_resume();
+        let mut last = reopen(&app, LaunchOptions { resume: true, ..Default::default() });
+        press_key(&mut last, KeyCode::Char('U'));
+        assert!(last.composer.is_none());
+    }
+
+    #[test]
+    fn opening_a_file_from_rex_keeps_the_comment_being_written() {
+        let (_tmp, mut app) = sample_app(120);
+        write_comment(&mut app, "Check the empty token");
+        let file = app.diffs.last().unwrap().path.clone();
+        assert!(app.apply_action(crate::tui::actions::Action::Threads).is_err());
+        app.apply_action(crate::tui::actions::Action::Open { file: file.clone(), symbol: None }).unwrap();
+        assert_eq!(app.active_file().unwrap().path, file);
+        assert!(app.composer.is_none());
+        press_key(&mut app, KeyCode::Char('U'));
+        assert_eq!(&*app.composer.as_ref().unwrap().body, "Check the empty token");
+        assert_eq!(app.current_diff_cursor_line(), Some(11));
+    }
+
+    #[test]
+    fn rex_hears_whose_turn_it_is() {
+        let (_tmp, mut app) = sample_app(120);
+        let mut report = |status| {
+            app.state.threads[0].status = status;
+            let report = app.build_osc7501_report();
+            (report.state, report.msg.unwrap())
+        };
+        use crate::protocol::Osc7501State::{Blocked, Done, Idle, Working};
+        for (status, state, message) in [
+            (ThreadStatus::Sent, Working, "Agent has 1 comment to work on"),
+            (ThreadStatus::NeedsHuman, Blocked, "Agent needs your decision on 1 comment"),
+            (ThreadStatus::Addressed, Done, "Agent replied, 1 to check"),
+            (ThreadStatus::Resolved, Idle, "0 of 1 reviewed"),
+        ] {
+            assert_eq!(report(status), (state, message.to_string()));
+        }
     }
 
     #[test]

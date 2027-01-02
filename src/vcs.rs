@@ -739,7 +739,7 @@ pub(crate) fn load_view_diffs(
         repo,
         scope,
         state.active_ref(),
-        state.latest_snapshot().map(|s| s.ref_id.as_str()),
+        state.snapshot_ref(scope),
         previous,
         Some(state),
     )
@@ -985,7 +985,7 @@ pub(crate) fn diff_sources(
         _ => None,
     };
     let old_path = file.old_path.as_deref().unwrap_or(&file.path);
-    let snapshot = state.latest_snapshot().map(|s| s.ref_id.as_str());
+    let snapshot = state.snapshot_ref(state.scope);
     let (before, after) = match (repo.vcs, state.scope) {
         (VcsKind::Git, DiffScope::Commit | DiffScope::LastCommit) => {
             let rev = target.unwrap_or("HEAD");

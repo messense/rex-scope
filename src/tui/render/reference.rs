@@ -215,6 +215,7 @@ fn scenario_app(screen: &str, width: u16) -> (TempDir, App) {
         commit_ref: None,
         round: scenario["round"].as_u64().unwrap() as u32,
         snapshots: Vec::new(),
+        turn: None,
         rex: RexLink { agent_block_id: Some("blk-agent".into()), ..Default::default() },
         threads: if matches!(screen, "symbols" | "compose") { Vec::new() } else { threads.collect() },
         reviewed_hashes: Default::default(),

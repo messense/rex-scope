@@ -3,6 +3,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Span;
+use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthStr;
 
@@ -101,13 +102,20 @@ pub(super) enum Edit {
 }
 
 /// Editable text with a cursor, shared by every text field.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "String")]
 pub struct TextInput {
     text: String,
     /// Byte offset, always on a grapheme boundary.
     cursor: usize,
     /// Column to return to while moving up and down across shorter rows.
     goal: Option<usize>,
+}
+
+impl Serialize for TextInput {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        self.text.serialize(to)
+    }
 }
 
 impl std::ops::Deref for TextInput {
