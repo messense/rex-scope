@@ -1675,7 +1675,13 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
             file.path, sym.id, sym.start_line, sym.end_line
         ),
         (ViewMode::FullFileDiff, Some(file), _) => {
-            if app.transient_paths.contains(&file.path) {
+            if let Some(meta) = app.active_binary_image_meta() {
+                if meta.transient {
+                    format!(" Image · {} ({}) ", file.path, meta.format.label())
+                } else {
+                    format!(" Image Diff · {} ({}) ", file.path, meta.format.label())
+                }
+            } else if app.transient_paths.contains(&file.path) {
                 format!(" Repo File · {} (read-only) ", file.path)
             } else {
                 format!(
@@ -2427,6 +2433,11 @@ fn draw_diff_rows(
     focused: bool,
     frame_width: u16,
 ) {
+    if let Some(meta) = app.active_binary_image_meta() {
+        draw_binary_image_view(frame, area, app, &meta, focused);
+        return;
+    }
+
     // One screen on either side preserves centering and end-of-file backfill.
     let (first, rows) = if let Some(hunk) = app.whole_file_hunk() {
         let cursor = app.diff_cursor.min(hunk.lines.len());
@@ -2462,6 +2473,587 @@ fn draw_diff_rows(
         let cursor = app.diff_cursor.min(first + rows.len().saturating_sub(1));
         draw_diff_row_slice(frame, area, app, &rows, Some(cursor), focused, first);
     }
+}
+
+fn image_mode_pill_style(t: &Theme, active: bool) -> Style {
+    if active {
+        if t.source == crate::theme::ThemeSource::NoColor {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            with_opt_bg(
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                opt_bg(t.accent_soft_bg),
+            )
+        }
+    } else {
+        Style::default().fg(t.text_dim)
+    }
+}
+
+fn binary_image_status_label(meta: &super::BinaryImageMeta) -> &'static str {
+    use crate::model::FileStatus;
+    if meta.transient {
+        return "Asset";
+    }
+    match meta.status {
+        FileStatus::Added => "Added",
+        FileStatus::Untracked => "Untracked",
+        FileStatus::Deleted => "Deleted",
+        FileStatus::Renamed => "Renamed",
+        FileStatus::Modified => "Modified",
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ImageModePill {
+    rel_x: u16,
+    rel_y: u16,
+    width: u16,
+    mode: super::ImageDiffViewMode,
+}
+
+struct BinaryImageCard {
+    lines: Vec<Line<'static>>,
+    pills: Vec<ImageModePill>,
+}
+
+fn append_image_mode_pills(
+    spans: &mut Vec<Span<'static>>,
+    pills_out: &mut Vec<ImageModePill>,
+    t: &Theme,
+    active_mode: super::ImageDiffViewMode,
+    origin: (usize, u16),
+    compact: bool,
+    max_w: usize,
+) {
+    use super::ImageDiffViewMode;
+    let (mut col, rel_y) = origin;
+    let modes = [
+        ImageDiffViewMode::Compare,
+        ImageDiffViewMode::PixelDiff,
+        ImageDiffViewMode::After,
+        ImageDiffViewMode::Before,
+    ];
+    for (idx, mode) in modes.into_iter().enumerate() {
+        let sep = if idx == 0 { "" } else { " " };
+        let text = format!(
+            "[{}]",
+            if compact {
+                mode.short_label()
+            } else {
+                mode.label()
+            }
+        );
+        let needed = sep.len() + text.width();
+        if col + needed > max_w {
+            break;
+        }
+        if !sep.is_empty() {
+            spans.push(Span::raw(sep));
+            col += sep.len();
+        }
+        let pill_w = text.width() as u16;
+        pills_out.push(ImageModePill {
+            rel_x: col as u16,
+            rel_y,
+            width: pill_w,
+            mode,
+        });
+        spans.push(Span::styled(
+            text,
+            image_mode_pill_style(t, active_mode == mode),
+        ));
+        col += usize::from(pill_w);
+    }
+}
+
+fn indent_placeholder_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::raw(" "));
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
+        .collect()
+}
+
+fn build_binary_image_card(
+    app: &App,
+    meta: &super::BinaryImageMeta,
+    area: Rect,
+    avail_card_h: usize,
+) -> BinaryImageCard {
+    use super::ImageDiffViewMode;
+    use crate::kitty::{
+        format_byte_delta, format_byte_size, format_dimensions, format_pixel_count,
+    };
+
+    let t = &app.theme;
+    let total_w = usize::from(area.width);
+    let inner_w = total_w.saturating_sub(2).max(1);
+    let effective_mode = meta.effective_mode(app.image_diff_mode);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut pills: Vec<ImageModePill> = Vec::new();
+
+    // Header row: format badge + status + clickable mode pills when both versions exist.
+    let badge = format!(" {} · {}", meta.format.label(), binary_image_status_label(meta));
+    let badge_w = badge.width();
+    let mut header_spans = vec![Span::styled(
+        badge,
+        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+    )];
+    if meta.has_both() {
+        let full_pills_w = "  [Compare] [Pixel Diff] [After] [Before]".width();
+        if badge_w + full_pills_w <= total_w {
+            header_spans.push(Span::raw("  "));
+            append_image_mode_pills(
+                &mut header_spans,
+                &mut pills,
+                t,
+                effective_mode,
+                (badge_w + 2, 0),
+                false,
+                total_w,
+            );
+            lines.push(Line::from(header_spans));
+        } else {
+            lines.push(Line::from(header_spans));
+            let mut pill_spans = vec![Span::raw(" ")];
+            let compact = total_w < 44;
+            append_image_mode_pills(
+                &mut pill_spans,
+                &mut pills,
+                t,
+                effective_mode,
+                (1, 1),
+                compact,
+                total_w,
+            );
+            lines.push(Line::from(pill_spans));
+        }
+    } else {
+        lines.push(Line::from(header_spans));
+    }
+
+    // Metadata rows: Before / After pixel dimensions, human byte sizes, and signed delta.
+    let meta_style = Style::default().fg(t.text_dim);
+    match (meta.old_len, meta.new_len) {
+        (Some(old_len), Some(new_len)) => {
+            let before_str = format!(
+                "Before: {} · {}",
+                format_dimensions(meta.old_dims),
+                format_byte_size(old_len)
+            );
+            let after_str = format!(
+                "After: {} · {} ({})",
+                format_dimensions(meta.new_dims),
+                format_byte_size(new_len),
+                format_byte_delta(old_len, new_len)
+            );
+            let combined = format!("{before_str}  →  {after_str}");
+            if combined.width() <= inner_w {
+                lines.push(Line::from(Span::styled(format!(" {combined}"), meta_style)));
+            } else {
+                for line in wrap_display_text(&before_str, inner_w, inner_w) {
+                    lines.push(Line::from(Span::styled(format!(" {line}"), meta_style)));
+                }
+                for line in wrap_display_text(&after_str, inner_w, inner_w) {
+                    lines.push(Line::from(Span::styled(format!(" {line}"), meta_style)));
+                }
+            }
+        }
+        (None, Some(new_len)) => {
+            let after_str = format!(
+                "After: {} · {}",
+                format_dimensions(meta.new_dims),
+                format_byte_size(new_len)
+            );
+            for line in wrap_display_text(&after_str, inner_w, inner_w) {
+                lines.push(Line::from(Span::styled(format!(" {line}"), meta_style)));
+            }
+        }
+        (Some(old_len), None) => {
+            let before_str = format!(
+                "Before: {} · {}",
+                format_dimensions(meta.old_dims),
+                format_byte_size(old_len)
+            );
+            for line in wrap_display_text(&before_str, inner_w, inner_w) {
+                lines.push(Line::from(Span::styled(format!(" {line}"), meta_style)));
+            }
+        }
+        (None, None) => {}
+    }
+
+    let kitty_enabled = app.kitty.is_supported()
+        && cfg!(feature = "kitty-images")
+        && meta.load_error.is_none();
+    let header_len = lines.len();
+    let mut rendered_visual = false;
+    let mut visual_error: Option<String> = None;
+
+    if kitty_enabled && area.width >= 16 && avail_card_h >= header_len + 4 {
+        let img_budget_h = avail_card_h.saturating_sub(header_len + 1) as u16;
+        match effective_mode {
+            ImageDiffViewMode::Compare if meta.has_both() => {
+                if area.width >= 80 {
+                    let col_w = area.width.saturating_sub(4) / 2;
+                    let max_rows = img_budget_h.saturating_sub(1).clamp(1, 28);
+                    let before = app.prepare_active_image_side(false, col_w, max_rows);
+                    let after = app.prepare_active_image_side(true, col_w, max_rows);
+                    match (before, after) {
+                        (Ok(Some(bp)), Ok(Some(ap))) => {
+                            let left_cap = truncate_ellipsis(
+                                &format!("Before ({}×{})", bp.source_width, bp.source_height),
+                                usize::from(col_w),
+                            );
+                            let right_cap = truncate_ellipsis(
+                                &format!("After ({}×{})", ap.source_width, ap.source_height),
+                                usize::from(col_w),
+                            );
+                            let left_pad =
+                                " ".repeat(usize::from(col_w).saturating_sub(left_cap.width()));
+                            lines.push(Line::from(vec![
+                                Span::raw(" "),
+                                Span::styled(left_cap, Style::default().fg(t.deleted_fg)),
+                                Span::raw(left_pad),
+                                Span::styled(" │ ", Style::default().fg(t.border_inactive)),
+                                Span::styled(right_cap, Style::default().fg(t.added_fg)),
+                            ]));
+
+                            let before_rows = bp.placeholder_lines();
+                            let after_rows = ap.placeholder_lines();
+                            let row_count = before_rows.len().max(after_rows.len());
+                            for r in 0..row_count {
+                                let mut row_spans = Vec::with_capacity(5);
+                                row_spans.push(Span::raw(" "));
+                                if let Some(b_line) = before_rows.get(r) {
+                                    row_spans.extend(b_line.spans.iter().cloned());
+                                    let pad =
+                                        usize::from(col_w).saturating_sub(usize::from(bp.cols));
+                                    if pad > 0 {
+                                        row_spans.push(Span::raw(" ".repeat(pad)));
+                                    }
+                                } else {
+                                    row_spans.push(Span::raw(" ".repeat(usize::from(col_w))));
+                                }
+                                row_spans.push(Span::styled(
+                                    " │ ",
+                                    Style::default().fg(t.border_inactive),
+                                ));
+                                if let Some(a_line) = after_rows.get(r) {
+                                    row_spans.extend(a_line.spans.iter().cloned());
+                                }
+                                lines.push(Line::from(row_spans));
+                            }
+                            rendered_visual = true;
+                        }
+                        (Err(e), _) | (_, Err(e)) => visual_error = Some(e),
+                        _ => {}
+                    }
+                } else {
+                    let max_cols = area.width.saturating_sub(4).max(1);
+                    let per_img_rows = (img_budget_h.saturating_sub(3) / 2).clamp(1, 16);
+                    let before = app.prepare_active_image_side(false, max_cols, per_img_rows);
+                    let after = app.prepare_active_image_side(true, max_cols, per_img_rows);
+                    match (before, after) {
+                        (Ok(Some(bp)), Ok(Some(ap))) => {
+                            let b_cap = format!(
+                                " Before ({}×{})",
+                                bp.source_width, bp.source_height
+                            );
+                            lines.push(Line::from(Span::styled(
+                                truncate_ellipsis(&b_cap, total_w),
+                                Style::default().fg(t.deleted_fg),
+                            )));
+                            lines.extend(indent_placeholder_lines(bp.placeholder_lines()));
+                            if lines.len() + usize::from(ap.rows) + 3 <= avail_card_h {
+                                lines.push(Line::default());
+                            }
+                            let a_cap = format!(
+                                " After ({}×{})",
+                                ap.source_width, ap.source_height
+                            );
+                            lines.push(Line::from(Span::styled(
+                                truncate_ellipsis(&a_cap, total_w),
+                                Style::default().fg(t.added_fg),
+                            )));
+                            lines.extend(indent_placeholder_lines(ap.placeholder_lines()));
+                            rendered_visual = true;
+                        }
+                        (Err(e), _) | (_, Err(e)) => visual_error = Some(e),
+                        _ => {}
+                    }
+                }
+            }
+            ImageDiffViewMode::PixelDiff if meta.has_both() => {
+                let max_cols = area.width.saturating_sub(4).max(1);
+                let max_rows = img_budget_h.saturating_sub(1).clamp(1, 30);
+                match app.prepare_active_image_pixel_diff(max_cols, max_rows) {
+                    Ok(Some((placement, changed_px, total_px))) => {
+                        let pct = if total_px == 0 {
+                            0.0
+                        } else {
+                            (changed_px as f64 * 100.0) / (total_px as f64)
+                        };
+                        let badge_text = format!(
+                            "Pixel diff: {} / {} px changed ({pct:.2}%)",
+                            format_pixel_count(changed_px),
+                            format_pixel_count(total_px),
+                        );
+                        for line in wrap_display_text(&badge_text, inner_w, inner_w) {
+                            lines.push(Line::from(Span::styled(
+                                format!(" {line}"),
+                                Style::default().fg(t.changed_fg),
+                            )));
+                        }
+                        lines.extend(indent_placeholder_lines(placement.placeholder_lines()));
+                        rendered_visual = true;
+                    }
+                    Err(e) => visual_error = Some(e),
+                    Ok(None) => {}
+                }
+            }
+            ImageDiffViewMode::After | ImageDiffViewMode::Before | ImageDiffViewMode::Compare | ImageDiffViewMode::PixelDiff => {
+                let is_after = effective_mode != ImageDiffViewMode::Before;
+                let max_cols = area.width.saturating_sub(4).max(1);
+                let max_rows = img_budget_h.saturating_sub(1).clamp(1, 30);
+                match app.prepare_active_image_side(is_after, max_cols, max_rows) {
+                    Ok(Some(placement)) => {
+                        let label = if is_after { "After" } else { "Before" };
+                        let color = if is_after { t.added_fg } else { t.deleted_fg };
+                        lines.push(Line::from(Span::styled(
+                            truncate_ellipsis(
+                                &format!(
+                                    " {label} ({}×{})",
+                                    placement.source_width, placement.source_height
+                                ),
+                                total_w,
+                            ),
+                            Style::default().fg(color),
+                        )));
+                        lines.extend(indent_placeholder_lines(placement.placeholder_lines()));
+                        rendered_visual = true;
+                    }
+                    Err(e) => visual_error = Some(e),
+                    Ok(None) => {}
+                }
+            }
+        }
+    }
+
+    if rendered_visual {
+        let hint = if meta.has_both() {
+            "m cycle view · o Rex viewer · c/gf comment · Space reviewed"
+        } else {
+            "o Rex viewer · c/gf comment · Space reviewed"
+        };
+        if lines.len() < avail_card_h {
+            lines.push(Line::from(Span::styled(
+                format!(" {}", truncate_ellipsis(hint, inner_w)),
+                Style::default().fg(t.text_muted),
+            )));
+        }
+    } else {
+        if let Some(err) = meta.load_error.as_deref().or(visual_error.as_deref()) {
+            for line in wrap_display_text(
+                &format!("Image preview unavailable: {err}"),
+                inner_w,
+                inner_w,
+            ) {
+                lines.push(Line::from(Span::styled(
+                    format!(" {line}"),
+                    Style::default().fg(t.changed_fg),
+                )));
+            }
+        } else if meta.old_dims.is_none() && meta.new_dims.is_none() {
+            for line in wrap_display_text(
+                "Image preview unavailable (unreadable or corrupted image data).",
+                inner_w,
+                inner_w,
+            ) {
+                lines.push(Line::from(Span::styled(
+                    format!(" {line}"),
+                    Style::default().fg(t.changed_fg),
+                )));
+            }
+        }
+        let fallback_hint =
+            "Press o to open in Rex viewer · c/gf to comment · Space to mark reviewed";
+        for line in wrap_display_text(fallback_hint, inner_w, inner_w) {
+            lines.push(Line::from(Span::styled(
+                format!(" {line}"),
+                Style::default().fg(t.text_muted),
+            )));
+        }
+    }
+
+    BinaryImageCard { lines, pills }
+}
+
+fn draw_binary_image_view(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    meta: &super::BinaryImageMeta,
+    focused: bool,
+) {
+    let t = &app.theme;
+    let rows = app.diff_rows();
+    let cursor = app.diff_cursor.min(rows.len().saturating_sub(1));
+    let mut layout = InlineLayout::new(app, area);
+    let visible_height = layout.visible_rows();
+    let total_w = usize::from(area.width);
+
+    let thread_rows_est: usize = rows
+        .iter()
+        .skip(1)
+        .map(|r| diff_row_visual_height(r, total_w))
+        .sum();
+    let extra_reserve = thread_rows_est.min(visible_height / 3);
+    let avail_card_h = visible_height
+        .saturating_sub(extra_reserve)
+        .max(visible_height.min(8));
+
+    let BinaryImageCard {
+        lines: card_lines,
+        pills: mode_pills,
+    } = build_binary_image_card(app, meta, area, avail_card_h);
+
+    let mut row_heights: Vec<usize> = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        if idx == 0 {
+            row_heights.push(card_lines.len().max(1));
+        } else {
+            row_heights.push(diff_row_visual_height(row, total_w));
+        }
+    }
+    let mut notes = notes::Notes::prepare(app, &rows, 0, Some(cursor), area);
+    let scroll = notes.scroll(cursor, &mut row_heights, visible_height.max(1));
+    let active_thread_id = rows.get(cursor).and_then(DiffRow::thread_id);
+
+    let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
+    let mut screen_row: usize = 0;
+
+    for (idx, row) in rows.iter().enumerate().skip(scroll) {
+        if screen_row >= visible_height {
+            break;
+        }
+        let remaining_h = visible_height.saturating_sub(screen_row);
+        let row_y = area.y.saturating_add(screen_row as u16);
+        let row_rect = Rect::new(area.x, row_y, area.width, 1);
+        let selected = idx == cursor;
+        let item_h: usize;
+
+        if idx == 0 {
+            let mut visible_card = card_lines.clone();
+            visible_card.truncate(remaining_h.max(1));
+            item_h = visible_card.len().max(1);
+            if app.composer.is_none() {
+                let mut map = app.hit_map.borrow_mut();
+                for pill in &mode_pills {
+                    if usize::from(pill.rel_y) < item_h {
+                        map.push(
+                            Rect::new(
+                                area.x.saturating_add(pill.rel_x),
+                                row_y.saturating_add(pill.rel_y),
+                                pill.width,
+                                1,
+                            ),
+                            ClickTarget::SetImageDiffMode(pill.mode),
+                        );
+                    }
+                }
+            }
+            items.push(ListItem::new(Text::from(visible_card)));
+        } else {
+            match row {
+                DiffRow::ThreadHeader { thread_id } => {
+                    app.hit_map
+                        .borrow_mut()
+                        .push(row_rect, ClickTarget::DiffThreadRow { row_idx: idx });
+                    let show_hints = active_thread_id == Some(thread_id.as_str());
+                    let line = render_thread_header_line(
+                        app,
+                        thread_id,
+                        "  ",
+                        show_hints,
+                        area,
+                        row_y,
+                        true,
+                    );
+                    item_h = 1;
+                    items.push(
+                        ListItem::new(line).style(thread_row_selection_style(t, selected, focused)),
+                    );
+                }
+                DiffRow::ThreadBody { text, .. } => {
+                    let mut lines = render_thread_body_lines(t, text, "  ", total_w);
+                    lines.truncate(remaining_h.max(1));
+                    item_h = lines.len().max(1);
+                    app.hit_map.borrow_mut().push(
+                        Rect::new(area.x, row_y, area.width, item_h as u16),
+                        ClickTarget::DiffThreadRow { row_idx: idx },
+                    );
+                    items.push(
+                        ListItem::new(Text::from(lines))
+                            .style(thread_row_selection_style(t, selected, focused)),
+                    );
+                }
+                DiffRow::ThreadSuggestion { text, .. } => {
+                    let mut lines = render_thread_suggestion_lines(t, text, "  ", total_w);
+                    lines.truncate(remaining_h.max(1));
+                    item_h = lines.len().max(1);
+                    app.hit_map.borrow_mut().push(
+                        Rect::new(area.x, row_y, area.width, item_h as u16),
+                        ClickTarget::DiffThreadRow { row_idx: idx },
+                    );
+                    items.push(
+                        ListItem::new(Text::from(lines))
+                            .style(thread_row_selection_style(t, selected, focused)),
+                    );
+                }
+                DiffRow::ThreadReply {
+                    author,
+                    round,
+                    text,
+                    ..
+                } => {
+                    let mut lines =
+                        render_thread_reply_lines(t, *author, *round, text, "  ", total_w);
+                    lines.truncate(remaining_h.max(1));
+                    item_h = lines.len().max(1);
+                    app.hit_map.borrow_mut().push(
+                        Rect::new(area.x, row_y, area.width, item_h as u16),
+                        ClickTarget::DiffThreadRow { row_idx: idx },
+                    );
+                    items.push(
+                        ListItem::new(Text::from(lines))
+                            .style(thread_row_selection_style(t, selected, focused)),
+                    );
+                }
+                DiffRow::EmptyNotice(msg) => {
+                    let lines = render_empty_notice_lines(t, msg, total_w, remaining_h);
+                    item_h = lines.len().max(1);
+                    items.push(ListItem::new(Text::from(lines)));
+                }
+                _ => {
+                    item_h = 1;
+                }
+            }
+        }
+
+        screen_row += item_h;
+        notes.append(app, idx, area, &mut screen_row, &mut items);
+        if selected {
+            layout.place_after(items.len(), screen_row);
+        }
+    }
+
+    layout.draw(frame, app, items);
 }
 
 fn hunk_header(
@@ -4968,7 +5560,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
         ("Ctrl+F", "Find in file"),
         ("K PgUp/Dn", "Page through hover documentation"),
         ("Ctrl+G", "Search worktree"),
-        ("4  m", "All Files · Markdown preview"),
+        ("4  m", "All Files · Markdown / image view"),
         ("W  D", "Switch checkout · external diff"),
         ("C Space", "Pin range start · Enter to compare"),
         ("P", "Pull request · n/N comments · o browser"),
@@ -10628,6 +11220,455 @@ EOF\n",
         assert!(
             app.preview.is_none(),
             "state-only reload must close Markdown preview if file content changed"
+        );
+    }
+
+    fn init_isolated_git_repo(dir: &std::path::Path) {
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+    }
+
+    fn git_commit_all(dir: &std::path::Path, msg: &str) {
+        for args in [vec!["add", "."], vec!["commit", "-qm", msg]] {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    fn stub_png_header(w: u32, h: u32, extra_bytes: usize) -> Vec<u8> {
+        let mut data = Vec::with_capacity(24 + extra_bytes);
+        data.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&w.to_be_bytes());
+        data.extend_from_slice(&h.to_be_bytes());
+        data.resize(24 + extra_bytes, 0x42);
+        data
+    }
+
+    #[cfg(feature = "kitty-images")]
+    fn encode_test_png(w: u32, h: u32, base: [u8; 4], patch: Option<(u32, u32, [u8; 4])>) -> Vec<u8> {
+        let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba(base));
+        if let Some((pw, ph, color)) = patch {
+            for y in 0..ph.min(h) {
+                for x in 0..pw.min(w) {
+                    img.put_pixel(x, y, image::Rgba(color));
+                }
+            }
+        }
+        let mut cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .unwrap();
+        cur.into_inner()
+    }
+
+    #[cfg(feature = "kitty-images")]
+    #[test]
+    fn binary_png_diff_kitty_modes_wide_narrow_and_cached_redraw() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("src_keep.rs"), "pub fn keep() {}\n").unwrap();
+
+        let old_png = encode_test_png(160, 80, [20, 40, 180, 255], None);
+        let new_png = encode_test_png(160, 80, [20, 40, 180, 255], Some((40, 20, [240, 60, 60, 255])));
+        fs::write(root.join("assets/banner.png"), &old_png).unwrap();
+        git_commit_all(root, "initial");
+
+        fs::write(root.join("assets/banner.png"), &new_png).unwrap();
+        fs::write(root.join("src_keep.rs"), "pub fn keep() -> usize { 1 }\n").unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 120, &LaunchOptions::default());
+        app.kitty = crate::kitty::KittySession::new(
+            true,
+            crate::kitty::CellPixelSize::new(8, 16).unwrap(),
+        );
+
+        let png_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "assets/banner.png")
+            .expect("banner.png in diffs");
+        app.select_file_by_idx(png_idx);
+        app.focus = Focus::Main;
+
+        // 1. Wide (120x32) Compare mode renders side-by-side Before | After with U+10EEEE cells.
+        let wide = render_to_string(&app, 120, 32);
+        let wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
+        let uploads = wire.matches("\x1b_Ga=T,U=1,t=d,f=100,").count();
+        assert_eq!(uploads, 2, "expected Before and After uploads, got:\n{wire}");
+        assert!(wide.contains(crate::kitty::PLACEHOLDER_CHAR), "missing U+10EEEE:\n{wide}");
+        let side_by_side_cap = wide
+            .lines()
+            .any(|l| l.contains("Before (160×80)") && l.contains("│") && l.contains("After (160×80)"));
+        assert!(
+            side_by_side_cap,
+            "expected side-by-side Before │ After caption at 120x32:\n{wide}"
+        );
+        let side_by_side_img = wide.lines().any(|l| {
+            let Some((left, right)) = l.rsplit_once(" │ ") else {
+                return false;
+            };
+            left.contains(crate::kitty::PLACEHOLDER_CHAR)
+                && right.contains(crate::kitty::PLACEHOLDER_CHAR)
+        });
+        assert!(
+            side_by_side_img,
+            "expected U+10EEEE placeholders on both sides of divider at 120x32:\n{wide}"
+        );
+
+        // 2. Second cached redraw at identical geometry emits 0 wire bytes.
+        let _ = render_to_string(&app, 120, 32);
+        assert!(
+            app.kitty.take_pending_writes().is_empty(),
+            "cached redraw must transmit 0 new bytes"
+        );
+
+        // 3. Narrow iPad split (83x57) with Retina cell metrics stacks Before above After.
+        app.kitty
+            .set_cell_pixel_size(crate::kitty::CellPixelSize::new(16, 30).unwrap());
+        let _ = app.kitty.take_pending_writes();
+        app.on_resize(83);
+        let narrow = render_to_string(&app, 83, 57);
+        let before_line = narrow
+            .lines()
+            .position(|l| l.contains("Before (160×80)"))
+            .expect("stacked Before caption");
+        let after_line = narrow
+            .lines()
+            .position(|l| l.contains("After (160×80)"))
+            .expect("stacked After caption");
+        assert!(
+            before_line < after_line,
+            "expected Before stacked above After at 83x57:\n{narrow}"
+        );
+        assert!(narrow.contains(crate::kitty::PLACEHOLDER_CHAR));
+        let _ = app.kitty.take_pending_writes();
+
+        // 4. Cycle m through PixelDiff -> After -> Before -> Compare.
+        app.on_resize(120);
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.image_diff_mode, crate::tui::ImageDiffViewMode::PixelDiff);
+        let pdiff = render_to_string(&app, 120, 32);
+        assert!(
+            pdiff.contains("800 / 12,800 px changed (6.25%)"),
+            "expected exact changed-pixel percentage:\n{pdiff}"
+        );
+        assert!(pdiff.contains(crate::kitty::PLACEHOLDER_CHAR));
+        let pdiff_wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
+        assert!(pdiff_wire.contains("\x1b_Ga=T,U=1,t=d,f=100,"));
+        // Cached PixelDiff redraw transmits 0 bytes.
+        let _ = render_to_string(&app, 120, 32);
+        assert!(
+            app.kitty.take_pending_writes().is_empty(),
+            "cached PixelDiff redraw must transmit 0 new bytes"
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.image_diff_mode, crate::tui::ImageDiffViewMode::After);
+        let after_view = render_to_string(&app, 120, 32);
+        assert!(after_view.contains("After (160×80)"));
+        assert!(after_view.contains(crate::kitty::PLACEHOLDER_CHAR));
+        let _ = app.kitty.take_pending_writes();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.image_diff_mode, crate::tui::ImageDiffViewMode::Before);
+        let before_view = render_to_string(&app, 120, 32);
+        assert!(before_view.contains("Before (160×80)"));
+        assert!(before_view.contains(crate::kitty::PLACEHOLDER_CHAR));
+        let _ = app.kitty.take_pending_writes();
+
+        // Clicking [Pixel Diff] pill jumps directly back to PixelDiff.
+        let pill_rect = find_hit_rect(&app, |t| {
+            matches!(
+                t,
+                ClickTarget::SetImageDiffMode(crate::tui::ImageDiffViewMode::PixelDiff)
+            )
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pill_rect.x,
+            row: pill_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.image_diff_mode, crate::tui::ImageDiffViewMode::PixelDiff);
+    }
+
+    #[test]
+    fn binary_png_diff_non_kitty_no_color_and_corrupted_fallback_cards() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("assets/icon.png"), stub_png_header(320, 200, 100)).unwrap();
+        git_commit_all(root, "initial");
+
+        fs::write(root.join("assets/icon.png"), stub_png_header(640, 400, 3000)).unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 100, &LaunchOptions::default());
+        assert!(!app.kitty.is_supported());
+
+        // Non-Kitty fallback renders exact dimensions, byte delta, viewer hint, and 0 Kitty bytes.
+        let plain = render_to_string(&app, 100, 28);
+        assert!(app.kitty.take_pending_writes().is_empty());
+        assert!(!plain.contains(crate::kitty::PLACEHOLDER_CHAR));
+        assert!(plain.contains("PNG · Modified"), "{plain}");
+        assert!(plain.contains("320×200"), "{plain}");
+        assert!(plain.contains("640×400"), "{plain}");
+        assert!(plain.contains("+2.8 KiB"), "{plain}");
+        assert!(plain.contains("Press o to open in Rex viewer"), "{plain}");
+
+        // Narrow 40x10 renders cleanly without clipping/panicking.
+        app.on_resize(40);
+        let tiny = render_to_string(&app, 40, 10);
+        assert!(tiny.contains("PNG"), "{tiny}");
+        assert!(app.kitty.take_pending_writes().is_empty());
+
+        // NO_COLOR=1 emits zero Kitty bytes, zero RGB colors, and uses REVERSED on active pill.
+        app.on_resize(100);
+        app.theme = crate::theme::Theme::no_color();
+        app.kitty.set_supported(false);
+        let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(app.kitty.take_pending_writes().is_empty());
+        let buf = term.backend().buffer();
+        let mut saw_reversed = false;
+        for y in 0..28u16 {
+            for x in 0..100u16 {
+                let cell = &buf[(x, y)];
+                assert!(
+                    !matches!(cell.fg, Color::Rgb(..)) && !matches!(cell.bg, Color::Rgb(..)),
+                    "unexpected RGB color in NO_COLOR mode at ({x},{y}): {cell:?}"
+                );
+                if cell.modifier.contains(Modifier::REVERSED) {
+                    saw_reversed = true;
+                }
+            }
+        }
+        assert!(saw_reversed, "expected REVERSED modifier in NO_COLOR mode");
+
+        // Corrupted PNG with Kitty enabled falls back gracefully without panicking.
+        fs::write(root.join("assets/icon.png"), b"\x89PNG\r\n\x1a\ncorrupt-payload").unwrap();
+        app.kitty = crate::kitty::KittySession::new(
+            true,
+            crate::kitty::CellPixelSize::new(8, 16).unwrap(),
+        );
+        app.reload_all(false);
+        let corrupt = render_to_string(&app, 100, 28);
+        assert!(corrupt.contains("PNG · Modified"), "{corrupt}");
+        assert!(corrupt.contains("Press o to open in Rex viewer"), "{corrupt}");
+    }
+
+    #[test]
+    fn open_repo_png_asset_and_binary_image_threads_hit_rects() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("src_main.rs"), "fn main() {}\n").unwrap();
+        #[cfg(feature = "kitty-images")]
+        let logo_bytes = encode_test_png(120, 60, [10, 140, 90, 255], None);
+        #[cfg(not(feature = "kitty-images"))]
+        let logo_bytes = stub_png_header(120, 60, 64);
+        fs::write(root.join("assets/logo.png"), &logo_bytes).unwrap();
+        git_commit_all(root, "initial");
+
+        // Modify only src_main.rs so assets/logo.png is an unchanged repo asset.
+        fs::write(root.join("src_main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        assert!(!diffs.iter().any(|d| d.path == "assets/logo.png"));
+
+        let mut app = App::new(repo, store, state, diffs, None, 100, &LaunchOptions::default());
+        app.kitty = crate::kitty::KittySession::new(
+            true,
+            crate::kitty::CellPixelSize::new(8, 16).unwrap(),
+        );
+
+        // Open unchanged PNG via open_repo_file (used by All Files [4] and Ctrl+P).
+        app.open_repo_file("assets/logo.png", Some(1));
+        assert_eq!(app.active_file().unwrap().path, "assets/logo.png");
+        assert!(app.active_file().unwrap().binary);
+        assert!(
+            app.status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Opened repo image")),
+            "status: {:?}",
+            app.status_message
+        );
+
+        // Mark reviewed with Space.
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(app.is_file_reviewed(app.active_file().unwrap()));
+
+        // Create a file-level thread with `c` + text + Enter.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(app.composer.is_some());
+        for ch in "Check logo padding".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.composer.is_none());
+        assert_eq!(app.state.threads.len(), 1);
+        assert_eq!(app.state.threads[0].anchor.kind, crate::model::AnchorKind::File);
+        assert_eq!(app.state.threads[0].anchor.file, "assets/logo.png");
+
+        // Render and verify thread hit-rect Y matches the exact row displaying T1 in buffer.
+        let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let thread_rect = find_hit_rect(&app, |t| {
+            matches!(t, ClickTarget::DiffThreadRow { row_idx: 1 })
+        });
+        let buf = term.backend().buffer();
+        let mut row_text = String::new();
+        for x in 0..100u16 {
+            row_text.push_str(buf[(x, thread_rect.y)].symbol());
+        }
+        assert!(
+            row_text.contains("T1"),
+            "hit rect y={} did not match rendered T1 row; got: {row_text:?}",
+            thread_rect.y
+        );
+    }
+
+    #[test]
+    fn binary_image_evicts_slots_on_file_switch_and_suspend_teardown() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("src_a.rs"), "fn a() {}\n").unwrap();
+        #[cfg(feature = "kitty-images")]
+        let img_bytes = encode_test_png(64, 64, [80, 120, 200, 255], None);
+        #[cfg(not(feature = "kitty-images"))]
+        let img_bytes = stub_png_header(64, 64, 32);
+        fs::write(root.join("assets/pic.png"), &img_bytes).unwrap();
+        git_commit_all(root, "initial");
+
+        fs::write(root.join("src_a.rs"), "fn a() -> i32 { 2 }\n").unwrap();
+        #[cfg(feature = "kitty-images")]
+        let img_bytes_v2 = encode_test_png(64, 64, [200, 80, 80, 255], None);
+        #[cfg(not(feature = "kitty-images"))]
+        let img_bytes_v2 = stub_png_header(64, 64, 48);
+        fs::write(root.join("assets/pic.png"), &img_bytes_v2).unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 120, &LaunchOptions::default());
+        app.kitty = crate::kitty::KittySession::new(
+            true,
+            crate::kitty::CellPixelSize::new(8, 16).unwrap(),
+        );
+
+        let png_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "assets/pic.png")
+            .unwrap();
+        let rs_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "src_a.rs")
+            .unwrap();
+        app.select_file_by_idx(png_idx);
+
+        // Stage a Kitty image slot directly or via render so both feature matrices test eviction.
+        let _ = render_to_string(&app, 120, 32);
+        #[cfg(not(feature = "kitty-images"))]
+        {
+            app.kitty
+                .prepare_image(&stub_png_header(16, 16, 0), 10, 10)
+                .unwrap();
+        }
+        assert!(app.kitty.cached_slot_count() > 0);
+        let _ = app.kitty.take_pending_writes();
+
+        // Switching away from the image file queues a=d,d=a,q=2 and clears cached slots.
+        app.select_file_by_idx(rs_idx);
+        assert_eq!(app.kitty.cached_slot_count(), 0);
+        let switch_wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
+        assert!(
+            switch_wire.contains("\x1b_Ga=d,d=a,q=2;\x1b\\"),
+            "expected Kitty delete-all on file switch, got: {switch_wire:?}"
+        );
+
+        // Suspend/teardown emits a=d,d=a,q=2 strictly before LeaveAlternateScreen (\x1b[?1049l).
+        app.select_file_by_idx(png_idx);
+        let _ = render_to_string(&app, 120, 32);
+        #[cfg(not(feature = "kitty-images"))]
+        {
+            app.kitty
+                .prepare_image(&stub_png_header(16, 16, 0), 10, 10)
+                .unwrap();
+        }
+        let _ = app.kitty.take_pending_writes();
+
+        let mut teardown_wire = Vec::new();
+        crate::tui::leave_alt_terminal_with_kitty(&mut teardown_wire, Some(&app.kitty)).unwrap();
+        let teardown_str = String::from_utf8_lossy(&teardown_wire);
+        let kitty_pos = teardown_str
+            .find("\x1b_Ga=d,d=a,q=2;\x1b\\")
+            .expect("missing Kitty clear in teardown");
+        let alt_pos = teardown_str
+            .find("\x1b[?1049l")
+            .expect("missing LeaveAlternateScreen in teardown");
+        assert!(
+            kitty_pos < alt_pos,
+            "Kitty delete must precede LeaveAlternateScreen: {teardown_str:?}"
         );
     }
 }

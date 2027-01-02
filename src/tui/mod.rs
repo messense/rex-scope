@@ -464,9 +464,126 @@ impl SplitRow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageDiffViewMode {
+    Compare,
+    PixelDiff,
+    After,
+    Before,
+}
+
+impl ImageDiffViewMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compare => "Compare",
+            Self::PixelDiff => "Pixel Diff",
+            Self::After => "After",
+            Self::Before => "Before",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Compare => "Cmp",
+            Self::PixelDiff => "Diff",
+            Self::After => "After",
+            Self::Before => "Before",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Compare => Self::PixelDiff,
+            Self::PixelDiff => Self::After,
+            Self::After => Self::Before,
+            Self::Before => Self::Compare,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BinaryImageMeta {
+    pub(crate) format: crate::kitty::ImageFormat,
+    pub(crate) status: FileStatus,
+    pub(crate) transient: bool,
+    pub(crate) old_len: Option<usize>,
+    pub(crate) new_len: Option<usize>,
+    pub(crate) old_dims: Option<(u32, u32)>,
+    pub(crate) new_dims: Option<(u32, u32)>,
+    pub(crate) load_error: Option<String>,
+}
+
+impl BinaryImageMeta {
+    pub(crate) const fn has_both(&self) -> bool {
+        self.old_len.is_some() && self.new_len.is_some()
+    }
+
+    pub(crate) const fn effective_mode(&self, preferred: ImageDiffViewMode) -> ImageDiffViewMode {
+        if self.has_both() {
+            preferred
+        } else if self.new_len.is_some() {
+            ImageDiffViewMode::After
+        } else if self.old_len.is_some() {
+            ImageDiffViewMode::Before
+        } else {
+            ImageDiffViewMode::After
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinaryImageCacheKey {
+    scope: DiffScope,
+    active_ref: Option<String>,
+    path: String,
+    status: FileStatus,
+    file_sha: String,
+    transient: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedPixelDiff {
+    target_max_px: (u32, u32),
+    result: std::result::Result<crate::kitty::PixelDiffSummary, String>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveBinaryImage {
+    format: crate::kitty::ImageFormat,
+    status: FileStatus,
+    transient: bool,
+    old_bytes: Option<Vec<u8>>,
+    new_bytes: Option<Vec<u8>>,
+    old_dims: Option<(u32, u32)>,
+    new_dims: Option<(u32, u32)>,
+    load_error: Option<String>,
+    pixel_diff: Option<CachedPixelDiff>,
+}
+
+impl ActiveBinaryImage {
+    fn meta(&self) -> BinaryImageMeta {
+        BinaryImageMeta {
+            format: self.format,
+            status: self.status,
+            transient: self.transient,
+            old_len: self.old_bytes.as_ref().map(Vec::len),
+            new_len: self.new_bytes.as_ref().map(Vec::len),
+            old_dims: self.old_dims,
+            new_dims: self.new_dims,
+            load_error: self.load_error.clone(),
+        }
+    }
+}
+
+struct BinaryImageCacheEntry {
+    key: BinaryImageCacheKey,
+    image: Option<ActiveBinaryImage>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickTarget {
     SetView(ViewMode),
+    SetImageDiffMode(ImageDiffViewMode),
     ToggleUnchangedSymbols,
     ToggleDiffLayout,
     OpenScopeMenu,
@@ -667,6 +784,10 @@ pub struct App {
     diff_snapshots: Vec<tempfile::TempDir>,
     pub pending_editor_launch: Option<EditorLaunchRequest>,
     pub theme: Theme,
+    pub kitty: crate::kitty::KittySession,
+    csi16t_cell_px: Option<crate::kitty::CellPixelSize>,
+    pub image_diff_mode: ImageDiffViewMode,
+    active_image_cache: RefCell<Option<BinaryImageCacheEntry>>,
     pub raw_mode_active: bool,
     pub lsp: LspManager,
     pr: pr::Panel,
@@ -790,6 +911,10 @@ impl App {
             diff_snapshots: Vec::new(),
             pending_editor_launch: None,
             theme: Theme::ansi_fallback(),
+            kitty: crate::kitty::KittySession::disabled(),
+            csi16t_cell_px: None,
+            image_diff_mode: ImageDiffViewMode::Compare,
+            active_image_cache: RefCell::new(None),
             raw_mode_active: false,
             lsp: LspManager::new(),
             pr: pr::Panel::default(),
@@ -1067,23 +1192,37 @@ impl App {
     pub fn refresh_theme(&mut self, probe_pty: bool) {
         if theme::no_color_requested() {
             self.theme = Theme::no_color();
+            self.kitty.set_supported(false);
+            if self.raw_mode_active {
+                KITTY_ACTIVE_FOR_PANIC.store(false, Ordering::SeqCst);
+            }
             return;
         }
         let light_hint = theme::detect_colorfgbg_light();
 
-        if probe_pty && let Some(mut pal) = theme::probe_pty_palette(Duration::from_millis(60)) {
-            if let (Some(rex), Some(block_id)) = (self.rex.as_ref(), self.review_block_id())
-                && let Ok(vt) = rex.query_terminal_palette(block_id)
-            {
-                let rex_pal = theme::parse_osc_palette_stream(&vt);
-                for (slot, candidate) in pal.ansi.iter_mut().zip(rex_pal.ansi.iter()) {
-                    if slot.is_none() {
-                        *slot = *candidate;
+        if probe_pty {
+            let caps = theme::probe_pty_capabilities(Duration::from_millis(60));
+            self.kitty.set_supported(caps.kitty_graphics);
+            if self.raw_mode_active {
+                KITTY_ACTIVE_FOR_PANIC.store(caps.kitty_graphics, Ordering::SeqCst);
+            }
+            self.csi16t_cell_px = caps.csi16t_cell_px;
+            self.refresh_cell_pixel_size();
+
+            if let Some(mut pal) = caps.palette {
+                if let (Some(rex), Some(block_id)) = (self.rex.as_ref(), self.review_block_id())
+                    && let Ok(vt) = rex.query_terminal_palette(block_id)
+                {
+                    let rex_pal = theme::parse_osc_palette_stream(&vt);
+                    for (slot, candidate) in pal.ansi.iter_mut().zip(rex_pal.ansi.iter()) {
+                        if slot.is_none() {
+                            *slot = *candidate;
+                        }
                     }
                 }
+                self.theme = Theme::from_palette_with_hint(pal, light_hint);
+                return;
             }
-            self.theme = Theme::from_palette_with_hint(pal, light_hint);
-            return;
         }
 
         if let (Some(rex), Some(block_id)) = (self.rex.as_ref(), self.review_block_id())
@@ -1099,6 +1238,234 @@ impl App {
         {
             self.theme = Theme::ansi_fallback_with_light(light_hint.unwrap_or(false));
         }
+    }
+
+    fn refresh_cell_pixel_size(&mut self) {
+        let tioc = crossterm::terminal::window_size()
+            .ok()
+            .map(|w| (w.columns, w.rows, w.width, w.height));
+        let has_tioc_px = tioc
+            .and_then(|(c, r, x, y)| crate::kitty::CellPixelSize::from_winsize(c, r, x, y))
+            .is_some();
+        let rex_px = if !has_tioc_px && self.csi16t_cell_px.is_none() {
+            if let (Some(rex), Some(block_id)) = (self.rex.as_ref(), self.review_block_id()) {
+                rex.query_block_size(block_id).ok().flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let px = crate::kitty::resolve_cell_pixel_size(tioc, self.csi16t_cell_px, rex_px);
+        self.kitty.set_cell_pixel_size(px);
+    }
+
+    fn active_binary_cache_key(&self) -> Option<(&FileDiff, BinaryImageCacheKey)> {
+        let file = self.active_file()?;
+        if !file.binary {
+            return None;
+        }
+        let key = BinaryImageCacheKey {
+            scope: self.state.scope,
+            active_ref: self.state.active_ref().map(str::to_owned),
+            path: file.path.clone(),
+            status: file.status,
+            file_sha: file.file_sha.clone(),
+            transient: self.transient_paths.contains(&file.path),
+        };
+        Some((file, key))
+    }
+
+    fn ensure_active_image_loaded(&self) -> bool {
+        let Some((file, key)) = self.active_binary_cache_key() else {
+            return false;
+        };
+        if let Some(entry) = self.active_image_cache.borrow().as_ref()
+            && entry.key == key
+        {
+            return entry.image.is_some();
+        }
+
+        let (old_bytes, new_bytes, load_error) = if key.transient {
+            match vcs::read_review_file_bytes(&self.repo, &self.state, &file.path)
+                .or_else(|_| vcs::read_working_file_bytes(&self.repo, &file.path))
+            {
+                Ok(bytes) => (None, (!bytes.is_empty()).then_some(bytes), None),
+                Err(err) => (None, None, Some(err.to_string())),
+            }
+        } else {
+            match vcs::diff_sources(&self.repo, &self.state, file) {
+                Ok((old, new_opt)) => {
+                    let old_bytes = (!old.is_empty()).then_some(old);
+                    let (new_bytes, err) = match new_opt {
+                        Some(bytes) => ((!bytes.is_empty()).then_some(bytes), None),
+                        None => match vcs::read_working_file_bytes(&self.repo, &file.path) {
+                            Ok(bytes) => ((!bytes.is_empty()).then_some(bytes), None),
+                            Err(err) => (None, Some(err.to_string())),
+                        },
+                    };
+                    (old_bytes, new_bytes, err)
+                }
+                Err(err) => {
+                    let worktree = (file.status != FileStatus::Deleted)
+                        .then(|| vcs::read_working_file_bytes(&self.repo, &file.path).ok())
+                        .flatten()
+                        .filter(|b| !b.is_empty());
+                    (None, worktree, Some(err.to_string()))
+                }
+            }
+        };
+
+        let format = new_bytes
+            .as_deref()
+            .and_then(|b| crate::kitty::detect_image_format(&file.path, b))
+            .or_else(|| {
+                old_bytes
+                    .as_deref()
+                    .and_then(|b| crate::kitty::detect_image_format(&file.path, b))
+            })
+            .or_else(|| crate::kitty::ImageFormat::from_extension(&file.path));
+
+        let image = format.filter(|f| f.is_raster()).map(|format| {
+            let old_dims = old_bytes
+                .as_deref()
+                .and_then(crate::kitty::probe_image_dimensions);
+            let new_dims = new_bytes
+                .as_deref()
+                .and_then(crate::kitty::probe_image_dimensions);
+            ActiveBinaryImage {
+                format,
+                status: file.status,
+                transient: key.transient,
+                old_bytes,
+                new_bytes,
+                old_dims,
+                new_dims,
+                load_error,
+                pixel_diff: None,
+            }
+        });
+
+        let has_image = image.is_some();
+        *self.active_image_cache.borrow_mut() = Some(BinaryImageCacheEntry { key, image });
+        has_image
+    }
+
+    pub(crate) fn active_binary_image_meta(&self) -> Option<BinaryImageMeta> {
+        if !self.ensure_active_image_loaded() {
+            return None;
+        }
+        self.active_image_cache
+            .borrow()
+            .as_ref()
+            .and_then(|entry| entry.image.as_ref().map(ActiveBinaryImage::meta))
+    }
+
+    pub(crate) fn prepare_active_image_side(
+        &self,
+        after: bool,
+        max_cols: u16,
+        max_rows: u16,
+    ) -> std::result::Result<Option<crate::kitty::PreparedPlacement>, String> {
+        if !self.ensure_active_image_loaded() {
+            return Ok(None);
+        }
+        let guard = self.active_image_cache.borrow();
+        let Some(img) = guard.as_ref().and_then(|e| e.image.as_ref()) else {
+            return Ok(None);
+        };
+        let bytes = if after {
+            img.new_bytes.as_deref()
+        } else {
+            img.old_bytes.as_deref()
+        };
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        self.kitty
+            .prepare_image(bytes, max_cols, max_rows)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn prepare_active_image_pixel_diff(
+        &self,
+        max_cols: u16,
+        max_rows: u16,
+    ) -> std::result::Result<Option<(crate::kitty::PreparedPlacement, u64, u64)>, String> {
+        if !self.ensure_active_image_loaded() {
+            return Ok(None);
+        }
+        let cell_px = self.kitty.cell_pixel_size();
+        let target_max_px = (
+            u32::from(max_cols.max(1)) * u32::from(cell_px.width_px.max(1)),
+            u32::from(max_rows.max(1)) * u32::from(cell_px.height_px.max(1)),
+        );
+
+        let mut guard = self.active_image_cache.borrow_mut();
+        let Some(img) = guard.as_mut().and_then(|e| e.image.as_mut()) else {
+            return Ok(None);
+        };
+        let (Some(old_bytes), Some(new_bytes)) =
+            (img.old_bytes.as_deref(), img.new_bytes.as_deref())
+        else {
+            return Ok(None);
+        };
+
+        let needs_compute = img
+            .pixel_diff
+            .as_ref()
+            .is_none_or(|c| c.target_max_px != target_max_px);
+        if needs_compute {
+            let result = crate::kitty::build_pixel_diff_png(old_bytes, new_bytes, target_max_px)
+                .map_err(|e| e.to_string());
+            img.pixel_diff = Some(CachedPixelDiff {
+                target_max_px,
+                result,
+            });
+        }
+
+        let summary = match img.pixel_diff.as_ref().expect("just computed").result.as_ref() {
+            Ok(summary) => summary,
+            Err(err) => return Err(err.clone()),
+        };
+
+        let (cols, rows) =
+            crate::kitty::fit_image_cells(summary.width, summary.height, max_cols, max_rows, cell_px);
+        let Some(placement) = self.kitty.prepare_preencoded_png(
+            &summary.png_bytes,
+            summary.width,
+            summary.height,
+            cols,
+            rows,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some((placement, summary.changed_pixels, summary.total_pixels)))
+    }
+
+    pub fn set_image_diff_mode(&mut self, mode: ImageDiffViewMode) {
+        if let Some(meta) = self.active_binary_image_meta() {
+            if meta.has_both() {
+                self.image_diff_mode = mode;
+            } else {
+                self.image_diff_mode = meta.effective_mode(mode);
+            }
+        }
+    }
+
+    pub fn cycle_image_diff_mode(&mut self) -> bool {
+        let Some(meta) = self.active_binary_image_meta() else {
+            return false;
+        };
+        if meta.has_both() {
+            self.image_diff_mode = self.image_diff_mode.next();
+        } else {
+            self.show_status(
+                "Single image version; Compare and Pixel Diff require both Before and After."
+                    .into(),
+            );
+        }
+        true
     }
 
     fn outer_scope_descriptor(&self) -> String {
@@ -1373,6 +1740,9 @@ impl App {
             self.clear_selection();
         }
         self.last_width = width;
+        if self.raw_mode_active {
+            self.refresh_cell_pixel_size();
+        }
         if self.wraps_code() { self.code_offset = 0; }
         if let Some(line) = line {
             self.position_diff_cursor_at_line(line);
@@ -2646,6 +3016,14 @@ impl App {
             return;
         }
 
+        if self.preview.is_none()
+            && key.code == KeyCode::Char('m')
+            && key.modifiers.is_empty()
+            && self.cycle_image_diff_mode()
+        {
+            return;
+        }
+
         if self.markdown_key(key) {
             return;
         }
@@ -3521,6 +3899,7 @@ impl App {
             | ClickTarget::QuickSearchToggleChangedOnly
             | ClickTarget::AgentPickerFlushQueued => {}
             ClickTarget::AgentNote(id) => self.focus_note(&id),
+            ClickTarget::SetImageDiffMode(mode) => self.set_image_diff_mode(mode),
             ClickTarget::JumpBack => {
                 self.jump_back();
             }
@@ -4033,7 +4412,9 @@ impl App {
             }
             self.select_file_by_idx(idx);
             self.sync_rail_to_active_file();
-            if let Some(ln) = target_line {
+            if let Some(ln) = target_line
+                && !self.diffs[idx].binary
+            {
                 self.open_in_full_file_at(ln);
             } else {
                 self.focus = Focus::Main;
@@ -4041,8 +4422,10 @@ impl App {
             return;
         }
 
-        let content = match vcs::read_working_file(&self.repo, rel_path) {
-            Ok(c) => c,
+        let bytes = match vcs::read_review_file_bytes(&self.repo, &self.state, rel_path)
+            .or_else(|_| vcs::read_working_file_bytes(&self.repo, rel_path))
+        {
+            Ok(b) => b,
             Err(e) => {
                 self.show_status(format!("Cannot open `{rel_path}`: {e}"));
                 return;
@@ -4050,12 +4433,38 @@ impl App {
         };
 
         let (importance, _muted) = classify_file(rel_path);
-        let mut hasher = Sha256::new();
-        hasher.update(content.as_bytes());
-        let file_sha = hex::encode(hasher.finalize());
+        let file_sha = hex::encode(Sha256::digest(&bytes));
+        let raster_fmt = crate::kitty::detect_image_format(rel_path, &bytes)
+            .filter(|fmt| fmt.is_raster());
+
+        if raster_fmt.is_some() || bytes.contains(&0) {
+            self.insert_transient_binary_file(rel_path, importance, file_sha, bytes, raster_fmt);
+            return;
+        }
+
+        let content = match String::from_utf8(bytes) {
+            Ok(c) => c,
+            Err(err) => {
+                self.insert_transient_binary_file(
+                    rel_path,
+                    importance,
+                    file_sha,
+                    err.into_bytes(),
+                    None,
+                );
+                return;
+            }
+        };
+
         let symbols = extract_symbols(rel_path, &content, &[]);
         let lines: Vec<String> = content.lines().map(str::to_string).collect();
         let highlights = FileHighlights::build(rel_path, &content);
+
+        if self.kitty.cached_slot_count() > 0 {
+            self.kitty.evict_all();
+        }
+        self.active_image_cache.borrow_mut().take();
+        self.image_diff_mode = ImageDiffViewMode::Compare;
 
         self.file_lines_cache.insert(rel_path.to_string(), lines);
         self.file_highlights_cache
@@ -4089,6 +4498,76 @@ impl App {
             self.focus = Focus::Main;
         }
         self.show_status(format!("Opened repo file `{rel_path}` (read-only view)."));
+    }
+
+    fn insert_transient_binary_file(
+        &mut self,
+        rel_path: &str,
+        importance: crate::model::FileImportance,
+        file_sha: String,
+        bytes: Vec<u8>,
+        raster_fmt: Option<crate::kitty::ImageFormat>,
+    ) {
+        if self.kitty.cached_slot_count() > 0 {
+            self.kitty.evict_all();
+        }
+        self.active_image_cache.borrow_mut().take();
+        self.image_diff_mode = ImageDiffViewMode::Compare;
+        self.transient_paths.insert(rel_path.to_string());
+
+        let new_idx = self.diffs.len();
+        self.diffs.push(FileDiff {
+            path: rel_path.to_string(),
+            old_path: None,
+            status: FileStatus::Modified,
+            importance,
+            muted: false,
+            binary: true,
+            added: 0,
+            deleted: 0,
+            file_sha: file_sha.clone(),
+            hunks: Vec::new(),
+            symbols: Vec::new(),
+        });
+
+        let key = BinaryImageCacheKey {
+            scope: self.state.scope,
+            active_ref: self.state.active_ref().map(str::to_owned),
+            path: rel_path.to_string(),
+            status: FileStatus::Modified,
+            file_sha,
+            transient: true,
+        };
+        let image = raster_fmt.map(|format| {
+            let new_bytes = (!bytes.is_empty()).then_some(bytes);
+            let new_dims = new_bytes
+                .as_deref()
+                .and_then(crate::kitty::probe_image_dimensions);
+            ActiveBinaryImage {
+                format,
+                status: FileStatus::Modified,
+                transient: true,
+                old_bytes: None,
+                new_bytes,
+                old_dims: None,
+                new_dims,
+                load_error: None,
+                pixel_diff: None,
+            }
+        });
+        *self.active_image_cache.borrow_mut() = Some(BinaryImageCacheEntry { key, image });
+
+        self.active_file_idx = new_idx;
+        self.sync_rail_to_active_file();
+        self.view_mode = ViewMode::FullFileDiff;
+        self.diff_cursor = 0;
+        self.focus = Focus::Main;
+        let kind = if raster_fmt.is_some() {
+            "repo image"
+        } else {
+            "binary file"
+        };
+        self.show_status(format!("Opened {kind} `{rel_path}` (read-only view)."));
     }
 
     fn activate_quick_search_item(&mut self, qs: &QuickSearchState, idx: usize) {
@@ -5949,6 +6428,11 @@ impl App {
             self.ensure_active_file_cached();
             return;
         }
+        if self.kitty.cached_slot_count() > 0 {
+            self.kitty.evict_all();
+        }
+        self.active_image_cache.borrow_mut().take();
+        self.image_diff_mode = ImageDiffViewMode::Compare;
         self.active_file_idx = file_idx;
         self.code_offset = 0;
         self.diff_cursor = 0;
@@ -7105,7 +7589,7 @@ impl App {
         }
 
         if harvest_replies {
-            self.refresh_theme(self.raw_mode_active);
+            self.refresh_theme(false);
             self.refresh_linked_agent_label();
         }
 
@@ -7132,6 +7616,7 @@ impl App {
         self.preview = None;
         self.file_lines_cache.clear();
         self.file_highlights_cache.clear();
+        self.active_image_cache.borrow_mut().take();
         self.transient_paths.clear();
 
         // Preserve any open unchanged repo files across background refreshes.
@@ -7139,31 +7624,65 @@ impl App {
             if self.diffs.iter().any(|d| d.path == rel_path) {
                 continue;
             }
-            if let Ok(content) = vcs::read_working_file(&self.repo, &rel_path) {
+            if let Ok(bytes) = vcs::read_review_file_bytes(&self.repo, &self.state, &rel_path)
+                .or_else(|_| vcs::read_working_file_bytes(&self.repo, &rel_path))
+            {
                 let (importance, _muted) = classify_file(&rel_path);
-                let mut hasher = Sha256::new();
-                hasher.update(content.as_bytes());
-                let file_sha = hex::encode(hasher.finalize());
-                let symbols = extract_symbols(&rel_path, &content, &[]);
-                let lines: Vec<String> = content.lines().map(str::to_string).collect();
-                let highlights = FileHighlights::build(&rel_path, &content);
-                self.file_lines_cache.insert(rel_path.clone(), lines);
-                self.file_highlights_cache
-                    .insert(rel_path.clone(), highlights);
-                self.transient_paths.insert(rel_path.clone());
-                self.diffs.push(FileDiff {
-                    path: rel_path,
-                    old_path: None,
-                    status: FileStatus::Modified,
-                    importance,
-                    muted: false,
-                    binary: false,
-                    added: 0,
-                    deleted: 0,
-                    file_sha,
-                    hunks: Vec::new(),
-                    symbols,
-                });
+                let file_sha = hex::encode(Sha256::digest(&bytes));
+                let is_raster = crate::kitty::detect_image_format(&rel_path, &bytes)
+                    .is_some_and(crate::kitty::ImageFormat::is_raster);
+                if is_raster || bytes.contains(&0) {
+                    self.transient_paths.insert(rel_path.clone());
+                    self.diffs.push(FileDiff {
+                        path: rel_path,
+                        old_path: None,
+                        status: FileStatus::Modified,
+                        importance,
+                        muted: false,
+                        binary: true,
+                        added: 0,
+                        deleted: 0,
+                        file_sha,
+                        hunks: Vec::new(),
+                        symbols: Vec::new(),
+                    });
+                } else if let Ok(content) = String::from_utf8(bytes) {
+                    let symbols = extract_symbols(&rel_path, &content, &[]);
+                    let lines: Vec<String> = content.lines().map(str::to_string).collect();
+                    let highlights = FileHighlights::build(&rel_path, &content);
+                    self.file_lines_cache.insert(rel_path.clone(), lines);
+                    self.file_highlights_cache
+                        .insert(rel_path.clone(), highlights);
+                    self.transient_paths.insert(rel_path.clone());
+                    self.diffs.push(FileDiff {
+                        path: rel_path,
+                        old_path: None,
+                        status: FileStatus::Modified,
+                        importance,
+                        muted: false,
+                        binary: false,
+                        added: 0,
+                        deleted: 0,
+                        file_sha,
+                        hunks: Vec::new(),
+                        symbols,
+                    });
+                } else {
+                    self.transient_paths.insert(rel_path.clone());
+                    self.diffs.push(FileDiff {
+                        path: rel_path,
+                        old_path: None,
+                        status: FileStatus::Modified,
+                        importance,
+                        muted: false,
+                        binary: true,
+                        added: 0,
+                        deleted: 0,
+                        file_sha,
+                        hunks: Vec::new(),
+                        symbols: Vec::new(),
+                    });
+                }
             }
         }
 
@@ -7215,6 +7734,9 @@ impl App {
             )
         });
         let same_active_file_content = prev_file_sig.is_some() && prev_file_sig == new_file_sig;
+        if !same_active_file_content && self.kitty.cached_slot_count() > 0 {
+            self.kitty.evict_all();
+        }
 
         let sym_len = self.active_file().map_or(0, |f| f.symbols.len());
         if sym_len == 0 {
@@ -8036,6 +8558,7 @@ fn emit_raw_osc(seq: &str) {
 }
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KITTY_ACTIVE_FOR_PANIC: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 struct TerminalPanicGuard;
@@ -8047,6 +8570,9 @@ impl TerminalPanicGuard {
             std::panic::set_hook(Box::new(move |info| {
                 if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
                     let mut stdout = io::stdout();
+                    if KITTY_ACTIVE_FOR_PANIC.swap(false, Ordering::SeqCst) {
+                        let _ = stdout.write_all(input::KITTY_CLEAR_ALL_SEQ.as_bytes());
+                    }
                     let _ = stdout.write_all(input::PANIC_RESTORE_SEQ.as_bytes());
                     let _ = stdout.flush();
                     let _ = disable_raw_mode();
@@ -8062,6 +8588,7 @@ impl TerminalPanicGuard {
 impl Drop for TerminalPanicGuard {
     fn drop(&mut self) {
         TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+        KITTY_ACTIVE_FOR_PANIC.store(false, Ordering::SeqCst);
     }
 }
 
@@ -8084,8 +8611,21 @@ fn leave_alt_terminal(writer: &mut impl Write) -> io::Result<()> {
     writer.flush()
 }
 
-fn teardown_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
-    let _ = leave_alt_terminal(terminal.backend_mut());
+pub(crate) fn leave_alt_terminal_with_kitty(
+    writer: &mut impl Write,
+    kitty: Option<&crate::kitty::KittySession>,
+) -> io::Result<()> {
+    if let Some(session) = kitty {
+        let _ = session.suspend_cleanup(writer);
+    }
+    leave_alt_terminal(writer)
+}
+
+fn teardown_terminal(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    kitty: Option<&crate::kitty::KittySession>,
+) {
+    let _ = leave_alt_terminal_with_kitty(terminal.backend_mut(), kitty);
     let _ = terminal.show_cursor();
     let _ = io::stdout().flush();
     let _ = disable_raw_mode();
@@ -8096,19 +8636,24 @@ fn teardown_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
 struct TerminalSuspendGuard<'a> {
     terminal: &'a mut Terminal<CrosstermBackend<io::Stdout>>,
     raw_mode_active: &'a mut bool,
+    kitty_active: bool,
 }
 
 impl<'a> TerminalSuspendGuard<'a> {
     fn enter(
         terminal: &'a mut Terminal<CrosstermBackend<io::Stdout>>,
         raw_mode_active: &'a mut bool,
+        kitty: &crate::kitty::KittySession,
     ) -> Self {
+        let kitty_active = kitty.is_supported();
         TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+        KITTY_ACTIVE_FOR_PANIC.store(false, Ordering::SeqCst);
         *raw_mode_active = false;
-        teardown_terminal(terminal);
+        teardown_terminal(terminal, Some(kitty));
         Self {
             terminal,
             raw_mode_active,
+            kitty_active,
         }
     }
 }
@@ -8117,6 +8662,7 @@ impl Drop for TerminalSuspendGuard<'_> {
     fn drop(&mut self) {
         let _ = enable_raw_mode();
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        KITTY_ACTIVE_FOR_PANIC.store(self.kitty_active, Ordering::SeqCst);
         *self.raw_mode_active = true;
         let _ = execute!(self.terminal.backend_mut(), EnterAlternateScreen);
         let _ = input::enable_quiet_mouse(self.terminal.backend_mut());
@@ -8151,7 +8697,11 @@ fn run_editor_request(
         }
         LaunchMode::BlockingTerminal => {
             let outcome = {
-                let _guard = TerminalSuspendGuard::enter(terminal, &mut app.raw_mode_active);
+                let _guard = TerminalSuspendGuard::enter(
+                    terminal,
+                    &mut app.raw_mode_active,
+                    &app.kitty,
+                );
                 editor::execute_editor_launch(&req)
             };
             // Drain stale TTY input events queued while the external editor owned the terminal.
@@ -8351,6 +8901,9 @@ pub fn run_tui(
             }
             terminal.draw(|frame| {
                 render::draw(frame, &app);
+                if app.raw_mode_active {
+                    let _ = app.kitty.flush_to(&mut io::stdout());
+                }
             })?;
 
             if app.should_quit {
@@ -8416,8 +8969,22 @@ pub fn run_tui(
             }
 
             if let Some(path) = app.pending_checkout.take() {
+                let kitty_supported = app.kitty.is_supported();
+                let kitty_cell_px = app.kitty.cell_pixel_size();
+                let csi16t_cell_px = app.csi16t_cell_px;
                 match app.switch_checkout(&path, &mut memory) {
                     Ok(()) => {
+                        app.kitty =
+                            crate::kitty::KittySession::new(kitty_supported, kitty_cell_px);
+                        app.csi16t_cell_px = csi16t_cell_px;
+                        if kitty_supported {
+                            app.kitty.evict_all();
+                        }
+                        if app.raw_mode_active {
+                            app.refresh_cell_pixel_size();
+                        }
+                        KITTY_ACTIVE_FOR_PANIC
+                            .store(app.kitty.is_supported(), Ordering::SeqCst);
                         watcher = start_fs_watcher(&app.repo, state_dir.as_deref());
                         sync.last_outer_title.clear();
                         sync.last_tab_title.clear();
@@ -8444,7 +9011,7 @@ pub fn run_tui(
 
     app.raw_mode_active = false;
     drop(panic_guard);
-    teardown_terminal(&mut terminal);
+    teardown_terminal(&mut terminal, Some(&app.kitty));
 
     if app.explicit_quit {
         if let Some(ref token) = osc7577_token {
@@ -8472,7 +9039,7 @@ fn probe_standalone_theme() -> Theme {
         .and_then(|r| r.current_block.as_deref())
         .filter(|s| !s.trim().is_empty());
 
-    if let Some(mut pal) = theme::probe_pty_palette(Duration::from_millis(60)) {
+    if let Some(mut pal) = theme::probe_pty_capabilities(Duration::from_millis(60)).palette {
         if let (Some(rex), Some(block_id)) = (rex.as_ref(), block_id)
             && let Ok(vt) = rex.query_terminal_palette(block_id)
         {
@@ -8755,6 +9322,6 @@ pub fn run_repo_picker(
     })();
 
     drop(panic_guard);
-    teardown_terminal(&mut terminal);
+    teardown_terminal(&mut terminal, None);
     pick_result
 }

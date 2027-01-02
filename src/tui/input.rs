@@ -11,6 +11,9 @@ use unicode_width::UnicodeWidthStr;
 pub(super) const ENABLE_QUIET_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 pub(super) const DISABLE_QUIET_MOUSE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 
+/// Quiet Kitty graphics clear sequence emitted before alt-screen exit when Kitty was active.
+pub(super) const KITTY_CLEAR_ALL_SEQ: &str = "\x1b_Ga=d,d=a,q=2;\x1b\\";
+
 /// Reverse teardown sequence emitted by the panic hook before disabling raw mode.
 pub(super) const PANIC_RESTORE_SEQ: &str =
     "\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[0 q\x1b[?1049l\x1b[?25h";

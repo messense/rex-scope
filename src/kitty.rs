@@ -282,6 +282,51 @@ pub fn detect_image_format(path: &str, bytes: &[u8]) -> Option<ImageFormat> {
     ImageFormat::from_extension(path)
 }
 
+/// Formats a byte count into a compact human-readable unit (`B`, `KiB`, or `MiB`).
+pub fn format_byte_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Formats a signed byte-size delta between `old_len` and `new_len` (for example `+2.8 KiB`).
+pub fn format_byte_delta(old_len: usize, new_len: usize) -> String {
+    let delta = new_len as i128 - old_len as i128;
+    if delta == 0 {
+        "±0 B".to_string()
+    } else if delta > 0 {
+        format!("+{}", format_byte_size(delta as usize))
+    } else {
+        format!("-{}", format_byte_size(delta.unsigned_abs() as usize))
+    }
+}
+
+/// Formats an integer pixel count with thousands commas (for example `1,240`).
+pub fn format_pixel_count(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats optional pixel dimensions as `W×H` or `unknown px`.
+pub fn format_dimensions(dims: Option<(u32, u32)>) -> String {
+    match dims {
+        Some((w, h)) => format!("{w}×{h}"),
+        None => "unknown px".to_string(),
+    }
+}
+
 /// Lightweight pure-Rust header dimension parser supporting PNG, GIF, WebP, BMP, ICO, and JPEG
 /// without requiring the optional `image` crate.
 pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1573,5 +1618,22 @@ mod tests {
         assert_eq!((mismatch.width, mismatch.height), (20, 15));
         assert_eq!(mismatch.total_pixels, 300);
         assert_eq!(mismatch.changed_pixels, 100);
+    }
+
+    #[test]
+    fn metadata_formatters_render_sizes_deltas_and_commas() {
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(1536), "1.5 KiB");
+        assert_eq!(format_byte_size(2 * 1024 * 1024), "2.00 MiB");
+        assert_eq!(format_byte_delta(1024, 1024), "±0 B");
+        assert_eq!(format_byte_delta(1024, 3891), "+2.8 KiB");
+        assert_eq!(format_byte_delta(4096, 2048), "-2.0 KiB");
+        assert_eq!(format_pixel_count(0), "0");
+        assert_eq!(format_pixel_count(999), "999");
+        assert_eq!(format_pixel_count(1240), "1,240");
+        assert_eq!(format_pixel_count(1_234_567), "1,234,567");
+        assert_eq!(format_dimensions(Some((800, 600))), "800×600");
+        assert_eq!(format_dimensions(None), "unknown px");
     }
 }

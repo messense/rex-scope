@@ -15,6 +15,7 @@ enum Item {
 }
 
 struct Report {
+    revision: String,
     files: Vec<FileDiff>,
     items: Vec<Item>,
     reviewed: Option<usize>,
@@ -76,6 +77,7 @@ impl Report {
             }
         }
         Ok(Self {
+            revision,
             files,
             items,
             reviewed: snap.baseline.as_ref().map(|_| reviewed),
@@ -181,7 +183,8 @@ impl Report {
             theme.text_dim,
         );
         if file.binary {
-            add("Binary content changed.", theme.changed_fg);
+            self.append_binary_detail(file, app, width, &mut lines);
+            return lines;
         } else if file.hunks.is_empty() {
             add("No text hunks.", theme.text_dim);
         } else if hunks.is_empty() || (symbol.is_some() && sym.is_none() && range.is_none()) {
@@ -206,6 +209,149 @@ impl Report {
             }
         }
         lines
+    }
+
+    fn append_binary_detail(
+        &self,
+        file: &FileDiff,
+        app: &App,
+        width: usize,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        let theme = &app.theme;
+        let old_path = file.old_path.as_deref().unwrap_or(&file.path);
+        let old_bytes = if matches!(file.status, FileStatus::Added | FileStatus::Untracked) {
+            None
+        } else {
+            vcs::read_revision(&app.repo, &self.revision, old_path)
+                .ok()
+                .filter(|b| !b.is_empty())
+        };
+        let new_bytes = if file.status == FileStatus::Deleted {
+            None
+        } else {
+            vcs::read_working_file_bytes(&app.repo, &file.path)
+                .ok()
+                .filter(|b| !b.is_empty())
+        };
+
+        let format = new_bytes
+            .as_deref()
+            .and_then(|b| crate::kitty::detect_image_format(&file.path, b))
+            .or_else(|| {
+                old_bytes
+                    .as_deref()
+                    .and_then(|b| crate::kitty::detect_image_format(&file.path, b))
+            })
+            .or_else(|| crate::kitty::ImageFormat::from_extension(&file.path));
+
+        let Some(fmt) = format.filter(|f| f.is_raster()) else {
+            lines.push(Line::styled(
+                "Binary content changed.",
+                Style::default().fg(theme.changed_fg),
+            ));
+            return;
+        };
+
+        let old_dims = old_bytes
+            .as_deref()
+            .and_then(crate::kitty::probe_image_dimensions);
+        let new_dims = new_bytes
+            .as_deref()
+            .and_then(crate::kitty::probe_image_dimensions);
+        let summary = match (old_bytes.as_ref(), new_bytes.as_ref()) {
+            (Some(o), Some(n)) => format!(
+                "{} image · Before {} ({}) → After {} ({}, {})",
+                fmt.label(),
+                crate::kitty::format_dimensions(old_dims),
+                crate::kitty::format_byte_size(o.len()),
+                crate::kitty::format_dimensions(new_dims),
+                crate::kitty::format_byte_size(n.len()),
+                crate::kitty::format_byte_delta(o.len(), n.len()),
+            ),
+            (None, Some(n)) => format!(
+                "{} image · Added {} ({})",
+                fmt.label(),
+                crate::kitty::format_dimensions(new_dims),
+                crate::kitty::format_byte_size(n.len()),
+            ),
+            (Some(o), None) => format!(
+                "{} image · Deleted {} ({})",
+                fmt.label(),
+                crate::kitty::format_dimensions(old_dims),
+                crate::kitty::format_byte_size(o.len()),
+            ),
+            (None, None) => format!("{} image changed.", fmt.label()),
+        };
+        for wrapped in render::wrap_display_text(&summary, width, width) {
+            lines.push(Line::styled(wrapped, Style::default().fg(theme.changed_fg)));
+        }
+
+        if app.kitty.is_supported() && cfg!(feature = "kitty-images") && width >= 20 {
+            let max_rows = 8u16;
+            match (old_bytes.as_deref(), new_bytes.as_deref()) {
+                (Some(o), Some(n)) if width >= 44 => {
+                    let col_w = ((width.saturating_sub(3)) / 2).min(36) as u16;
+                    if let (Ok(Some(bp)), Ok(Some(ap))) = (
+                        app.kitty.prepare_image(o, col_w, max_rows),
+                        app.kitty.prepare_image(n, col_w, max_rows),
+                    ) {
+                        let left_cap = render::truncate_ellipsis("Before", usize::from(col_w));
+                        let pad = " ".repeat(usize::from(col_w).saturating_sub(left_cap.width()));
+                        lines.push(Line::from(vec![
+                            ratatui::text::Span::styled(
+                                left_cap,
+                                Style::default().fg(theme.deleted_fg),
+                            ),
+                            ratatui::text::Span::raw(pad),
+                            ratatui::text::Span::styled(
+                                " │ ",
+                                Style::default().fg(theme.border_inactive),
+                            ),
+                            ratatui::text::Span::styled(
+                                "After",
+                                Style::default().fg(theme.added_fg),
+                            ),
+                        ]));
+                        let b_rows = bp.placeholder_lines();
+                        let a_rows = ap.placeholder_lines();
+                        for r in 0..b_rows.len().max(a_rows.len()) {
+                            let mut spans = Vec::new();
+                            if let Some(bl) = b_rows.get(r) {
+                                spans.extend(bl.spans.iter().cloned());
+                                let p = usize::from(col_w).saturating_sub(usize::from(bp.cols));
+                                if p > 0 {
+                                    spans.push(ratatui::text::Span::raw(" ".repeat(p)));
+                                }
+                            } else {
+                                spans.push(ratatui::text::Span::raw(" ".repeat(usize::from(col_w))));
+                            }
+                            spans.push(ratatui::text::Span::styled(
+                                " │ ",
+                                Style::default().fg(theme.border_inactive),
+                            ));
+                            if let Some(al) = a_rows.get(r) {
+                                spans.extend(al.spans.iter().cloned());
+                            }
+                            lines.push(Line::from(spans));
+                        }
+                    }
+                }
+                (_, Some(n)) => {
+                    let max_cols = width.saturating_sub(2).min(48) as u16;
+                    if let Ok(Some(ap)) = app.kitty.prepare_image(n, max_cols, max_rows) {
+                        lines.extend(ap.placeholder_lines());
+                    }
+                }
+                (Some(o), None) => {
+                    let max_cols = width.saturating_sub(2).min(48) as u16;
+                    if let Ok(Some(bp)) = app.kitty.prepare_image(o, max_cols, max_rows) {
+                        lines.extend(bp.placeholder_lines());
+                    }
+                }
+                (None, None) => {}
+            }
+        }
     }
 }
 
@@ -682,5 +828,79 @@ mod tests {
         app.handle_key(key(']'));
         wait_for_report(&mut app);
         assert!(screen(&mut app, 80, 24).contains("Recheck 1"));
+    }
+
+    #[test]
+    fn rounds_detail_shows_binary_image_metadata_and_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let make_png = |w: u32, h: u32, pad: usize| {
+            let mut data = Vec::with_capacity(24 + pad);
+            data.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+            data.extend_from_slice(&13u32.to_be_bytes());
+            data.extend_from_slice(b"IHDR");
+            data.extend_from_slice(&w.to_be_bytes());
+            data.extend_from_slice(&h.to_be_bytes());
+            data.resize(24 + pad, 0x55);
+            data
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(dir.join("shot.png"), make_png(320, 200, 100)).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+
+        let repo = vcs::detect_repo(dir).unwrap();
+        let mut state = Store::fresh(dir.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let snap = vcs::capture_snapshot(&repo).unwrap();
+        fs::write(dir.join("shot.png"), make_png(640, 400, 500)).unwrap();
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let id = store::add_thread(
+            &mut state,
+            ThreadAnchor::file(&diffs[0]),
+            ThreadIntent::Fix,
+            "Update screenshot crop".into(),
+            None,
+        );
+        let mut app = App::new(
+            repo,
+            Store::with_root(dir.join("state")),
+            state,
+            diffs,
+            None,
+            100,
+            &LaunchOptions::default(),
+        );
+        app.record_round(snap, std::slice::from_ref(&id));
+        app.show_round(0);
+        wait_for_report(&mut app);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let detail = screen(&mut app, 100, 24);
+        assert!(detail.contains("PNG image"), "{detail}");
+        assert!(detail.contains("320×200"), "{detail}");
+        assert!(detail.contains("640×400"), "{detail}");
+        assert!(detail.contains("+400 B"), "{detail}");
     }
 }

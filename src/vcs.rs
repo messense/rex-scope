@@ -694,6 +694,13 @@ pub fn read_working_file(repo: &RepoContext, rel_path: &str) -> Result<String> {
         .with_context(|| format!("failed to read working file {}", full.display()))
 }
 
+/// Reads raw bytes of a repository-relative file from the working tree.
+pub fn read_working_file_bytes(repo: &RepoContext, rel_path: &str) -> Result<Vec<u8>> {
+    let full = repo.root.join(rel_path);
+    fs::read(&full)
+        .with_context(|| format!("failed to read working file {}", full.display()))
+}
+
 /// Loads unified diffs for `scope`, enriches them with SHA-256 hashes, file importance,
 /// and Tree-sitter symbol trees, and sorts them by `(importance, muted, path)`.
 pub fn load_diffs(

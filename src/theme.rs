@@ -191,15 +191,6 @@ pub fn probe_pty_capabilities(timeout: Duration) -> StartupCapabilities {
     probe_pty_capabilities_platform(timeout, no_color_requested())
 }
 
-/// Safe non-hanging PTY palette probe using OSC 10, OSC 11, and OSC 4 (`0..15`) plus a
-/// DA1 (`ESC [ c`) sentinel so responsive terminals finish in a few milliseconds.
-///
-/// Call ONLY when terminal raw mode is enabled and stdin/stdout are attached to a TTY.
-/// Never leaves a background thread blocked on stdin/tty after returning.
-pub fn probe_pty_palette(timeout: Duration) -> Option<TerminalPalette> {
-    probe_pty_capabilities(timeout).palette
-}
-
 #[cfg(any(
     target_os = "macos",
     target_os = "freebsd",
