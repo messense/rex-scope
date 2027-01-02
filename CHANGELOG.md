@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.1.3
 
-- Highlight each changed word instead of one span per line, and pair deleted and added lines by similarity so an inserted line no longer shifts the ones after it.
+- Highlight each changed word instead of one span per line, keeping grapheme clusters intact, and pair deleted and added lines by similarity so an inserted line no longer shifts the ones after it.
 - List functions and other symbols deleted from a file that still exists, marked `D` where they used to be. They count toward review progress and appear in `review outline` as `removed`.
 - Read Git diffs the same way whatever `diff.external`, `diff.mnemonicPrefix`, or `diff.noprefix` is set to, and show file names with non-ASCII characters correctly.
+- Right-align diff stats, line spans, and five-digit line-number gutters across the Files rail, Symbols list, and diff views.
+- Attach preceding Rust outer attributes (`#[derive]`, `#[cfg]`, `#[serde]`, `#[test]`) to the following item so attribute-only edits mark that symbol changed, and open files with zero changed symbols directly in Full Diff instead of an empty symbol preview.
+- Treat `Delete` the same as `Backspace` while navigating, and let `Left` and `Right` switch between the Files rail and the diff view.
+- Improve responsiveness on large repositories by removing quadratic symbol and note paths, caching diff and rail rows across frames, streaming `git grep`, staging Markdown Kitty graphics lazily for the visible viewport, and rendering image and SVG previews on a background worker.
 
 ## 1.1.2
 
