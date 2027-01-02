@@ -13573,4 +13573,63 @@ EOF\n",
         app.select_file_by_idx(imports_idx);
         assert_eq!(app.view_mode, ViewMode::FullFileDiff);
     }
+
+    #[test]
+    fn delete_matches_backspace_in_navigation_and_left_right_switch_between_files_and_diff() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // 1. Right from FileRail enters Main; Left on collapsed symbol returns to FileRail.
+        assert_eq!(app.focus, Focus::FileRail);
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.focus, Focus::Main);
+        assert_eq!(app.view_mode, ViewMode::SymbolTree);
+
+        // Expand symbol with Right, collapse with Delete, then return to FileRail with Delete.
+        app.handle_key(key(KeyCode::Right));
+        assert!(app.is_active_symbol_expanded());
+        app.handle_key(key(KeyCode::Delete));
+        assert!(!app.is_active_symbol_expanded());
+        assert_eq!(app.focus, Focus::Main);
+        app.handle_key(key(KeyCode::Delete));
+        assert_eq!(app.focus, Focus::FileRail);
+
+        // 2. Folder navigation in FileRail: Delete jumps to folder and collapses it; Right expands, second Right enters Main.
+        app.handle_key(key(KeyCode::Delete)); // src/auth.rs -> src/
+        app.handle_key(key(KeyCode::Delete)); // collapse src/
+        assert!(app.collapsed_folders.contains("src"));
+        app.handle_key(key(KeyCode::Right)); // expand src/
+        assert!(!app.collapsed_folders.contains("src"));
+        assert_eq!(app.focus, Focus::FileRail);
+        app.handle_key(key(KeyCode::Right)); // already expanded -> enter Main
+        assert_eq!(app.focus, Focus::Main);
+
+        // 3. FullFileDiff: first Delete/Left folds an unfolded hunk; second returns to FileRail.
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        app.position_diff_cursor_at_line(11);
+        app.handle_key(key(KeyCode::Delete));
+        assert!(app.hunk_folded(0));
+        assert_eq!(app.focus, Focus::Main);
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.focus, Focus::FileRail);
+
+        // Unfold hunk with Right from Main, then test unchanged context moves straight to FileRail without folding.
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.focus, Focus::Main);
+        app.handle_key(key(KeyCode::Right));
+        assert!(!app.hunk_folded(0));
+        app.open_in_full_file_at(21);
+        assert_eq!(app.focus, Focus::Main);
+        app.handle_key(key(KeyCode::Left));
+        assert!(!app.hunk_folded(0));
+        assert_eq!(app.focus, Focus::FileRail);
+
+        // 4. Narrow mode (rail hidden) keeps focus in Main on Left.
+        app.on_resize(60);
+        assert!(!app.is_rail_visible(app.last_width));
+        assert_eq!(app.focus, Focus::Main);
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.focus, Focus::Main);
+    }
 }

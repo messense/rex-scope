@@ -200,11 +200,15 @@ impl App {
         let Some(idx) = self.cursor_hunk(matches!(action, Fold::Collapse)) else {
             return false;
         };
+        let already_folded = self.hunk_folded(idx);
         let folded = match action {
-            Fold::Toggle => !self.hunk_folded(idx),
+            Fold::Toggle => !already_folded,
             Fold::Expand => false,
             Fold::Collapse => true,
         };
+        if folded == already_folded {
+            return false;
+        }
         self.set_hunk_fold(idx, folded);
         if matches!(action, Fold::Collapse) {
             self.focus_hunk(idx);

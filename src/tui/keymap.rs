@@ -195,8 +195,8 @@ pub(super) const BINDINGS: &[Binding] = {
         bind(Move, Top, &["gg", "Home"], "Top or bottom"),
         bind(Move, Bottom, &["G", "End"], "Top or bottom"),
         bind(Move, Activate, &["Enter"], "Open, or expand and collapse"),
-        bind(Move, Collapse, &["h", "Left", "Backspace"], "Collapse or expand"),
-        bind(Move, Expand, &["l", "Right"], "Collapse or expand"),
+        bind(Move, Collapse, &["h", "Left", "Backspace", "Delete"], "Collapse, expand, or switch pane"),
+        bind(Move, Expand, &["l", "Right"], "Collapse, expand, or switch pane"),
         bind(Move, SwitchPane, &["Tab"], "Switch pane, or view when the rail is hidden"),
         bind(Move, Leave, &["Esc"], "Clear the selection or go back"),
         bind(Files, PreviousFile, &["["], "Previous or next file"),
@@ -372,6 +372,7 @@ fn chord(key: KeyEvent) -> Option<String> {
         | KeyCode::Tab
         | KeyCode::Esc
         | KeyCode::Backspace
+        | KeyCode::Delete
         | KeyCode::Left
         | KeyCode::Right
         | KeyCode::Up

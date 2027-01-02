@@ -219,8 +219,18 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => tree.selected = tree.selected.saturating_sub(1),
             KeyCode::Home | KeyCode::Char('g') => tree.selected = 0,
             KeyCode::End | KeyCode::Char('G') => tree.selected = last,
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.open_tree_row(),
-            KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => {
+            KeyCode::Enter => self.open_tree_row(),
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(row) = tree.rows.get(tree.selected)
+                    && row.directory
+                    && !tree.closed.contains(&row.path)
+                {
+                    self.focus = Focus::Main;
+                } else {
+                    self.open_tree_row();
+                }
+            }
+            KeyCode::Left | KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('h') => {
                 if let Some(row) = tree.rows.get(tree.selected) {
                     if row.directory && !tree.closed.contains(&row.path) {
                         self.open_tree_row();

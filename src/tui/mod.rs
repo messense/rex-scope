@@ -6639,7 +6639,9 @@ impl App {
                 }
             }
             Focus::Main if self.view_mode != ViewMode::SymbolTree => {
-                self.fold_at_cursor(Fold::Collapse);
+                if !self.fold_at_cursor(Fold::Collapse) && self.is_rail_visible(self.last_width) {
+                    self.focus = Focus::FileRail;
+                }
             }
             Focus::Main => {
                 let rows = self.symbol_tree_rows();
@@ -6661,7 +6663,11 @@ impl App {
                         let idx = *sym_idx;
                         self.collapse_symbol_and_focus_header(idx);
                     }
-                    _ => {}
+                    _ => {
+                        if self.is_rail_visible(self.last_width) {
+                            self.focus = Focus::FileRail;
+                        }
+                    }
                 }
             }
         }
@@ -6672,11 +6678,24 @@ impl App {
             Focus::FileRail => {
                 let entries = self.rail_entries();
                 match entries.get(self.rail_index).cloned() {
-                    Some(RailEntry::Folder { key, .. }) => {
+                    Some(RailEntry::Folder {
+                        key,
+                        collapsed: true,
+                        ..
+                    }) => {
                         self.toggle_folder_collapsed(&key);
                     }
+                    Some(RailEntry::Folder {
+                        collapsed: false, ..
+                    }) => {
+                        self.focus = Focus::Main;
+                    }
                     Some(RailEntry::MutedHeader(_)) => {
-                        self.show_muted = !self.show_muted;
+                        if !self.show_muted {
+                            self.show_muted = true;
+                        } else {
+                            self.focus = Focus::Main;
+                        }
                     }
                     Some(RailEntry::File { file_idx, .. }) => {
                         self.select_file_by_idx(file_idx);
@@ -6691,7 +6710,10 @@ impl App {
             Focus::Main => {
                 let rows = self.symbol_tree_rows();
                 match rows.get(self.symbol_row_cursor) {
-                    Some(SymbolTreeRow::SymbolHeader { sym_idx, .. }) => {
+                    Some(SymbolTreeRow::SymbolHeader {
+                        sym_idx,
+                        expanded: false,
+                    }) => {
                         let idx = *sym_idx;
                         self.toggle_symbol_expanded(idx);
                     }

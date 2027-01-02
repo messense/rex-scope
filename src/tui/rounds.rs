@@ -588,7 +588,7 @@ impl App {
         };
         let page = self.hit_map.borrow().popup_height.max(1);
         match key {
-            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('q') => {
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Char('q') => {
                 if panel.detail.take().is_none() {
                     self.rounds = None;
                 }
