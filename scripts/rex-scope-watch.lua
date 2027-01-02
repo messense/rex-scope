@@ -11,12 +11,21 @@ local cwd = args.cwd
 local last_state = {}
 
 -- An agent that is already working must not look like one that starts now.
+local state_priority = { working = 3, blocked = 2, error = 1 }
 if target_agent and target_agent ~= "" then
   local ok, status = pcall(rex.block.call, "com.superlogical.terminal", "program_status", { block_id = target_agent })
   local records = ok and type(status) == "table" and status.records or {}
+  local best, best_rank = nil, -1
   for _, record in ipairs(records) do
-    last_state[target_agent] = record.state
+    local s = type(record) == "table" and type(record.state) == "string" and record.state or nil
+    if s then
+      local rank = state_priority[s] or 0
+      if rank >= best_rank then
+        best, best_rank = s, rank
+      end
+    end
   end
+  last_state[target_agent] = best
 end
 
 local function run_scope_cmd(subargs)

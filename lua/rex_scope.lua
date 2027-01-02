@@ -163,7 +163,7 @@ local function review_root(block)
   end
   ok, res = pcall(rex.block.call, terminal, "process", args)
   local program = ok and type(res) == "table" and res.foreground
-  if type(program) == "table" and program.name == "rex-scope" then
+  if type(program) == "table" and (program.name == "rex-scope" or program.name == "rex-scope.exe") then
     return program.cwd
   end
   return nil
@@ -404,7 +404,7 @@ local function run_action(cmd)
     local reason = (result and result.stderr or ""):gsub("^Error: ", ""):gsub("%s+$", "")
     error(reason:match("%S") and reason or "Update Rex Scope and focus a local review", 0)
   end
-  return result.stdout:match("^%s*(.-)%s*$")
+  return type(result.stdout) == "string" and result.stdout:match("^%s*(.-)%s*$") or ""
 end
 
 local function open_or_focus_target(ctx, cfg, cwd, file, symbol)
@@ -507,11 +507,17 @@ function M.setup(opts)
       local has_target = (args.file and args.file ~= "") or (args.symbol and args.symbol ~= "")
       local has_placement = args.placement and args.placement ~= ""
 
+      local focused = find_review(ctx, nil)
+      if focused and not has_target and not has_placement then
+        close_block(ctx, focused.block_id)
+        return { toggled = "closed", block_id = focused.block_id }
+      end
+
       local cwd, cancelled = resolve_local_repo_cwd(ctx, cfg, detect_cwd(ctx))
       if cancelled then
         return { toggled = "cancelled" }
       end
-      local existing = find_review(ctx, cwd)
+      local existing = focused or find_review(ctx, cwd)
       local agent_block = ctx and ctx.block_id or nil
       if existing then
         close_block(ctx, existing.block_id)
