@@ -85,6 +85,14 @@ impl Report {
         })
     }
 
+    fn can_jump(&self, selected: usize, app: &App) -> bool {
+        match self.items.get(selected) {
+            Some(Item::Thread(id)) => app.state.threads.iter().any(|t| t.id == *id),
+            Some(Item::File(_) | Item::Symbol { .. }) => true,
+            None => false,
+        }
+    }
+
     fn label(&self, item: &Item, app: &App) -> String {
         match item {
             Item::Thread(id) => app
@@ -403,19 +411,31 @@ impl Panel {
         let popup = Popup::new(area, 108);
         let width = popup.capacity().width as usize;
         let title = format!("Round {} → checkout", self.number);
-        let hint = if width < 60 {
-            "Enter view  t jump  [ ]  r  Esc"
-        } else {
-            "Enter view  t jump  [ ] round  r refresh  Esc close"
+        let multi_rounds = app.state.snapshots.len() > 1;
+        let compact = width < 60;
+        let build_hint = |has_items: bool, can_jump: bool| {
+            let mut parts = Vec::with_capacity(5);
+            if has_items {
+                parts.push("Enter view");
+            }
+            if can_jump {
+                parts.push("t jump");
+            }
+            if multi_rounds {
+                parts.push(if compact { "[ ]" } else { "[ ] round" });
+            }
+            parts.push(if compact { "r" } else { "r refresh" });
+            parts.push(if compact { "Esc" } else { "Esc close" });
+            parts.join("  ")
         };
         if let Some((rows, offset)) = &self.detail {
-            let inner = popup.draw(
-                frame,
-                app,
-                &title,
-                "j/k scroll  t jump  Esc back",
-                rows.len(),
-            );
+            let can_jump = matches!(&self.state, State::Ready(report) if report.can_jump(self.selected, app));
+            let detail_hint = if can_jump {
+                "j/k scroll  t jump  Esc back"
+            } else {
+                "j/k scroll  Esc back"
+            };
+            let inner = popup.draw(frame, app, &title, detail_hint, rows.len());
             let height = inner.height as usize;
             let start = (*offset).min(rows.len().saturating_sub(height));
             frame.render_widget(
@@ -438,12 +458,14 @@ impl Panel {
             }
             State::Failed(error) => {
                 let lines = render::wrap_display_text(error, width, width);
-                let inner = popup.draw(frame, app, &title, hint, lines.len());
+                let hint = build_hint(false, false);
+                let inner = popup.draw(frame, app, &title, &hint, lines.len());
                 frame.render_widget(Paragraph::new(lines.join("\n")), inner);
                 return;
             }
             State::Ready(report) => report,
         };
+        let hint = build_hint(!report.items.is_empty(), report.can_jump(self.selected, app));
         let recheck = report.reviewed.map_or("—".into(), |n| n.to_string());
         let label = if width < 42 { "New" } else { "New symbols" };
         let summary = format!(
@@ -479,7 +501,7 @@ impl Panel {
         if report.items.is_empty() {
             rows.push(Line::raw("No changes since this round."));
         }
-        let inner = popup.draw(frame, app, &title, hint, rows.len() + report.items.len());
+        let inner = popup.draw(frame, app, &title, &hint, rows.len() + report.items.len());
         let mut map = app.hit_map.borrow_mut();
         let visible = (inner.height as usize).saturating_sub(rows.len());
         let start = render::compute_scroll(self.selected, report.items.len(), visible);
@@ -902,5 +924,84 @@ mod tests {
         assert!(detail.contains("320×200"), "{detail}");
         assert!(detail.contains("640×400"), "{detail}");
         assert!(detail.contains("+400 B"), "{detail}");
+    }
+
+    #[test]
+    fn rounds_hints_gate_round_switch_view_and_jump_on_state() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+
+        let repo = vcs::detect_repo(dir).unwrap();
+        let state = Store::fresh(dir.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(
+            repo,
+            Store::with_root(dir.join("state")),
+            state,
+            diffs,
+            None,
+            100,
+            &LaunchOptions::default(),
+        );
+        app.record_round("snap-1".into(), &[]);
+
+        app.rounds = Some(Panel {
+            index: 0,
+            number: 1,
+            state: State::Failed("Snapshot missing".into()),
+            selected: 0,
+            detail: None,
+        });
+        let failed_one = screen(&mut app, 100, 24);
+        assert!(!failed_one.contains("Enter view"), "{failed_one}");
+        assert!(!failed_one.contains("t jump"), "{failed_one}");
+        assert!(!failed_one.contains("[ ]"), "{failed_one}");
+        assert!(failed_one.contains("r refresh") && failed_one.contains("Esc close"), "{failed_one}");
+
+        app.rounds = Some(Panel {
+            index: 0,
+            number: 1,
+            state: State::Ready(Report {
+                revision: "HEAD".into(),
+                files: Vec::new(),
+                items: Vec::new(),
+                reviewed: Some(0),
+                new: 0,
+            }),
+            selected: 0,
+            detail: None,
+        });
+        let empty_one = screen(&mut app, 100, 24);
+        assert!(!empty_one.contains("Enter view"), "{empty_one}");
+        assert!(!empty_one.contains("t jump"), "{empty_one}");
+        assert!(!empty_one.contains("[ ]"), "{empty_one}");
+
+        app.record_round("snap-2".into(), &[]);
+        let empty_two = screen(&mut app, 100, 24);
+        assert!(empty_two.contains("[ ] round"), "{empty_two}");
+        assert!(!empty_two.contains("Enter view"), "{empty_two}");
+        assert!(!empty_two.contains("t jump"), "{empty_two}");
     }
 }

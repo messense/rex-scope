@@ -421,13 +421,55 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if let Response::Ready(page) = &app.pr.response {
         if let Ok(pr) = &page.data {
             title = format!(" Pull request · read-only  {}/{} ", page.cursor + 1, page.lines.len());
-            hint = match (pr.allow_local_jumps, popup.capacity().width) {
-                (false, _) => " / find PR · n/N · o web · r · Esc ",
-                (_, 0..=50) => " / PR · n/N · Enter · o · r · Esc ",
-                (_, 51..=72) => " / find PR · n/N · Enter jump · o web · r · Esc ",
-                _ => " / find PR · n/N inline · Enter jump · o browser · r refresh · Esc close ",
+            let width = popup.capacity().width;
+            let has_links = !page.links.is_empty();
+            let enter_label = if pr.allow_local_jumps && page.location(page.cursor).is_some() {
+                Some(("Enter", "Enter jump"))
+            } else if page.location(page.cursor).is_none() && page.url_at(page.cursor).is_some() {
+                Some(("Enter", "Enter open"))
+            } else {
+                None
+            };
+            let mut parts: Vec<&str> = Vec::with_capacity(6);
+            if width <= 50 {
+                parts.push("/ PR");
+                if has_links {
+                    parts.push("n/N");
+                }
+                if let Some((short, _)) = enter_label {
+                    parts.push(short);
+                }
+                parts.push("o");
+                parts.push("r");
+                parts.push("Esc");
+            } else if width <= 72 {
+                parts.push("/ find PR");
+                if has_links {
+                    parts.push("n/N");
+                }
+                if let Some((_, full)) = enter_label {
+                    parts.push(full);
+                }
+                parts.push("o web");
+                parts.push("r");
+                parts.push("Esc");
+            } else {
+                parts.push("/ find PR");
+                if has_links {
+                    parts.push(if pr.allow_local_jumps {
+                        "n/N inline"
+                    } else {
+                        "n/N"
+                    });
+                }
+                if let Some((_, full)) = enter_label {
+                    parts.push(full);
+                }
+                parts.push("o browser");
+                parts.push("r refresh");
+                parts.push("Esc close");
             }
-            .into();
+            hint = parts.join(" · ");
         }
         if let Some(note) = &page.notice {
             hint = note.clone();

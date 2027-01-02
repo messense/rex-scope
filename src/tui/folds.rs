@@ -18,7 +18,7 @@ impl App {
         })
     }
 
-    fn visible_hunks(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn visible_hunks(&self) -> impl Iterator<Item = usize> + '_ {
         let symbol = (self.view_mode == ViewMode::SymbolDiff)
             .then(|| self.active_symbol())
             .flatten();

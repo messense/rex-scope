@@ -255,6 +255,8 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .count();
     let pending_drafts = app.pending_send_count();
     let rail_visible = app.is_rail_visible(area.width);
+    let has_symbols = app.active_file_has_symbols();
+    let is_image_view = app.active_binary_image_meta().is_some();
     let scope_pill = format!("[{}]", app.scope_pill_label());
 
     let bar_style = Style::default().fg(t.text);
@@ -302,10 +304,10 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
         push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
 
-        let next_view = match app.view_mode {
+        let view_click = has_symbols.then_some(ClickTarget::SetView(match app.view_mode {
             ViewMode::SymbolTree => ViewMode::FullFileDiff,
             ViewMode::SymbolDiff | ViewMode::FullFileDiff => ViewMode::SymbolTree,
-        };
+        }));
         push_header_span(
             &mut spans,
             &mut x,
@@ -313,10 +315,11 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             view_tab_icon(app.view_mode).into(),
             bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
             app,
-            Some(ClickTarget::SetView(next_view)),
+            view_click,
         );
         let split_label = " [Split→Unified]";
-        if matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
+        if !is_image_view
+            && matches!(app.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
             && app.is_split_degraded(area.width)
             && split_label.width() <= usize::from(area.right().saturating_sub(x))
         {
@@ -380,31 +383,48 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let gap = if area.width >= 120 { "  " } else { " " };
     if area.width >= NARROW_WIDTH_THRESHOLD {
-        let tabs = [ViewMode::SymbolTree, ViewMode::SymbolDiff, ViewMode::FullFileDiff];
-        for (i, mode) in tabs.into_iter().enumerate() {
-            if i > 0 {
-                push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+        if has_symbols {
+            let tabs = [ViewMode::SymbolTree, ViewMode::SymbolDiff, ViewMode::FullFileDiff];
+            for (i, mode) in tabs.into_iter().enumerate() {
+                if i > 0 {
+                    push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
+                }
+                let icon = view_tab_icon(mode);
+                let (label, style) = if app.view_mode == mode {
+                    (
+                        format!("{icon} {}", mode.label()),
+                        bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    (icon.into(), bar_style.fg(t.text_muted))
+                };
+                push_header_span(
+                    &mut spans,
+                    &mut x,
+                    area,
+                    label,
+                    style,
+                    app,
+                    Some(ClickTarget::SetView(mode)),
+                );
             }
-            let icon = view_tab_icon(mode);
-            let (label, style) = if app.view_mode == mode {
-                (
-                    format!("{icon} {}", mode.label()),
-                    bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
-                )
-            } else {
-                (icon.into(), bar_style.fg(t.text_muted))
-            };
+        } else {
+            let icon = view_tab_icon(ViewMode::FullFileDiff);
             push_header_span(
                 &mut spans,
                 &mut x,
                 area,
-                label,
-                style,
+                format!("{icon} {}", ViewMode::FullFileDiff.label()),
+                bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
                 app,
-                Some(ClickTarget::SetView(mode)),
+                None,
             );
         }
     } else {
+        let view_click = has_symbols.then_some(ClickTarget::SetView(match app.view_mode {
+            ViewMode::SymbolTree => ViewMode::FullFileDiff,
+            ViewMode::SymbolDiff | ViewMode::FullFileDiff => ViewMode::SymbolTree,
+        }));
         push_header_span(
             &mut spans,
             &mut x,
@@ -412,44 +432,43 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             view_tab_icon(app.view_mode).into(),
             bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
             app,
-            Some(ClickTarget::SetView(match app.view_mode {
-                ViewMode::SymbolTree => ViewMode::FullFileDiff,
-                ViewMode::SymbolDiff | ViewMode::FullFileDiff => ViewMode::SymbolTree,
-            })),
+            view_click,
         );
     }
 
-    push_header_span(&mut spans, &mut x, area, gap.into(), bar_style, app, None);
+    if !is_image_view {
+        push_header_span(&mut spans, &mut x, area, gap.into(), bar_style, app, None);
 
-    let (context_label, context_target) = match app.view_mode {
-        ViewMode::SymbolTree => (
-            if app.show_unchanged_symbols {
-                "All u"
-            } else {
-                "Changed u"
-            },
-            ClickTarget::ToggleUnchangedSymbols,
-        ),
-        ViewMode::SymbolDiff | ViewMode::FullFileDiff => (
-            if app.is_split_degraded(area.width) {
-                "Split→Unified"
-            } else if app.diff_layout == DiffLayout::Split {
-                "Split |"
-            } else {
-                "Unified |"
-            },
-            ClickTarget::ToggleDiffLayout,
-        ),
-    };
-    push_header_span(
-        &mut spans,
-        &mut x,
-        area,
-        context_label.into(),
-        bar_style.fg(t.text_dim),
-        app,
-        Some(context_target),
-    );
+        let (context_label, context_target) = match app.view_mode {
+            ViewMode::SymbolTree => (
+                if app.show_unchanged_symbols {
+                    "All u"
+                } else {
+                    "Changed u"
+                },
+                ClickTarget::ToggleUnchangedSymbols,
+            ),
+            ViewMode::SymbolDiff | ViewMode::FullFileDiff => (
+                if app.is_split_degraded(area.width) {
+                    "Split→Unified"
+                } else if app.diff_layout == DiffLayout::Split {
+                    "Split |"
+                } else {
+                    "Unified |"
+                },
+                ClickTarget::ToggleDiffLayout,
+            ),
+        };
+        push_header_span(
+            &mut spans,
+            &mut x,
+            area,
+            context_label.into(),
+            bar_style.fg(t.text_dim),
+            app,
+            Some(context_target),
+        );
+    }
     push_header_span(&mut spans, &mut x, area, "   ".into(), bar_style, app, None);
     push_header_span(
         &mut spans,
@@ -3204,21 +3223,29 @@ fn build_binary_image_card(
         }
     }
 
+    let can_open_rex = app.can_open_rex_viewer();
+    let can_mark_reviewed = !meta.transient && !app.diffs.is_empty();
     if rendered_visual {
-        let hint = if meta.format == crate::kitty::ImageFormat::Svg {
+        let mut parts: Vec<&'static str> = Vec::with_capacity(5);
+        if meta.format == crate::kitty::ImageFormat::Svg {
+            parts.push("m/Esc XML diff");
             if meta.has_both() {
-                "m/Esc XML diff · Tab mode · o Rex viewer · c/gf comment · Space reviewed"
-            } else {
-                "m/Esc XML diff · o Rex viewer · c/gf comment · Space reviewed"
+                parts.push("Tab mode");
             }
         } else if meta.has_both() {
-            "m cycle view · o Rex viewer · c/gf comment · Space reviewed"
-        } else {
-            "o Rex viewer · c/gf comment · Space reviewed"
-        };
+            parts.push("m cycle view");
+        }
+        if can_open_rex {
+            parts.push("o Rex viewer");
+        }
+        parts.push("c/gf comment");
+        if can_mark_reviewed {
+            parts.push("Space reviewed");
+        }
+        let hint = parts.join(" · ");
         if lines.len() < avail_card_h {
             lines.push(Line::from(Span::styled(
-                format!(" {}", truncate_ellipsis(hint, inner_w)),
+                format!(" {}", truncate_ellipsis(&hint, inner_w)),
                 Style::default().fg(t.text_muted),
             )));
         }
@@ -3246,9 +3273,16 @@ fn build_binary_image_card(
                 )));
             }
         }
-        let fallback_hint =
-            "Press o to open in Rex viewer · c/gf to comment · Space to mark reviewed";
-        for line in wrap_display_text(fallback_hint, inner_w, inner_w) {
+        let mut parts: Vec<&'static str> = Vec::with_capacity(3);
+        if can_open_rex {
+            parts.push("Press o to open in Rex viewer");
+        }
+        parts.push("c/gf to comment");
+        if can_mark_reviewed {
+            parts.push("Space to mark reviewed");
+        }
+        let fallback_hint = parts.join(" · ");
+        for line in wrap_display_text(&fallback_hint, inner_w, inner_w) {
             lines.push(Line::from(Span::styled(
                 format!(" {line}"),
                 Style::default().fg(t.text_muted),
@@ -11788,7 +11822,16 @@ EOF\n",
         assert!(plain.contains("320×200"), "{plain}");
         assert!(plain.contains("640×400"), "{plain}");
         assert!(plain.contains("+2.8 KiB"), "{plain}");
-        assert!(plain.contains("Press o to open in Rex viewer"), "{plain}");
+        assert!(!plain.contains("Press o to open in Rex viewer"), "{plain}");
+        assert!(plain.contains("c/gf to comment · Space to mark reviewed"), "{plain}");
+
+        app.rex = Some(crate::rex::RexClient {
+            rex_bin: std::path::PathBuf::from("rex"),
+            current_block: Some("blk-review".into()),
+        });
+        let with_rex = render_to_string(&app, 100, 28);
+        assert!(with_rex.contains("Press o to open in Rex viewer"), "{with_rex}");
+        app.rex = None;
 
         app.on_resize(40);
         let tiny = render_to_string(&app, 40, 10);
@@ -11825,7 +11868,15 @@ EOF\n",
         app.reload_all(false);
         let corrupt = render_to_string(&app, 100, 28);
         assert!(corrupt.contains("PNG · Modified"), "{corrupt}");
-        assert!(corrupt.contains("Press o to open in Rex viewer"), "{corrupt}");
+        assert!(!corrupt.contains("Press o to open in Rex viewer"), "{corrupt}");
+        assert!(corrupt.contains("c/gf to comment"), "{corrupt}");
+
+        app.rex = Some(crate::rex::RexClient {
+            rex_bin: std::path::PathBuf::from("rex"),
+            current_block: Some("blk-review".into()),
+        });
+        let corrupt_with_rex = render_to_string(&app, 100, 28);
+        assert!(corrupt_with_rex.contains("Press o to open in Rex viewer"), "{corrupt_with_rex}");
     }
 
     #[test]
@@ -12490,5 +12541,417 @@ EOF\n",
                 "unexpected `e context` on hunk header in {layout:?}, got: {hunk_footer}"
             );
         }
+    }
+
+    #[test]
+    fn symbolless_file_hides_esc_symbols_and_symbol_header_tabs() {
+        let (_tmp, mut app) = sample_app(130);
+        app.diffs[0].symbols.clear();
+        app.view_mode = ViewMode::FullFileDiff;
+        app.focus = Focus::Main;
+        app.diff_cursor = 1;
+
+        let wide = render_to_string(&app, 130, 28);
+        let header = wide.lines().next().unwrap_or("");
+        let footer = wide.lines().last().unwrap_or("");
+        assert!(header.contains("3 ≡ FullDiff"), "{header}");
+        assert!(!header.contains("1 ├") && !header.contains("2 Δ"), "{header}");
+        assert!(
+            !app.hit_map
+                .borrow()
+                .regions
+                .iter()
+                .any(|(_, t)| matches!(t, ClickTarget::SetView(_))),
+            "symbol-less wide header should not register SetView hit targets"
+        );
+        assert!(footer.contains("Esc files") && !footer.contains("Esc symbols"), "{footer}");
+
+        app.on_resize(80);
+        let narrow = render_to_string(&app, 80, 24);
+        let narrow_header = narrow.lines().next().unwrap_or("");
+        let narrow_footer = narrow.lines().last().unwrap_or("");
+        assert!(narrow_header.contains("3 ≡"), "{narrow_header}");
+        assert!(
+            !app.hit_map
+                .borrow()
+                .regions
+                .iter()
+                .any(|(_, t)| matches!(t, ClickTarget::SetView(_))),
+            "symbol-less narrow header should not register SetView hit targets"
+        );
+        assert!(
+            !narrow_footer.contains("Esc files") && !narrow_footer.contains("Esc symbols"),
+            "{narrow_footer}"
+        );
+    }
+
+    #[test]
+    fn hunk_fold_and_file_navigation_hints_require_multiple_targets() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+        app.view_mode = ViewMode::FullFileDiff;
+        app.focus = Focus::Main;
+        app.diff_cursor = 2;
+
+        let single_file = render_to_string(&app, 130, 28);
+        let footer = single_file.lines().last().unwrap_or("");
+        assert!(!footer.contains("[ / ] file"), "single file should hide [ / ] file: {footer}");
+        assert!(!footer.contains("( / ) hunk"), "single hunk should hide ( / ) hunk: {footer}");
+
+        let second_hunk = DiffHunk {
+            header: "@@ -20,2 +20,2 @@".into(),
+            old_start: 20,
+            old_count: 2,
+            new_start: 20,
+            new_count: 2,
+            hash: "hunk2".into(),
+            lines: vec![DiffLine {
+                kind: DiffLineKind::Add,
+                old_line: None,
+                new_line: Some(20),
+                text: "let b = 2;".into(),
+            }],
+        };
+        app.diffs[0].hunks.push(second_hunk);
+        let mut second_file = app.diffs[0].clone();
+        second_file.path = "src/other.rs".into();
+        app.diffs.push(second_file);
+
+        let multi = render_to_string(&app, 130, 28);
+        let multi_footer = multi.lines().last().unwrap_or("");
+        assert!(multi_footer.contains("( / ) hunk"), "{multi_footer}");
+        assert!(multi_footer.contains("[ / ] file"), "{multi_footer}");
+
+        app.diffs[0].hunks.clear();
+        app.diffs[0].symbols.clear();
+        app.view_mode = ViewMode::SymbolTree;
+        let zero_hunk = render_to_string(&app, 130, 28);
+        let zero_footer = zero_hunk.lines().last().unwrap_or("");
+        assert!(!zero_footer.contains("Z fold file"), "{zero_footer}");
+    }
+
+    #[test]
+    fn markdown_preview_shows_enter_link_only_on_linked_rows() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+        fs::write(
+            root.join("README.md"),
+            "Plain intro paragraph\n\nSee [docs](https://example.com/docs)\n",
+        )
+        .unwrap();
+        git_commit_all(root, "initial");
+        fs::write(
+            root.join("README.md"),
+            "Plain intro paragraph updated\n\nSee [docs](https://example.com/docs)\n",
+        )
+        .unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 130, &LaunchOptions::default());
+        app.focus = Focus::Main;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.preview.is_some());
+        app.clear_status();
+
+        let first_row = render_to_string(&app, 130, 28);
+        let first_footer = first_row.lines().last().unwrap_or("");
+        assert!(!first_footer.contains("Enter link"), "plain row should hide Enter link: {first_footer}");
+        assert!(first_footer.contains("m source") && first_footer.contains("c comment"), "{first_footer}");
+
+        let mut saw_link_row = false;
+        for _ in 0..8 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+            let view = render_to_string(&app, 130, 28);
+            let footer = view.lines().last().unwrap_or("");
+            if app.markdown_selected_has_link() {
+                assert!(footer.contains("Enter link"), "linked row should show Enter link: {footer}");
+                saw_link_row = true;
+                break;
+            }
+        }
+        assert!(saw_link_row, "expected cursor to reach the markdown link row");
+    }
+
+    #[test]
+    fn image_hints_gate_mode_rex_viewer_and_reviewed_on_version_and_session() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("assets/deleted.png"), stub_png_header(64, 64, 64)).unwrap();
+        fs::write(root.join("assets/static.png"), stub_png_header(64, 64, 64)).unwrap();
+        git_commit_all(root, "initial");
+
+        fs::write(root.join("assets/added.png"), stub_png_header(64, 64, 64)).unwrap();
+        fs::remove_file(root.join("assets/deleted.png")).unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 130, &LaunchOptions::default());
+        app.focus = Focus::Main;
+
+        let added_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "assets/added.png")
+            .unwrap();
+        app.active_file_idx = added_idx;
+        let added_no_rex = render_to_string(&app, 130, 28);
+        let added_footer = added_no_rex.lines().last().unwrap_or("");
+        assert!(!added_footer.contains("m mode"), "{added_footer}");
+        assert!(!added_footer.contains("o Rex viewer"), "{added_footer}");
+        assert!(added_footer.contains("Space reviewed"), "{added_footer}");
+        let added_header = added_no_rex.lines().next().unwrap_or("");
+        assert!(!added_header.contains("Unified |") && !added_header.contains("Split |"), "{added_header}");
+
+        app.rex = Some(crate::rex::RexClient {
+            rex_bin: std::path::PathBuf::from("rex"),
+            current_block: Some("blk-1".into()),
+        });
+        let added_with_rex = render_to_string(&app, 130, 28);
+        assert!(
+            added_with_rex.lines().last().unwrap_or("").contains("o Rex viewer"),
+            "{added_with_rex}"
+        );
+
+        let deleted_idx = app
+            .diffs
+            .iter()
+            .position(|d| d.path == "assets/deleted.png")
+            .unwrap();
+        app.active_file_idx = deleted_idx;
+        let deleted_view = render_to_string(&app, 130, 28);
+        assert!(!deleted_view.contains("o Rex viewer"), "{deleted_view}");
+        assert!(!deleted_view.contains("Press o to open in Rex viewer"), "{deleted_view}");
+
+        app.open_repo_file("assets/static.png", Some(1));
+        app.clear_status();
+        let transient_view = render_to_string(&app, 130, 28);
+        let transient_footer = transient_view.lines().last().unwrap_or("");
+        assert!(!transient_footer.contains("m mode"), "{transient_footer}");
+        assert!(!transient_footer.contains("Space reviewed"), "{transient_footer}");
+        assert!(!transient_view.contains("Space to mark reviewed"), "{transient_view}");
+    }
+
+    #[test]
+    fn rail_and_symbol_tree_footer_match_active_row() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+        let mut muted = app.diffs[0].clone();
+        muted.path = "Cargo.lock".into();
+        muted.muted = true;
+        app.diffs.push(muted);
+
+        app.focus = Focus::FileRail;
+        let muted_row = app
+            .rail_entries()
+            .iter()
+            .position(|e| matches!(e, RailEntry::MutedHeader(_)))
+            .expect("muted header");
+        app.rail_index = muted_row;
+        let on_muted = render_to_string(&app, 130, 28);
+        let muted_footer = on_muted.lines().last().unwrap_or("");
+        assert!(muted_footer.contains("Enter show muted"), "{muted_footer}");
+        assert!(!muted_footer.contains("Space reviewed"), "{muted_footer}");
+
+        app.focus = Focus::Main;
+        app.view_mode = ViewMode::SymbolTree;
+        let sym = &app.diffs[0].symbols[0];
+        let thread_id = crate::store::add_thread(
+            &mut app.state,
+            ThreadAnchor {
+                kind: crate::model::AnchorKind::Lines,
+                file: app.diffs[0].path.clone(),
+                start_line: sym.start_line,
+                end_line: sym.end_line,
+                symbol_path: Some(sym.id.clone()),
+                ..ThreadAnchor::file(&app.diffs[0])
+            },
+            ThreadIntent::Fix,
+            "Open symbol thread".into(),
+            None,
+        );
+        app.expanded_symbols
+            .insert(format!("{}::{}", app.diffs[0].path, sym.id));
+
+        let rows = app.symbol_tree_rows();
+        let code_row = rows
+            .iter()
+            .position(|r| matches!(r, SymbolTreeRow::CodeLine { .. }))
+            .expect("code line in expanded symbol");
+        let thread_row = rows
+            .iter()
+            .position(|r| matches!(r, SymbolTreeRow::ThreadHeader { thread_id: tid, .. } if tid == thread_id.as_str()))
+            .expect("thread header in expanded symbol");
+
+        app.symbol_row_cursor = code_row;
+        let on_code = render_to_string(&app, 130, 28);
+        let code_footer = on_code.lines().last().unwrap_or("");
+        assert!(
+            code_footer.contains("Enter open diff") && code_footer.contains("h collapse"),
+            "{code_footer}"
+        );
+
+        app.symbol_row_cursor = thread_row;
+        let on_open_thread = render_to_string(&app, 130, 28);
+        let thread_footer = on_open_thread.lines().last().unwrap_or("");
+        assert!(thread_footer.contains("a resolve"), "{thread_footer}");
+        assert!(!thread_footer.contains("Enter expand"), "{thread_footer}");
+
+        app.state
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+            .unwrap()
+            .status = ThreadStatus::Resolved;
+        let on_resolved = render_to_string(&app, 130, 28);
+        let resolved_footer = on_resolved.lines().last().unwrap_or("");
+        assert!(
+            resolved_footer.contains("Enter toggle") && resolved_footer.contains("R reopen"),
+            "{resolved_footer}"
+        );
+    }
+
+    #[test]
+    fn pull_request_modal_gates_inline_and_enter_hints_on_row() {
+        use crate::forge::{Comment, Location, PullRequest};
+        use crate::tui::pr::Panel;
+
+        let (_tmp, mut app) = sample_app_with_source_file(120);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pr = Panel::receiving(Default::default(), rx);
+        app.overlay = Overlay::PullRequest;
+        tx.send(Ok(PullRequest {
+            number: 42,
+            title: "Plain PR".into(),
+            state: "OPEN".into(),
+            author: "dev".into(),
+            source: "feat".into(),
+            target: "main".into(),
+            url: "https://github.com/org/repo/pull/42".into(),
+            body: "Plain description line".into(),
+            checks: Vec::new(),
+            discussion: Vec::new(),
+            warnings: Vec::new(),
+            allow_local_jumps: true,
+        }))
+        .unwrap();
+        assert!(app.poll_pr());
+
+        let plain_row = render_to_string(&app, 120, 28);
+        let plain_hint = plain_row
+            .lines()
+            .find(|l| l.contains("/ find PR"))
+            .expect("PR modal hint line");
+        assert!(!plain_hint.contains("n/N"), "{plain_hint}");
+        assert!(!plain_hint.contains("Enter jump") && !plain_hint.contains("Enter open"), "{plain_hint}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let url_row = render_to_string(&app, 120, 28);
+        let url_hint = url_row
+            .lines()
+            .find(|l| l.contains("/ find PR"))
+            .expect("PR modal hint line on URL row");
+        assert!(url_hint.contains("Enter open"), "{url_hint}");
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        app.pr = Panel::receiving(Default::default(), rx2);
+        tx2.send(Ok(PullRequest {
+            number: 43,
+            title: "Inline PR".into(),
+            state: "OPEN".into(),
+            author: "dev".into(),
+            source: "feat".into(),
+            target: "main".into(),
+            url: "https://github.com/org/repo/pull/43".into(),
+            body: "Summary".into(),
+            checks: Vec::new(),
+            discussion: vec![Comment {
+                author: "reviewer".into(),
+                body: "Check this".into(),
+                review_state: None,
+                location: Some(Location {
+                    path: "src/lib.rs".into(),
+                    line: Some(1),
+                    old_side: false,
+                    outdated: false,
+                }),
+            }],
+            warnings: Vec::new(),
+            allow_local_jumps: true,
+        }))
+        .unwrap();
+        assert!(app.poll_pr());
+        let top_with_inline = render_to_string(&app, 120, 28);
+        let top_hint = top_with_inline
+            .lines()
+            .find(|l| l.contains("/ find PR"))
+            .expect("PR modal hint line with inline comments");
+        assert!(top_hint.contains("n/N inline"), "{top_hint}");
+        assert!(!top_hint.contains("Enter jump"), "{top_hint}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        let on_inline = render_to_string(&app, 120, 28);
+        let inline_hint = on_inline
+            .lines()
+            .find(|l| l.contains("/ find PR"))
+            .expect("PR modal hint line on inline comment");
+        assert!(inline_hint.contains("Enter jump"), "{inline_hint}");
+    }
+
+    #[test]
+    fn g_prefix_hides_empty_targets_and_surfaces_when_populated() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+        app.state.agent_notes.clear();
+        app.state.brief = None;
+        app.state.snapshots.clear();
+        app.pending_g = true;
+
+        let empty_g = render_to_string(&app, 130, 28);
+        let empty_footer = empty_g.lines().last().unwrap_or("");
+        assert!(!empty_footer.contains("n notes"), "{empty_footer}");
+        assert!(!empty_footer.contains("w walk"), "{empty_footer}");
+        assert!(!empty_footer.contains("R re-review"), "{empty_footer}");
+        assert!(empty_footer.contains("/ paths"), "{empty_footer}");
+        assert!(empty_footer.contains("f file comment"), "{empty_footer}");
+
+        app.state.agent_notes.push(crate::model::AgentNote {
+            id: "N1".into(),
+            anchor: ThreadAnchor::file(&app.diffs[0]),
+            kind: crate::model::NoteKind::Rationale,
+            body: "Important note".into(),
+            dismissed: false,
+        });
+        app.state.brief = Some(crate::model::ReviewBrief {
+            summary: "Summary".into(),
+            steps: vec![crate::model::BriefStep {
+                group: None,
+                file: app.diffs[0].path.clone(),
+                symbol: None,
+                note: "Look here".into(),
+            }],
+            annotations: Vec::new(),
+            risks: Vec::new(),
+            checks_run: Vec::new(),
+            updated_at: 0,
+        });
+        app.state.snapshots.push(crate::model::RoundSnapshot {
+            ref_id: "snap-1".into(),
+            round: 1,
+            created_at: 0,
+            baseline: None,
+        });
+
+        let full_g = render_to_string(&app, 130, 28);
+        let full_footer = full_g.lines().last().unwrap_or("");
+        assert!(full_footer.contains("n notes"), "{full_footer}");
+        assert!(full_footer.contains("w walk"), "{full_footer}");
+        assert!(full_footer.contains("R re-review"), "{full_footer}");
     }
 }

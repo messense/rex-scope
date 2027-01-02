@@ -115,6 +115,14 @@ impl Preview {
         &self.path
     }
 
+    pub(super) fn selected_has_link(&self) -> bool {
+        let layout = self.layout.borrow();
+        layout
+            .links
+            .iter()
+            .any(|(row, _, _)| *row == layout.selected)
+    }
+
     pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App) {
         let Some(source) = app.file_lines_cache.get(&self.path) else {
             return;
@@ -207,6 +215,12 @@ impl Preview {
 }
 
 impl App {
+    pub(super) fn markdown_selected_has_link(&self) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(Preview::selected_has_link)
+    }
+
     fn show_markdown(&mut self) {
         self.ensure_active_file_cached();
         let Some(file) = self.active_file() else {

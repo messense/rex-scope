@@ -1307,6 +1307,19 @@ impl App {
             .filter(|s| !s.trim().is_empty())
     }
 
+    pub(crate) fn can_open_rex_viewer(&self) -> bool {
+        self.rex.is_some()
+            && self.review_block_id().is_some()
+            && self
+                .active_file()
+                .is_some_and(|f| f.status != FileStatus::Deleted)
+    }
+
+    pub(crate) fn active_file_has_symbols(&self) -> bool {
+        self.active_file().is_some_and(|f| !f.symbols.is_empty())
+            && self.active_binary_image_meta().is_none()
+    }
+
     pub fn refresh_linked_agent_label(&mut self) {
         let Some(agent_id) = self.state.rex.agent_block_id.clone() else {
             self.linked_agent_label = None;
@@ -2424,6 +2437,13 @@ impl App {
 
     pub fn rail_entries(&self) -> Vec<RailEntry> {
         self.build_rail_entries(false)
+    }
+
+    pub(super) fn visible_file_count(&self) -> usize {
+        self.rail_entries()
+            .into_iter()
+            .filter(|e| matches!(e, RailEntry::File { .. }))
+            .count()
     }
 
     pub(super) fn natural_rail_width_for_entries(&self, entries: &[RailEntry]) -> u16 {

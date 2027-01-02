@@ -14,6 +14,10 @@ impl App {
         !note.dismissed && self.diffs.iter().any(|f| f.path == note.anchor.file)
     }
 
+    pub(super) fn has_in_scope_notes(&self) -> bool {
+        self.state.agent_notes.iter().any(|n| self.note_in_scope(n))
+    }
+
     fn step_note(&mut self, forward: bool) {
         let notes: Vec<_> = self
             .state
