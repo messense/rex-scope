@@ -4,15 +4,18 @@ use super::{
     App, ClickTarget, DiffLayout, DiffRow, Overlay, SplitRow, TextInput, apply_delta, render,
 };
 use crate::forge::{
-    Check, Forge, GitHub, Location, MergeMethod, PrReviewEvent, PullRequest, PullRequestTarget,
+    Check, Forge, GitHub, GroupedPrList, Location, MergeMethod, PrReviewEvent, PrSummary,
+    PullRequest, PullRequestTarget,
 };
+use crate::model::{DiffScope, PrScopeRef};
+use crate::vcs::{self, FetchedPrRefs};
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{List, ListItem, Paragraph};
 use std::ops::Range;
 use std::path::{Component, Path};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -72,6 +75,8 @@ pub(super) fn classify_ci_state(checks: &[Check]) -> Option<CiState> {
 pub(super) struct Panel {
     target: PullRequestTarget,
     lookup: Option<Lookup>,
+    picker: Option<PrPicker>,
+    pr_fetch_job: Option<PendingPrFetch>,
     action_bar: Option<PrActionBar>,
     action_job: Option<PendingAction>,
     job_log: Option<JobLogView>,
@@ -79,6 +84,122 @@ pub(super) struct Panel {
     refreshing: Option<Receiver<Result<PullRequest>>>,
     next_poll: Option<Instant>,
     idle_paused: bool,
+}
+
+struct PendingPrFetch {
+    summary: PrSummary,
+    rx: Receiver<Result<FetchedPrRefs>>,
+}
+
+struct PrPicker {
+    filter: TextInput,
+    selected: usize,
+    state: PrPickerState,
+}
+
+enum PrPickerState {
+    Loading(Receiver<Result<GroupedPrList>>),
+    Ready(Box<GroupedPrList>),
+    Failed(String),
+}
+
+enum PickerDisplayRow<'a> {
+    Header(&'static str),
+    Item { flat_idx: usize, pr: &'a PrSummary },
+}
+
+impl PrPicker {
+    fn loading(rx: Receiver<Result<GroupedPrList>>) -> Self {
+        Self {
+            filter: TextInput::default(),
+            selected: 0,
+            state: PrPickerState::Loading(rx),
+        }
+    }
+
+    fn matches(&self, pr: &PrSummary) -> bool {
+        let needle = self.filter.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        let num = format!("#{}", pr.number);
+        num.contains(&needle)
+            || pr.number.to_string().contains(&needle)
+            || pr.title.to_ascii_lowercase().contains(&needle)
+            || pr.author.to_ascii_lowercase().contains(&needle)
+            || pr.head_ref.to_ascii_lowercase().contains(&needle)
+            || pr.base_ref.to_ascii_lowercase().contains(&needle)
+    }
+
+    fn flat_items(&self) -> Vec<&PrSummary> {
+        let PrPickerState::Ready(list) = &self.state else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(pr) = &list.current_branch
+            && self.matches(pr)
+        {
+            out.push(pr);
+        }
+        for pr in &list.review_requested {
+            if self.matches(pr) {
+                out.push(pr);
+            }
+        }
+        for pr in &list.mine {
+            if self.matches(pr) {
+                out.push(pr);
+            }
+        }
+        out
+    }
+
+    fn display_rows(&self) -> Vec<PickerDisplayRow<'_>> {
+        let PrPickerState::Ready(list) = &self.state else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        let mut flat_idx = 0usize;
+
+        if let Some(pr) = &list.current_branch
+            && self.matches(pr)
+        {
+            rows.push(PickerDisplayRow::Header("This branch"));
+            rows.push(PickerDisplayRow::Item { flat_idx, pr });
+            flat_idx += 1;
+        }
+
+        let review_req: Vec<&PrSummary> = list
+            .review_requested
+            .iter()
+            .filter(|pr| self.matches(pr))
+            .collect();
+        if !review_req.is_empty() {
+            rows.push(PickerDisplayRow::Header("Review requested"));
+            for pr in review_req {
+                rows.push(PickerDisplayRow::Item { flat_idx, pr });
+                flat_idx += 1;
+            }
+        }
+
+        let mine: Vec<&PrSummary> = list.mine.iter().filter(|pr| self.matches(pr)).collect();
+        if !mine.is_empty() {
+            rows.push(PickerDisplayRow::Header("Mine"));
+            for pr in mine {
+                rows.push(PickerDisplayRow::Item { flat_idx, pr });
+                flat_idx += 1;
+            }
+        }
+
+        rows
+    }
+}
+
+fn is_no_branch_pr_message(err: &anyhow::Error) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("no pull requests found")
+        || lower.contains("no pull request")
+        || lower.contains("not on any branch")
 }
 
 #[derive(Default)]
@@ -108,6 +229,7 @@ enum PrActionBar {
 struct PendingAction {
     rx: Receiver<Result<String>>,
     refresh_after: bool,
+    checkpoint_pr: Option<u64>,
 }
 
 struct JobLogView {
@@ -350,6 +472,8 @@ impl Panel {
         Self {
             target,
             lookup: None,
+            picker: None,
+            pr_fetch_job: None,
             action_bar: None,
             action_job: None,
             job_log: None,
@@ -362,7 +486,10 @@ impl Panel {
 
     pub(super) fn paste(&mut self, text: &str) {
         let clean = input::clean_paste(text, false);
-        if let Some(lookup) = &mut self.lookup {
+        if let Some(picker) = &mut self.picker {
+            picker.filter.insert(&clean);
+            picker.selected = 0;
+        } else if let Some(lookup) = &mut self.lookup {
             lookup.error = None;
             lookup.input.insert(&clean);
         } else if let Some(bar) = &mut self.action_bar {
@@ -378,7 +505,8 @@ impl Panel {
     }
 
     pub(super) fn has_lookup(&self) -> bool {
-        self.lookup.is_some()
+        self.picker.is_some()
+            || self.lookup.is_some()
             || matches!(
                 self.action_bar,
                 Some(PrActionBar::Approve { .. } | PrActionBar::Review { .. })
@@ -403,6 +531,13 @@ impl Panel {
     }
 
     pub(super) fn scroll(&mut self, delta: isize) {
+        if let Some(picker) = &mut self.picker {
+            let len = picker.flat_items().len();
+            if len > 0 {
+                picker.selected = apply_delta(picker.selected, delta, len);
+            }
+            return;
+        }
         if let Some(log) = &mut self.job_log {
             log.scroll_by(delta, 10);
             return;
@@ -416,12 +551,22 @@ impl Panel {
     pub(super) fn loading(&self) -> bool {
         matches!(self.response, Response::Loading(_))
             || self.action_job.is_some()
+            || self.pr_fetch_job.is_some()
+            || self
+                .picker
+                .as_ref()
+                .is_some_and(|p| matches!(p.state, PrPickerState::Loading(_)))
             || self.job_log.as_ref().is_some_and(|l| l.loading.is_some())
     }
 
     pub(super) fn is_refreshing(&self) -> bool {
         self.refreshing.is_some()
             || self.action_job.is_some()
+            || self.pr_fetch_job.is_some()
+            || self
+                .picker
+                .as_ref()
+                .is_some_and(|p| matches!(p.state, PrPickerState::Loading(_)))
             || self.job_log.as_ref().is_some_and(|l| l.loading.is_some())
     }
 
@@ -479,6 +624,19 @@ impl Panel {
             return None;
         };
         classify_ci_state(&pr.checks).map(|state| (pr.number, state))
+    }
+
+    pub(super) fn loaded_pr_comments(&self, pr_number: u64) -> Vec<crate::forge::Comment> {
+        let Response::Ready(page) = &self.response else {
+            return Vec::new();
+        };
+        let Ok(pr) = &page.data else {
+            return Vec::new();
+        };
+        if pr.number != pr_number {
+            return Vec::new();
+        }
+        pr.discussion.clone()
     }
 
     pub(super) fn cancel_polling(&mut self) {
@@ -547,22 +705,128 @@ impl Panel {
     pub(super) fn has_action_bar_for_test(&self) -> bool {
         self.action_bar.is_some()
     }
+
+    #[cfg(test)]
+    pub(super) fn set_picker_list_for_test(&mut self, list: GroupedPrList) {
+        self.picker = Some(PrPicker {
+            filter: TextInput::default(),
+            selected: 0,
+            state: PrPickerState::Ready(Box::new(list)),
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_picker_for_test(&self) -> bool {
+        self.picker.is_some()
+    }
 }
 
 impl App {
     pub(super) fn open_pr(&mut self) {
         self.overlay = Overlay::PullRequest;
         self.pr.lookup = None;
+        self.pr.picker = None;
         self.pr.action_bar = None;
-        if !self.pr.loading() || self.pr.target != PullRequestTarget::Current {
-            self.fetch_pr(PullRequestTarget::Current);
+        let desired_target = if self.state.scope == DiffScope::PullRequest
+            && let Some(pr_scope) = &self.state.pr_scope
+        {
+            PullRequestTarget::Number(pr_scope.number)
+        } else {
+            PullRequestTarget::Current
+        };
+        if !self.pr.loading() || self.pr.target != desired_target {
+            self.fetch_pr(desired_target);
+        }
+    }
+
+    pub(super) fn open_pr_picker(&mut self) {
+        self.overlay = Overlay::PullRequest;
+        self.pr.lookup = None;
+        self.pr.action_bar = None;
+        self.pr.job_log = None;
+        let (tx, rx) = mpsc::channel();
+        let root = self.repo.root.clone();
+        self.pr.picker = Some(PrPicker::loading(rx));
+        std::thread::spawn(move || {
+            let _ = tx.send(GitHub::default().list_grouped_prs(&root));
+        });
+    }
+
+    fn apply_fetched_pr_scope(&mut self, summary: &PrSummary, fetched: FetchedPrRefs) {
+        let (last_reviewed_head_sha, last_reviewed_base_sha) = match &self.state.pr_scope {
+            Some(prev) if prev.number == summary.number => (
+                prev.last_reviewed_head_sha.clone(),
+                prev.last_reviewed_base_sha.clone(),
+            ),
+            _ => (None, None),
+        };
+        self.state.scope = DiffScope::PullRequest;
+        self.state.pr_scope = Some(PrScopeRef {
+            number: summary.number,
+            title: summary.title.clone(),
+            url: summary.url.clone(),
+            base_ref: summary.base_ref.clone(),
+            head_ref: summary.head_ref.clone(),
+            base_sha: fetched.base_sha,
+            head_sha: fetched.head_sha,
+            local_base_ref: fetched.local_base_ref,
+            local_head_ref: fetched.local_head_ref,
+            last_reviewed_head_sha,
+            last_reviewed_base_sha,
+        });
+        let _ = self.save_review();
+        self.reload_all(false);
+    }
+
+    fn activate_picked_pr(&mut self, summary: PrSummary) {
+        let cached = vcs::cached_pr_refs(&self.repo, summary.number);
+        let opened_from_cache = cached.is_some();
+        if let Some(fetched) = cached {
+            self.apply_fetched_pr_scope(&summary, fetched);
+        }
+
+        // Spawn background fetch_pr_refs to load or refresh refs/rex-scope/pull/<n>.
+        let (tx, rx) = mpsc::channel();
+        let repo = self.repo.clone();
+        let pr_number = summary.number;
+        let base_branch = summary.base_ref.clone();
+        let remote = vcs::default_git_remote(&repo);
+        std::thread::spawn(move || {
+            let _ = tx.send(vcs::fetch_pr_refs(&repo, pr_number, &base_branch, &remote));
+        });
+        self.pr.pr_fetch_job = Some(PendingPrFetch {
+            summary: summary.clone(),
+            rx,
+        });
+
+        // Also update the PR detail target and kick off a background details refresh.
+        self.pr.target = PullRequestTarget::Number(summary.number);
+        self.pr.picker = None;
+        self.pr.lookup = None;
+        self.pr.action_bar = None;
+        self.pr.job_log = None;
+        self.start_silent_pr_refresh();
+
+        self.overlay = Overlay::None;
+        if opened_from_cache {
+            self.show_status(format!(
+                "Opened PR #{} ({}) from cache — refreshing refs in background…",
+                summary.number, summary.head_ref
+            ));
+        } else {
+            self.show_status(format!(
+                "Fetching PR #{} ({} → {}) without checkout…",
+                summary.number, summary.head_ref, summary.base_ref
+            ));
         }
     }
 
     fn fetch_pr(&mut self, target: PullRequestTarget) {
         let (tx, rx) = mpsc::channel();
         let root = self.repo.root.clone();
+        let prev_fetch = self.pr.pr_fetch_job.take();
         self.pr = Panel::receiving(target.clone(), rx);
+        self.pr.pr_fetch_job = prev_fetch;
         std::thread::spawn(move || {
             let _ = tx.send(GitHub::default().pull_request(&root, &target));
         });
@@ -632,6 +896,7 @@ impl App {
         &mut self,
         notice: String,
         refresh_after: bool,
+        checkpoint_review: bool,
         task: impl FnOnce(std::path::PathBuf, PullRequest) -> Result<String> + Send + 'static,
     ) {
         let Response::Ready(page) = &mut self.pr.response else {
@@ -640,11 +905,16 @@ impl App {
         let Ok(pr) = &page.data else {
             return;
         };
+        let pr_number = pr.number;
         let pr_clone = pr.clone();
         let root = self.repo.root.clone();
         page.notice = Some(notice);
         let (tx, rx) = mpsc::channel();
-        self.pr.action_job = Some(PendingAction { rx, refresh_after });
+        self.pr.action_job = Some(PendingAction {
+            rx,
+            refresh_after,
+            checkpoint_pr: checkpoint_review.then_some(pr_number),
+        });
         std::thread::spawn(move || {
             let _ = tx.send(task(root, pr_clone));
         });
@@ -679,21 +949,85 @@ impl App {
     pub(super) fn poll_pr_at(&mut self, now: Instant) -> bool {
         let mut changed = false;
 
+        // Background PR ref fetch completes even after closing the picker overlay.
+        if let Some(job) = &self.pr.pr_fetch_job {
+            match job.rx.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.pr.pr_fetch_job = None;
+                    self.show_error("Pull request ref fetch stopped unexpectedly.".into());
+                    changed = true;
+                }
+                Ok(result) => {
+                    let summary = self.pr.pr_fetch_job.take().unwrap().summary;
+                    match result {
+                        Ok(fetched) => {
+                            let same_shas = self.state.scope == DiffScope::PullRequest
+                                && self.state.pr_scope.as_ref().is_some_and(|p| {
+                                    p.number == summary.number
+                                        && p.base_sha == fetched.base_sha
+                                        && p.head_sha == fetched.head_sha
+                                });
+                            if !same_shas {
+                                self.apply_fetched_pr_scope(&summary, fetched);
+                            }
+                            self.show_status(format!(
+                                "PR #{} ({} → {}) ready (worktree untouched).",
+                                summary.number, summary.head_ref, summary.base_ref
+                            ));
+                        }
+                        Err(err) => {
+                            self.show_error(format!(
+                                "Could not fetch PR #{} refs: {err}",
+                                summary.number
+                            ));
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        if let Some(picker) = &mut self.pr.picker
+            && let PrPickerState::Loading(rx) = &picker.state
+        {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    picker.state = PrPickerState::Failed("Pull request list stopped".into());
+                    changed = true;
+                }
+                Ok(Ok(list)) => {
+                    picker.state = PrPickerState::Ready(Box::new(list));
+                    picker.selected = 0;
+                    changed = true;
+                }
+                Ok(Err(err)) => {
+                    picker.state = PrPickerState::Failed(format!("{err:#}"));
+                    changed = true;
+                }
+            }
+        }
+
         if let Response::Loading(rx) = &self.pr.response {
             let data = match rx.try_recv() {
-                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Empty) => return changed,
                 Err(TryRecvError::Disconnected) => {
                     Err(anyhow::anyhow!("Pull request lookup stopped"))
                 }
                 Ok(pr) => pr,
             };
             if self.overlay != Overlay::PullRequest {
+                let prev_fetch = self.pr.pr_fetch_job.take();
                 self.pr = Panel::default();
-                return false;
+                self.pr.pr_fetch_job = prev_fetch;
+                return changed;
             }
             if let Ok(pr) = &data {
                 self.sync_pr_host_threads(pr);
             }
+            let no_current_pr = self.pr.target == PullRequestTarget::Current
+                && data.as_ref().is_err_and(is_no_branch_pr_message);
             self.pr.response = Response::Ready(Box::new(Page {
                 data,
                 cursor: 0,
@@ -705,12 +1039,15 @@ impl App {
             }));
             self.resize_pr(self.last_width);
             self.pr.schedule_ci_poll(now);
+            if no_current_pr && self.pr.picker.is_none() {
+                self.open_pr_picker();
+            }
             return true;
         }
 
         if self.overlay != Overlay::PullRequest {
             self.pr.cancel_polling();
-            return false;
+            return changed;
         }
 
         let is_idle = now.saturating_duration_since(self.last_activity) >= PR_IDLE_PAUSE;
@@ -736,9 +1073,18 @@ impl App {
                 }
                 Ok(result) => {
                     let refresh_after = job.refresh_after;
+                    let checkpoint_pr = job.checkpoint_pr;
                     self.pr.action_job = None;
                     match result {
                         Ok(msg) => {
+                            if let Some(pr_num) = checkpoint_pr
+                                && let Some(pr_scope) = &mut self.state.pr_scope
+                                && pr_scope.number == pr_num
+                            {
+                                pr_scope.last_reviewed_head_sha = Some(pr_scope.head_sha.clone());
+                                pr_scope.last_reviewed_base_sha = Some(pr_scope.base_sha.clone());
+                                let _ = self.save_review();
+                            }
                             if let Response::Ready(page) = &mut self.pr.response {
                                 page.notice = Some(msg);
                             }
@@ -881,6 +1227,11 @@ impl App {
     }
 
     pub(super) fn pr_key(&mut self, key: KeyEvent) {
+        if self.pr.picker.is_some() {
+            self.pr_picker_key(key);
+            return;
+        }
+
         if let Some(lookup) = &mut self.pr.lookup {
             lookup.error = None;
             match key.code {
@@ -911,6 +1262,7 @@ impl App {
                 self.pr.cancel_polling();
                 self.overlay = Overlay::None;
             }
+            KeyCode::Char('L') => self.open_pr_picker(),
             KeyCode::Char('/') => self.pr.lookup = Some(Lookup::default()),
             KeyCode::Char('r') if !self.pr.loading() => self.fetch_pr(self.pr.target.clone()),
             KeyCode::Char('j') | KeyCode::Down => self.pr.scroll(1),
@@ -1007,6 +1359,71 @@ impl App {
         }
     }
 
+    fn pr_picker_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                let has_loaded_pr = matches!(
+                    &self.pr.response,
+                    Response::Ready(page) if page.data.is_ok()
+                );
+                self.pr.picker = None;
+                if !has_loaded_pr {
+                    self.pr.cancel_polling();
+                    self.overlay = Overlay::None;
+                }
+            }
+            KeyCode::Char('r') if ctrl => {
+                self.open_pr_picker();
+            }
+            KeyCode::Down => {
+                if let Some(picker) = &mut self.pr.picker {
+                    let len = picker.flat_items().len();
+                    if len > 0 {
+                        picker.selected = (picker.selected + 1).min(len - 1);
+                    }
+                }
+            }
+            KeyCode::Char('n') if ctrl => {
+                if let Some(picker) = &mut self.pr.picker {
+                    let len = picker.flat_items().len();
+                    if len > 0 {
+                        picker.selected = (picker.selected + 1).min(len - 1);
+                    }
+                }
+            }
+            KeyCode::Up => {
+                if let Some(picker) = &mut self.pr.picker {
+                    picker.selected = picker.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Char('p') if ctrl => {
+                if let Some(picker) = &mut self.pr.picker {
+                    picker.selected = picker.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Enter => {
+                let picked = self.pr.picker.as_ref().and_then(|picker| {
+                    let items = picker.flat_items();
+                    items
+                        .get(picker.selected.min(items.len().saturating_sub(1)))
+                        .copied()
+                        .cloned()
+                });
+                if let Some(summary) = picked {
+                    self.activate_picked_pr(summary);
+                }
+            }
+            _ => {
+                if let Some(picker) = &mut self.pr.picker
+                    && picker.filter.edit(key) == input::Edit::Changed
+                {
+                    picker.selected = 0;
+                }
+            }
+        }
+    }
+
     fn pr_action_bar_key(&mut self, key: KeyEvent) {
         let Some(mut bar) = self.pr.action_bar.take() else {
             return;
@@ -1016,10 +1433,20 @@ impl App {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
                     let body = note.trim().to_owned();
-                    self.start_pr_action("Submitting approval…".into(), true, move |root, pr| {
-                        GitHub::default().submit_review(&root, &pr, PrReviewEvent::Approve, &body)?;
-                        Ok(format!("Approved PR #{}", pr.number))
-                    });
+                    self.start_pr_action(
+                        "Submitting approval…".into(),
+                        true,
+                        true,
+                        move |root, pr| {
+                            GitHub::default().submit_review(
+                                &root,
+                                &pr,
+                                PrReviewEvent::Approve,
+                                &body,
+                            )?;
+                            Ok(format!("Approved PR #{}", pr.number))
+                        },
+                    );
                 }
                 _ => {
                     note.edit(key);
@@ -1055,10 +1482,15 @@ impl App {
                         } else {
                             "Commented on"
                         };
-                        self.start_pr_action("Submitting review…".into(), true, move |root, pr| {
-                            GitHub::default().submit_review(&root, &pr, event, &text)?;
-                            Ok(format!("{verb} PR #{}", pr.number))
-                        });
+                        self.start_pr_action(
+                            "Submitting review…".into(),
+                            true,
+                            true,
+                            move |root, pr| {
+                                GitHub::default().submit_review(&root, &pr, event, &text)?;
+                                Ok(format!("{verb} PR #{}", pr.number))
+                            },
+                        );
                     }
                     _ => {
                         body.edit(key);
@@ -1081,6 +1513,7 @@ impl App {
                     self.start_pr_action(
                         format!("Merging PR ({})…", chosen.label()),
                         true,
+                        false,
                         move |root, pr| {
                             GitHub::default().merge_pr(&root, &pr, chosen)?;
                             Ok(format!("Merged PR #{} ({})", pr.number, chosen.label()))
@@ -1102,6 +1535,7 @@ impl App {
                     self.start_pr_action(
                         format!("Re-running {name}…"),
                         true,
+                        false,
                         move |root, pr| {
                             let check = pr
                                 .checks
@@ -1181,6 +1615,13 @@ impl App {
     }
 
     pub(super) fn pr_jump(&mut self, row: usize) {
+        if let Some(picker) = &self.pr.picker {
+            let picked = picker.flat_items().get(row).copied().cloned();
+            if let Some(summary) = picked {
+                self.activate_picked_pr(summary);
+            }
+            return;
+        }
         if self.pr.job_log.is_some() || self.pr.action_bar.is_some() {
             return;
         }
@@ -1315,7 +1756,126 @@ fn draw_job_log(frame: &mut Frame<'_>, area: Rect, app: &App, log: &JobLogView) 
     }
 }
 
+fn draw_pr_picker(frame: &mut Frame<'_>, area: Rect, app: &App, picker: &PrPicker) {
+    let t = &app.theme;
+    let popup = Popup::picker(area, 100);
+    let gap = u16::from(area.height >= 16);
+    let display_rows = picker.display_rows();
+    let flat_len = picker.flat_items().len();
+    let warnings = match &picker.state {
+        PrPickerState::Ready(list) => list.warnings.as_slice(),
+        _ => &[],
+    };
+    let hint = if let Some(warning) = warnings.first() {
+        format!("↑↓ select · Enter open PR · {warning}")
+    } else if popup.capacity().width <= 54 {
+        "↑↓ · Enter open · Ctrl+R · Esc".into()
+    } else {
+        "↑↓ select · Enter open without checkout · Ctrl+R refresh · Esc close".into()
+    };
+    let body_rows = match &picker.state {
+        PrPickerState::Loading(_) | PrPickerState::Failed(_) => 1,
+        PrPickerState::Ready(_) => display_rows.len().max(1),
+    };
+    let inner = popup.draw(
+        frame,
+        app,
+        "Pull Requests",
+        &hint,
+        body_rows + 1 + gap as usize,
+    );
+    let chunks = Layout::vertical([Constraint::Length(1 + gap), Constraint::Min(1)]).split(inner);
+    popup::render_query_with_chip(
+        frame,
+        chunks[0],
+        t,
+        "Pull Requests",
+        &picker.filter,
+        "Filter by #number, title, author, or branch",
+    );
+
+    match &picker.state {
+        PrPickerState::Loading(_) => {
+            frame.render_widget(
+                Paragraph::new(" Loading pull requests…").style(Style::default().fg(t.text_muted)),
+                chunks[1],
+            );
+            return;
+        }
+        PrPickerState::Failed(err) => {
+            frame.render_widget(
+                Paragraph::new(format!(" {err}")).style(Style::default().fg(t.deleted_fg)),
+                chunks[1],
+            );
+            return;
+        }
+        PrPickerState::Ready(_) if flat_len == 0 => {
+            let msg = if picker.filter.is_empty() {
+                " No open pull requests found."
+            } else {
+                " No matching pull requests."
+            };
+            frame.render_widget(
+                Paragraph::new(msg).style(Style::default().fg(t.text_muted)),
+                chunks[1],
+            );
+            return;
+        }
+        PrPickerState::Ready(_) => {}
+    }
+
+    let clamped = picker.selected.min(flat_len.saturating_sub(1));
+    let selected_visual = display_rows
+        .iter()
+        .position(|r| matches!(r, PickerDisplayRow::Item { flat_idx, .. } if *flat_idx == clamped))
+        .unwrap_or(0);
+    let visible = chunks[1].height as usize;
+    let scroll = render::compute_scroll(selected_visual, display_rows.len(), visible);
+    let active_pr_number = (app.state.scope == DiffScope::PullRequest)
+        .then(|| app.state.pr_scope.as_ref().map(|p| p.number))
+        .flatten();
+
+    let mut list_items: Vec<ListItem<'static>> = Vec::with_capacity(visible);
+    let mut map = app.hit_map.borrow_mut();
+    for (vis_idx, row) in display_rows.iter().skip(scroll).take(visible).enumerate() {
+        let row_y = chunks[1].y.saturating_add(vis_idx as u16);
+        match row {
+            PickerDisplayRow::Header(title) => {
+                list_items.push(popup::section_header(title, t));
+            }
+            PickerDisplayRow::Item { flat_idx, pr } => {
+                map.push(
+                    Rect::new(chunks[1].x, row_y, chunks[1].width, 1),
+                    ClickTarget::OverlayItem(*flat_idx),
+                );
+                let icon = if pr.is_draft { "◌" } else { "⎇" };
+                let detail = if pr.is_draft {
+                    format!("#{} · @{} · {} · draft", pr.number, pr.author, pr.head_ref)
+                } else {
+                    format!("#{} · @{} · {}", pr.number, pr.author, pr.head_ref)
+                };
+                let checked = active_pr_number == Some(pr.number);
+                list_items.push(popup::picker_row(
+                    icon,
+                    &pr.title,
+                    &detail,
+                    checked,
+                    chunks[1].width,
+                    t,
+                    *flat_idx == clamped,
+                ));
+            }
+        }
+    }
+    frame.render_widget(List::new(list_items), chunks[1]);
+}
+
 pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    if let Some(picker) = &app.pr.picker {
+        draw_pr_picker(frame, area, app, picker);
+        return;
+    }
+
     if let Some(log) = &app.pr.job_log {
         draw_job_log(frame, area, app, log);
         return;
@@ -1348,6 +1908,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
             };
             let mut parts: Vec<&str> = Vec::with_capacity(9);
             if width <= 50 {
+                parts.push("L list");
                 parts.push("/ PR");
                 if has_links {
                     parts.push("n/N");
@@ -1361,6 +1922,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 parts.push("A/C/M");
                 parts.push("Esc");
             } else if width <= 72 {
+                parts.push("L list");
                 parts.push("/ find PR");
                 if has_links {
                     parts.push("n/N");
@@ -1375,6 +1937,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 parts.push("o");
                 parts.push("Esc");
             } else {
+                parts.push("L list");
                 parts.push("/ find PR");
                 if has_links {
                     parts.push(if pr.allow_local_jumps {

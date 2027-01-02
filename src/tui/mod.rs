@@ -138,6 +138,7 @@ pub enum ScopeMenuItem {
     Interdiff,
     PickBranch,
     PickCommit,
+    PickPullRequest,
     RecentCommit(CommitInfo),
 }
 
@@ -867,7 +868,10 @@ pub(crate) fn normalize_repo_rel_path(base_dir: &str, target: &str) -> Option<St
 }
 
 fn is_pinned_revision_scope(scope: DiffScope) -> bool {
-    matches!(scope, DiffScope::LastCommit | DiffScope::Commit)
+    matches!(
+        scope,
+        DiffScope::LastCommit | DiffScope::Commit | DiffScope::PullRequest
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1485,7 +1489,29 @@ impl App {
             DiffScope::LastCommit => "Last commit".into(),
             DiffScope::LastTurn => "Last turn".into(),
             DiffScope::Interdiff => "Since last send".into(),
+            DiffScope::PullRequest => self
+                .state
+                .pr_scope
+                .as_ref()
+                .map(|pr| format!("PR #{}", pr.number))
+                .unwrap_or_else(|| "Pull request".into()),
         }
+    }
+
+    fn pr_worktree_free_guard_message(&self) -> Option<String> {
+        if self.state.scope != DiffScope::PullRequest {
+            return None;
+        }
+        let head_ref = self
+            .state
+            .pr_scope
+            .as_ref()
+            .map(|pr| pr.head_ref.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("PR head");
+        Some(format!(
+            "PR scope is worktree-free — check out branch {head_ref} to edit or apply locally"
+        ))
     }
 
     pub fn has_active_text_input(&self) -> bool {
@@ -1752,7 +1778,7 @@ impl App {
         }
         let key = BinaryImageCacheKey {
             scope: self.state.scope,
-            active_ref: self.state.active_ref().map(str::to_owned),
+            active_ref: self.state.active_ref(),
             path: file.path.clone(),
             status: file.status,
             file_sha: file.file_sha.clone(),
@@ -2252,7 +2278,7 @@ impl App {
             candidates.push(root_rel);
         }
 
-        let active_ref = self.state.active_ref().map(str::to_owned);
+        let active_ref = self.state.active_ref();
         let pinned = is_pinned_revision_scope(self.state.scope);
 
         for rel_path in candidates {
@@ -2736,6 +2762,12 @@ impl App {
             DiffScope::LastCommit => "last commit".to_string(),
             DiffScope::LastTurn => "last turn".to_string(),
             DiffScope::Interdiff => format!("round {} interdiff", self.state.round),
+            DiffScope::PullRequest => self
+                .state
+                .pr_scope
+                .as_ref()
+                .map(|pr| format!("PR #{}", pr.number))
+                .unwrap_or_else(|| "pull request".to_string()),
         }
     }
 
@@ -4336,6 +4368,7 @@ impl App {
         }
         items.push(ScopeMenuItem::PickBranch);
         items.push(ScopeMenuItem::PickCommit);
+        items.push(ScopeMenuItem::PickPullRequest);
         for c in commits.iter().take(8) {
             items.push(ScopeMenuItem::RecentCommit(c.clone()));
         }
@@ -5930,9 +5963,13 @@ impl App {
             return;
         }
 
-        let bytes = match vcs::read_review_file_bytes(&self.repo, &self.state, rel_path)
-            .or_else(|_| vcs::read_working_file_bytes(&self.repo, rel_path))
-        {
+        let bytes = if self.state.scope == DiffScope::PullRequest {
+            vcs::read_review_file_bytes(&self.repo, &self.state, rel_path)
+        } else {
+            vcs::read_review_file_bytes(&self.repo, &self.state, rel_path)
+                .or_else(|_| vcs::read_working_file_bytes(&self.repo, rel_path))
+        };
+        let bytes = match bytes {
             Ok(b) => b,
             Err(e) => {
                 self.show_error(format!("Cannot open `{rel_path}`: {e}"));
@@ -6045,7 +6082,7 @@ impl App {
 
         let key = BinaryImageCacheKey {
             scope: self.state.scope,
-            active_ref: self.state.active_ref().map(str::to_owned),
+            active_ref: self.state.active_ref(),
             path: rel_path.to_string(),
             status: FileStatus::Modified,
             file_sha,
@@ -6587,6 +6624,7 @@ impl App {
                 (ScopeMenuItem::LastCommit, DiffScope::LastCommit) => true,
                 (ScopeMenuItem::LastTurn, DiffScope::LastTurn) => true,
                 (ScopeMenuItem::Interdiff, DiffScope::Interdiff) => true,
+                (ScopeMenuItem::PickPullRequest, DiffScope::PullRequest) => true,
                 (ScopeMenuItem::RecentCommit(c), DiffScope::Commit) => {
                     self.state.commit_ref.as_deref() == Some(c.sha.as_str())
                 }
@@ -6687,6 +6725,9 @@ impl App {
             }
             ScopeMenuItem::PickCommit => {
                 self.open_commit_picker();
+            }
+            ScopeMenuItem::PickPullRequest => {
+                self.open_pr_picker();
             }
             ScopeMenuItem::RecentCommit(commit) => {
                 self.select_commit_scope(&commit, None);
@@ -8507,6 +8548,10 @@ impl App {
                         .and_then(|p| p.groups.get(idx))
                         .cloned();
                     if let Some(group) = group {
+                        if let Some(msg) = self.pr_worktree_free_guard_message() {
+                            self.show_status(msg);
+                            return true;
+                        }
                         if self.repo.vcs != crate::model::VcsKind::Git {
                             self.show_error(
                                 "Staging commit proposals is only supported in Git repositories."
@@ -8687,6 +8732,10 @@ impl App {
     }
 
     fn apply_active_suggestion(&mut self) {
+        if let Some(msg) = self.pr_worktree_free_guard_message() {
+            self.show_status(msg);
+            return;
+        }
         let Some(thread) = self.thread_at_cursor().cloned() else {
             self.show_status("No thread at cursor.".into());
             return;
@@ -8914,6 +8963,10 @@ impl App {
     }
 
     pub fn request_open_in_editor_with_env(&mut self, editor_override: Option<&str>) {
+        if let Some(msg) = self.pr_worktree_free_guard_message() {
+            self.show_status(msg);
+            return;
+        }
         if self.focus == Focus::FileRail
             && matches!(
                 self.rail_entries().get(self.rail_index),
@@ -9179,6 +9232,7 @@ impl App {
             || disk.round != self.state.round
             || disk.snapshots != self.state.snapshots
             || disk.turn != self.state.turn
+            || disk.pr_scope != self.state.pr_scope
             || disk.rex.agent_block_id != self.state.rex.agent_block_id
             || disk.rex.viewer_block_id != self.state.rex.viewer_block_id
     }
@@ -9197,6 +9251,7 @@ impl App {
         self.state.round = fresh_state.round;
         self.state.snapshots = fresh_state.snapshots;
         self.state.turn = fresh_state.turn;
+        self.state.pr_scope = fresh_state.pr_scope;
         self.state.updated_at = fresh_state.updated_at;
         self.state.rex.agent_block_id = fresh_state.rex.agent_block_id;
         if fresh_state.rex.viewer_block_id.is_some() {

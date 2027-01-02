@@ -11,6 +11,7 @@ pub mod lsp;
 pub mod mermaid;
 pub mod model;
 pub mod plan;
+pub mod pr_rereview;
 pub mod propose;
 pub mod protocol;
 pub mod rex;

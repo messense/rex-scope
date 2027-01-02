@@ -3,10 +3,11 @@ mod notes;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rex_scope::agent::{self, DispatchMode};
+use rex_scope::forge::{Forge, GitHub, PullRequestTarget};
 use rex_scope::install::{self, InstallOptions};
 use rex_scope::model::{
-    BriefAnnotation, BriefStep, DiffScope, FileDiff, ReviewBrief, ReviewSalience, ReviewState,
-    ReviewStatus, ReviewThread, SymbolChange, ThreadStatus, review_key,
+    BriefAnnotation, BriefStep, DiffScope, FileDiff, PrScopeRef, ReviewBrief, ReviewSalience,
+    ReviewState, ReviewStatus, ReviewThread, SymbolChange, ThreadStatus, review_key,
 };
 use rex_scope::rex::{self, AgentActivity, AgentPane};
 use rex_scope::store::{self, Store};
@@ -191,6 +192,8 @@ enum ScopeArg {
     #[value(name = "last-turn")]
     LastTurn,
     Interdiff,
+    #[value(name = "pull-request")]
+    PullRequest,
 }
 
 impl From<ScopeArg> for DiffScope {
@@ -202,6 +205,7 @@ impl From<ScopeArg> for DiffScope {
             ScopeArg::Commit => DiffScope::Commit,
             ScopeArg::LastTurn => DiffScope::LastTurn,
             ScopeArg::Interdiff => DiffScope::Interdiff,
+            ScopeArg::PullRequest => DiffScope::PullRequest,
         }
     }
 }
@@ -265,6 +269,9 @@ struct ViewArgs {
     review: Option<String>,
     #[arg(long, value_enum)]
     scope: Option<ScopeArg>,
+    /// Fetch and open a GitHub pull request without checking it out
+    #[arg(long, value_name = "NUMBER")]
+    pr: Option<u64>,
     /// Keep this review in memory only and disable agent integration
     #[arg(long, conflicts_with_all = ["review", "agent_block"])]
     no_persist: bool,
@@ -281,11 +288,14 @@ enum ReviewCommands {
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
         /// Compare against a branch or revision (implies --scope branch)
-        #[arg(long, conflicts_with = "commit")]
+        #[arg(long, conflicts_with_all = ["commit", "pr"])]
         base: Option<String>,
         /// Pin a revision or compare Git trees A..B (implies --scope commit)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "pr")]
         commit: Option<String>,
+        /// Fetch and review a GitHub pull request without checking it out (implies --scope pull-request)
+        #[arg(long, value_name = "NUMBER")]
+        pr: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -834,6 +844,28 @@ fn set_review_status(store: &Store, id: &str, status: ReviewStatus) -> Result<()
     Ok(())
 }
 
+fn resolve_pr_scope(repo: &RepoContext, pr_number: u64) -> Result<PrScopeRef> {
+    if pr_number == 0 {
+        bail!("--pr requires a positive pull request number");
+    }
+    let pr = GitHub::default().pull_request(&repo.root, &PullRequestTarget::Number(pr_number))?;
+    let remote = vcs::default_git_remote(repo);
+    let fetched = vcs::fetch_pr_refs(repo, pr.number, &pr.target, &remote)?;
+    Ok(PrScopeRef {
+        number: pr.number,
+        title: pr.title,
+        url: pr.url,
+        base_ref: pr.target,
+        head_ref: pr.source,
+        base_sha: fetched.base_sha,
+        head_sha: fetched.head_sha,
+        local_base_ref: fetched.local_base_ref,
+        local_head_ref: fetched.local_head_ref,
+        last_reviewed_head_sha: None,
+        last_reviewed_base_sha: None,
+    })
+}
+
 fn cmd_review(command: ReviewCommands) -> Result<()> {
     let store = Store::new()?;
     match command {
@@ -843,11 +875,14 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
             scope,
             base,
             commit,
+            pr,
             json,
         } => {
             let repo = vcs::detect_repo(&resolve_cwd(cwd.as_deref())?)?;
             let scope = scope.map(DiffScope::from).unwrap_or_else(|| {
-                if commit.is_some() {
+                if pr.is_some() {
+                    DiffScope::PullRequest
+                } else if commit.is_some() {
                     DiffScope::Commit
                 } else if base.is_some() {
                     DiffScope::Branch
@@ -861,9 +896,19 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
             if commit.is_some() && scope != DiffScope::Commit {
                 bail!("--commit requires commit scope");
             }
+            if pr.is_some() && scope != DiffScope::PullRequest {
+                bail!("--pr requires pull-request scope");
+            }
+            if scope == DiffScope::PullRequest && pr.is_none() {
+                bail!("--scope pull-request requires --pr <NUMBER>");
+            }
             if let Some(reference) = &base {
                 vcs::resolve_commit(&repo, reference)?;
             }
+            let pr_scope = match pr {
+                Some(number) => Some(resolve_pr_scope(&repo, number)?),
+                None => None,
+            };
             let mut state = Store::fresh(
                 &repo.root.to_string_lossy(),
                 repo.vcs,
@@ -872,6 +917,7 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
             );
             state.name = name;
             state.base_ref = base;
+            state.pr_scope = pr_scope;
             if scope == DiffScope::Commit {
                 let head = match repo.vcs {
                     rex_scope::model::VcsKind::Git => "HEAD",
@@ -959,9 +1005,15 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
 }
 
 fn cmd_view(args: ViewArgs) -> Result<()> {
-    let scope = args.scope.map(DiffScope::from);
+    let mut scope = args.scope.map(DiffScope::from);
+    if args.pr.is_some() {
+        if scope.is_some_and(|s| s != DiffScope::PullRequest) {
+            bail!("--pr requires pull-request scope");
+        }
+        scope = Some(DiffScope::PullRequest);
+    }
     let store = (!args.no_persist).then(Store::new).transpose()?;
-    let (repo, state) = if let (Some(store), Some(id)) = (&store, args.review.as_deref()) {
+    let (repo, mut state) = if let (Some(store), Some(id)) = (&store, args.review.as_deref()) {
         load_review_context(store, args.cwd.as_deref(), Some(id))?
     } else {
         let dir = resolve_cwd(args.cwd.as_deref())?;
@@ -989,6 +1041,20 @@ fn cmd_view(args: ViewArgs) -> Result<()> {
         };
         (repo, state)
     };
+    if let Some(pr_number) = args.pr {
+        let mut pr_scope = resolve_pr_scope(&repo, pr_number)?;
+        if let Some(prev) = &state.pr_scope
+            && prev.number == pr_scope.number
+        {
+            pr_scope.last_reviewed_head_sha = prev.last_reviewed_head_sha.clone();
+            pr_scope.last_reviewed_base_sha = prev.last_reviewed_base_sha.clone();
+        }
+        state.scope = DiffScope::PullRequest;
+        state.pr_scope = Some(pr_scope);
+        if let Some(store) = &store {
+            store.save(&state)?;
+        }
+    }
     let launch = LaunchOptions {
         resume: args.review.is_some() && args.file.is_none() && args.symbol.is_none(),
         file: args.file,
@@ -1014,9 +1080,9 @@ fn cmd_pick(args: PickArgs) -> Result<()> {
         None => (DiffScope::Uncommitted, None, None),
     };
 
-    let mut diffs = vcs::load_diffs(&repo, scope, active_ref, snap)?;
+    let mut diffs = vcs::load_diffs(&repo, scope, active_ref.as_deref(), snap)?;
     if diffs.is_empty() && scope == DiffScope::Uncommitted {
-        let branch_diffs = vcs::load_diffs(&repo, DiffScope::Branch, active_ref, None)?;
+        let branch_diffs = vcs::load_diffs(&repo, DiffScope::Branch, active_ref.as_deref(), None)?;
         if !branch_diffs.is_empty() {
             diffs = branch_diffs;
         } else {
@@ -1068,11 +1134,12 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                 write_stdout_line(&agent::format_agent_list_json(&state, all)?)?;
             } else {
                 let snap = state.snapshot_ref(state.scope);
+                let active_ref = state.active_ref();
                 let diffs = if state.threads.iter().any(|t| {
                     t.anchor.kind != rex_scope::model::AnchorKind::File
                         && t.anchor.snippet.trim().is_empty()
                 }) {
-                    vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)
+                    vcs::load_diffs(&repo, state.scope, active_ref.as_deref(), snap)
                         .unwrap_or_default()
                 } else {
                     Vec::new()
@@ -1256,8 +1323,9 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
 
             let captured = rex_client.capture_block(&block_id, 250)?;
             let snap = state.snapshot_ref(state.scope);
+            let active_ref = state.active_ref();
             let diffs =
-                vcs::load_diffs(&repo, state.scope, state.active_ref(), snap).unwrap_or_default();
+                vcs::load_diffs(&repo, state.scope, active_ref.as_deref(), snap).unwrap_or_default();
 
             let applied = store.mutate(state.id.as_str(), |st| {
                 let count = tui::apply_harvested_replies(st, &diffs, &captured);
@@ -1412,7 +1480,8 @@ fn cmd_status(args: StatusArgs) -> Result<()> {
     let store = Store::new()?;
     let (repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
     let snap = state.snapshot_ref(state.scope);
-    let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)?;
+    let active_ref = state.active_ref();
+    let diffs = vcs::load_diffs(&repo, state.scope, active_ref.as_deref(), snap)?;
 
     let files_changed = diffs.iter().filter(|d| !d.muted).count();
     let symbols_changed: usize = diffs
@@ -1599,7 +1668,8 @@ fn cmd_propose(args: ProposeArgs) -> Result<()> {
             let (repo, state) =
                 load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
             let snap = state.snapshot_ref(state.scope);
-            let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)?;
+            let active_ref = state.active_ref();
+            let diffs = vcs::load_diffs(&repo, state.scope, active_ref.as_deref(), snap)?;
             let raw = match args.file {
                 Some(path) if path.as_os_str() != "-" => fs::read_to_string(&path)
                     .with_context(|| format!("failed to read {}", path.display()))?,

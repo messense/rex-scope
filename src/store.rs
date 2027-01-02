@@ -343,6 +343,7 @@ impl Store {
             scope,
             base_ref: None,
             commit_ref: None,
+            pr_scope: None,
             round: 1,
             snapshots: Vec::new(),
             turn: None,

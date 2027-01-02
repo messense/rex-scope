@@ -148,11 +148,11 @@ Each entry in `steps.json` requires a repo-relative `file` and a `note`, with op
 
 Install [GitHub CLI](https://cli.github.com/) and authenticate with `gh auth login` (or `gh auth login --hostname github.example.com` for GitHub Enterprise Server).
 
-Press `P` to load the current branch's pull request, checks, reviews, and inline comments. Inside the panel, press `/` to load another PR by number (`42` or `#42`) or HTTPS URL, or submit an empty input to return to the current branch. Press `n` and `N` to select an inline comment, `Enter` to jump to its code location, `Ctrl+T` to jump back, `r` to refresh, `o` to open the PR in your browser, or `Esc` to close the panel.
-
-On a CI check row, press `Enter` to inspect the GitHub Actions job log inline (with live tailing while pending, `r` to reload, `o` to open in your browser, and `Esc` to return), or press `R` to confirm a rerun. Press `A` to approve with an optional note, `C` to submit a review comment or request changes (`Tab` toggles the review type), or `M` to confirm a merge (`Tab` cycles `Squash`, `Merge`, and `Rebase`). Every GitHub write requires confirmation.
-
-All new threads start **private** (agent-only) so local questions, explanations, and agent replies never leak to GitHub. In the Threads drawer (`d`) or Send Preview (`p`), press `G` to toggle a draft between `private` and `GH draft`. Inside Send Preview (`p`), press `Ctrl+G` and confirm to post selected `GH draft` threads idempotently to the current branch's pull request. Multi-line selections inside one hunk post as inline comments, selections spanning multiple hunks or outside diff hunks fall back cleanly to quoted PR comments, and retries skip already-posted comments. Background PR and CI polling uses `ETag` conditional requests, backs off automatically when GitHub rate limits are low, and pauses after 10 minutes of inactivity until your next input.
+- **Worktree-free PR review.** Run `rex-scope view --pr 42` or `rex-scope review create --pr 42` to fetch a pull request into `refs/rex-scope/pull/42/{head,base}` and open it in `pull-request` scope without touching `HEAD`, the index, or a dirty working tree. Working-tree mutations (`A`, `Shift+O`, commit staging) are guarded while in PR scope.
+- **Grouped PR picker.** Press `P` to inspect the current branch's PR, or `L` inside `P` (or `v` → `Pull request…`) to browse PRs grouped into `This branch`, `Review requested`, and `Mine` with live filtering. When the current branch has no PR, `P` opens the picker automatically. Pressing `Enter` opens cached PR refs immediately and refreshes in the background.
+- **Multi-round PR re-review.** While reviewing a PR, press `gR` to open "Since your last review" showing fast-forward, force-push, or base-branch rebase detection, substantive changed lines (excluding muted and formatting-only files), open-comment trends, invalidated reviewed marks, and per-comment dispositions. Press `Enter` to jump to an item, or `b` to checkpoint the current PR head.
+- **Three-tier thread visibility and idempotent posting.** All new threads start **private** (agent-only) so local questions, explanations, and agent replies never leak to GitHub. In the Threads drawer (`d`) or Send Preview (`p`), press `G` to toggle a draft between `private` and `GH draft`. Inside Send Preview (`p`), press `Ctrl+G` and confirm to post selected `GH draft` threads idempotently to the pull request. Multi-line selections inside one hunk post as inline comments, selections spanning multiple hunks or outside diff hunks fall back cleanly to quoted PR comments, and retries skip already-posted comments.
+- **Checks, actions, and rate-limit hygiene.** Inside `P`, press `/` to load another PR by number (`42` or `#42`) or HTTPS URL, `n`/`N` to step through inline comments, `Enter` on a CI check row to inspect its Actions job log inline (with live tailing while pending), `R` to confirm a rerun, `A` to approve, `C` to comment or request changes (`Tab` toggles), or `M` to confirm a merge (`Tab` cycles `Squash`, `Merge`, and `Rebase`). Every GitHub write requires confirmation. Background PR and CI polling uses `ETag` conditional requests, backs off automatically when GitHub rate limits are low, and pauses after 10 minutes of inactivity until your next input.
 
 ## Shortcuts
 
@@ -201,8 +201,8 @@ Mouse controls support clicking header pills, tabs, file rail items, reviewed ma
 `view` is the default subcommand when you run `rex-scope` without arguments:
 
 ```sh
-rex-scope view [--cwd DIR] [--agent-block BLOCK] [--file PATH] [--symbol NAME] [--scope SCOPE] [--review ID]
-rex-scope view --no-persist [--cwd DIR] [--scope SCOPE]
+rex-scope view [--cwd DIR] [--agent-block BLOCK] [--file PATH] [--symbol NAME] [--scope SCOPE] [--pr NUMBER] [--review ID]
+rex-scope view --no-persist [--cwd DIR] [--scope SCOPE] [--pr NUMBER]
 ```
 
 `view` resumes the most recently updated active review for the current checkout and branch (matching `--scope` if passed), or creates one if none exists. Pass `--no-persist` for an in-memory review that discards marks and drafts on exit. That flag conflicts with `--review` and `--agent-block`. With `--review` and no `--file` or `--symbol`, `view` returns to the line you left and reopens an unfinished comment. Rex runs this command when it restores a session.
@@ -210,7 +210,7 @@ rex-scope view --no-persist [--cwd DIR] [--scope SCOPE]
 ### Manage reviews
 
 ```sh
-rex-scope review create [--cwd DIR] [--name NAME] [--scope SCOPE] [--base REF | --commit REF] [--json]
+rex-scope review create [--cwd DIR] [--name NAME] [--scope SCOPE] [--base REF | --commit REF | --pr NUMBER] [--json]
 rex-scope review list [--cwd DIR] [--all-repos] [--json]
 rex-scope review outline --review ID [--json]
 rex-scope review show ID [--json]

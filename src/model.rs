@@ -66,6 +66,7 @@ pub enum DiffScope {
     Commit,
     LastTurn,
     Interdiff,
+    PullRequest,
 }
 
 impl DiffScope {
@@ -77,6 +78,7 @@ impl DiffScope {
             Self::Commit => "commit",
             Self::LastTurn => "last-turn",
             Self::Interdiff => "interdiff",
+            Self::PullRequest => "pull-request",
         }
     }
 
@@ -92,9 +94,28 @@ impl DiffScope {
                     Self::Uncommitted
                 }
             }
-            Self::Interdiff => Self::Uncommitted,
+            Self::Interdiff | Self::PullRequest => Self::Uncommitted,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrScopeRef {
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub local_base_ref: String,
+    pub local_head_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_base_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,6 +710,8 @@ pub struct ReviewState {
     pub base_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_scope: Option<PrScopeRef>,
     pub round: u32,
     #[serde(default)]
     pub snapshots: Vec<RoundSnapshot>,
@@ -741,10 +764,14 @@ impl ReviewState {
         }
     }
 
-    pub fn active_ref(&self) -> Option<&str> {
+    pub fn active_ref(&self) -> Option<String> {
         match self.scope {
-            DiffScope::Commit => self.commit_ref.as_deref(),
-            _ => self.base_ref.as_deref(),
+            DiffScope::Commit => self.commit_ref.clone(),
+            DiffScope::PullRequest => self
+                .pr_scope
+                .as_ref()
+                .map(|pr| format!("{}..{}", pr.base_sha, pr.head_sha)),
+            _ => self.base_ref.clone(),
         }
     }
 
@@ -1016,5 +1043,46 @@ mod tests {
 
         thread.host_ref.as_mut().unwrap().deleted_on_host = true;
         assert_eq!(thread.host_badge(), Some("deleted on GH"));
+    }
+
+    #[test]
+    fn pull_request_scope_label_active_ref_and_legacy_json_compat() {
+        assert_eq!(DiffScope::PullRequest.label(), "pull-request");
+        assert_eq!(DiffScope::PullRequest.next(false), DiffScope::Uncommitted);
+        assert_eq!(DiffScope::Uncommitted.next(false), DiffScope::Branch);
+        assert_eq!(DiffScope::LastTurn.next(true), DiffScope::Interdiff);
+
+        let legacy_json = serde_json::json!({
+            "id": "rev_legacy",
+            "vcs": "git",
+            "repo_root": "/tmp/repo",
+            "scope": "uncommitted",
+            "round": 1,
+            "created_at": 10,
+            "updated_at": 10
+        });
+        let mut state: ReviewState = serde_json::from_value(legacy_json).unwrap();
+        assert!(state.pr_scope.is_none());
+
+        state.scope = DiffScope::PullRequest;
+        assert_eq!(state.active_ref(), None);
+        state.pr_scope = Some(PrScopeRef {
+            number: 42,
+            title: "Fix auth".into(),
+            url: "https://github.com/org/repo/pull/42".into(),
+            base_ref: "main".into(),
+            head_ref: "feat/auth".into(),
+            base_sha: "aaaa111".into(),
+            head_sha: "bbbb222".into(),
+            local_base_ref: "refs/rex-scope/pull/42/base".into(),
+            local_head_ref: "refs/rex-scope/pull/42/head".into(),
+            last_reviewed_head_sha: None,
+            last_reviewed_base_sha: None,
+        });
+        assert_eq!(state.active_ref().as_deref(), Some("aaaa111..bbbb222"));
+
+        let roundtrip: ReviewState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(roundtrip.pr_scope, state.pr_scope);
     }
 }

@@ -9,24 +9,29 @@ use std::sync::Mutex;
 /// working files, even when the historical path no longer exists locally.
 pub(crate) struct ReviewFiles<'a> {
     repo: &'a RepoContext,
-    revision: Option<&'a str>,
+    revision: Option<String>,
     batch: Mutex<Option<Batch>>,
 }
 
 impl<'a> ReviewFiles<'a> {
     pub(crate) fn for_state(repo: &'a RepoContext, state: &'a ReviewState) -> Self {
-        Self::new(repo, state.scope, state.active_ref())
+        let active_ref = state.active_ref();
+        Self::new(repo, state.scope, active_ref.as_deref())
     }
 
-    pub(super) fn new(repo: &'a RepoContext, scope: DiffScope, reference: Option<&'a str>) -> Self {
+    pub(super) fn new(repo: &'a RepoContext, scope: DiffScope, reference: Option<&str>) -> Self {
         let revision = match (repo.vcs, scope) {
-            (VcsKind::Git, DiffScope::LastCommit) => Some("HEAD"),
-            (VcsKind::Git, DiffScope::Commit) => {
+            (VcsKind::Git, DiffScope::LastCommit) => Some("HEAD".to_owned()),
+            (VcsKind::Git, DiffScope::Commit | DiffScope::PullRequest) => {
                 let rev = reference.unwrap_or("HEAD");
-                Some(rev.split_once("..").map_or(rev, |(_, head)| head))
+                Some(rev.split_once("..").map_or(rev, |(_, head)| head).to_owned())
             }
-            (VcsKind::Jj, DiffScope::LastCommit) => Some("@-"),
-            (VcsKind::Jj, DiffScope::Commit) => Some(reference.unwrap_or("@")),
+            (VcsKind::Jj, DiffScope::LastCommit) => Some("@-".to_owned()),
+            (VcsKind::Jj, DiffScope::Commit) => Some(reference.unwrap_or("@").to_owned()),
+            (VcsKind::Jj, DiffScope::PullRequest) => {
+                let rev = reference.unwrap_or("@");
+                Some(rev.split_once("..").map_or(rev, |(_, head)| head).to_owned())
+            }
             _ => None,
         };
         Self {
@@ -37,7 +42,7 @@ impl<'a> ReviewFiles<'a> {
     }
 
     fn read<T>(&self, path: &str, read: impl FnOnce(&mut dyn Read) -> io::Result<T>) -> Result<T> {
-        let Some(rev) = self.revision else {
+        let Some(rev) = self.revision.as_deref() else {
             return Ok(read(&mut std::fs::File::open(self.repo.root.join(path))?)?);
         };
         if self.repo.vcs == VcsKind::Jj {
@@ -207,16 +212,22 @@ mod tests {
             default_branch: Some("main".into()),
         };
         assert_eq!(
-            ReviewFiles::new(&git_repo, DiffScope::Uncommitted, None).revision,
+            ReviewFiles::new(&git_repo, DiffScope::Uncommitted, None).revision.as_deref(),
             None
         );
         assert_eq!(
-            ReviewFiles::new(&git_repo, DiffScope::LastCommit, None).revision,
+            ReviewFiles::new(&git_repo, DiffScope::LastCommit, None).revision.as_deref(),
             Some("HEAD")
         );
         assert_eq!(
-            ReviewFiles::new(&git_repo, DiffScope::Commit, Some("abc123..def456")).revision,
+            ReviewFiles::new(&git_repo, DiffScope::Commit, Some("abc123..def456")).revision.as_deref(),
             Some("def456")
+        );
+        assert_eq!(
+            ReviewFiles::new(&git_repo, DiffScope::PullRequest, Some("base111..head222"))
+                .revision
+                .as_deref(),
+            Some("head222")
         );
 
         let jj_repo = RepoContext {
@@ -225,24 +236,30 @@ mod tests {
             default_branch: None,
         };
         assert_eq!(
-            ReviewFiles::new(&jj_repo, DiffScope::Uncommitted, None).revision,
+            ReviewFiles::new(&jj_repo, DiffScope::Uncommitted, None).revision.as_deref(),
             None
         );
         assert_eq!(
-            ReviewFiles::new(&jj_repo, DiffScope::Branch, Some("main")).revision,
+            ReviewFiles::new(&jj_repo, DiffScope::Branch, Some("main")).revision.as_deref(),
             None
         );
         assert_eq!(
-            ReviewFiles::new(&jj_repo, DiffScope::LastCommit, None).revision,
+            ReviewFiles::new(&jj_repo, DiffScope::LastCommit, None).revision.as_deref(),
             Some("@-")
         );
         assert_eq!(
-            ReviewFiles::new(&jj_repo, DiffScope::Commit, Some("kxyz")).revision,
+            ReviewFiles::new(&jj_repo, DiffScope::Commit, Some("kxyz")).revision.as_deref(),
             Some("kxyz")
         );
         assert_eq!(
-            ReviewFiles::new(&jj_repo, DiffScope::Commit, None).revision,
+            ReviewFiles::new(&jj_repo, DiffScope::Commit, None).revision.as_deref(),
             Some("@")
+        );
+        assert_eq!(
+            ReviewFiles::new(&jj_repo, DiffScope::PullRequest, Some("base111..head222"))
+                .revision
+                .as_deref(),
+            Some("head222")
         );
     }
 }

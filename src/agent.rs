@@ -175,8 +175,9 @@ fn append_inline_thread(out: &mut String, thread: &ReviewThread) {
 }
 
 fn format_review_baseline(state: &ReviewState) -> String {
-    let ref_val = state
-        .active_ref()
+    let active_ref = state.active_ref();
+    let ref_val = active_ref
+        .as_deref()
         .or(state.base_ref.as_deref())
         .or(state.commit_ref.as_deref())
         .map(str::trim)
@@ -565,6 +566,7 @@ mod tests {
             scope: DiffScope::Uncommitted,
             base_ref: None,
             commit_ref: None,
+            pr_scope: None,
             round: 2,
             snapshots: vec![],
             turn: None,

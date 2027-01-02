@@ -230,6 +230,7 @@ fn scenario_app(screen: &str, width: u16) -> (TempDir, App) {
         scope: DiffScope::Uncommitted,
         base_ref: None,
         commit_ref: None,
+        pr_scope: None,
         round: scenario["round"].as_u64().unwrap() as u32,
         snapshots: Vec::new(),
         turn: None,

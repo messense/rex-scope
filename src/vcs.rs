@@ -91,6 +91,163 @@ pub struct CommitInfo {
     pub relative_time: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedPrRefs {
+    pub local_base_ref: String,
+    pub local_head_ref: String,
+    pub base_sha: String,
+    pub head_sha: String,
+}
+
+fn validate_git_ref_name(label: &str, value: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed != value
+        || value.starts_with('-')
+        || value.contains("..")
+        || value.contains("@{")
+        || value.bytes().any(|b| {
+            b == 0
+                || b < 0x20
+                || b == 0x7f
+                || b.is_ascii_whitespace()
+                || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+    {
+        bail!("invalid {label}: {value:?}");
+    }
+    Ok(())
+}
+
+pub fn default_git_remote(repo: &RepoContext) -> String {
+    if let Ok(raw) = run_cmd_capture("git", &["remote"], &repo.root, &[]) {
+        let remotes: Vec<&str> = raw.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        if remotes.contains(&"origin") {
+            return "origin".to_string();
+        }
+        if let Some(first) = remotes.first() {
+            return (*first).to_string();
+        }
+    }
+    "origin".to_string()
+}
+
+fn pr_local_refs(pr_number: u64) -> (String, String) {
+    (
+        format!("refs/rex-scope/pull/{pr_number}/base"),
+        format!("refs/rex-scope/pull/{pr_number}/head"),
+    )
+}
+
+fn resolve_git_commit_ref(root: &Path, reference: &str) -> Result<String> {
+    let rev = format!("{reference}^{{commit}}");
+    let raw = run_cmd_capture(
+        "git",
+        &["rev-parse", "--verify", "--end-of-options", &rev],
+        root,
+        &[],
+    )?;
+    let sha = raw.trim().to_string();
+    if sha.is_empty() {
+        bail!("failed to resolve commit for {reference:?}");
+    }
+    Ok(sha)
+}
+
+fn resolve_pr_shas(root: &Path, local_base_ref: &str, local_head_ref: &str) -> Result<(String, String)> {
+    let head_sha = resolve_git_commit_ref(root, local_head_ref)?;
+    let base_sha = run_cmd_capture(
+        "git",
+        &["merge-base", local_base_ref, local_head_ref],
+        root,
+        &[],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .map(Ok)
+    .unwrap_or_else(|| resolve_git_commit_ref(root, local_base_ref))?;
+    Ok((base_sha, head_sha))
+}
+
+/// Returns cached PR refs under `refs/rex-scope/pull/<n>/{base,head}` without hitting the network.
+pub fn cached_pr_refs(repo: &RepoContext, pr_number: u64) -> Option<FetchedPrRefs> {
+    if pr_number == 0 {
+        return None;
+    }
+    if repo.vcs != VcsKind::Git && !repo.root.join(".git").exists() {
+        return None;
+    }
+    let (local_base_ref, local_head_ref) = pr_local_refs(pr_number);
+    let (base_sha, head_sha) = resolve_pr_shas(&repo.root, &local_base_ref, &local_head_ref).ok()?;
+    Some(FetchedPrRefs {
+        local_base_ref,
+        local_head_ref,
+        base_sha,
+        head_sha,
+    })
+}
+
+/// Fetches a GitHub pull request into `refs/rex-scope/pull/<n>/{head,base}` without touching
+/// `HEAD`, the Git index, or the working tree.
+pub fn fetch_pr_refs(
+    repo: &RepoContext,
+    pr_number: u64,
+    base_branch: &str,
+    remote: &str,
+) -> Result<FetchedPrRefs> {
+    if pr_number == 0 {
+        bail!("pull request number must be positive");
+    }
+    if repo.vcs != VcsKind::Git && !repo.root.join(".git").exists() {
+        bail!("fetching pull request refs requires a Git repository");
+    }
+    validate_git_ref_name("remote", remote)?;
+    validate_git_ref_name("base branch", base_branch)?;
+
+    let (local_base_ref, local_head_ref) = pr_local_refs(pr_number);
+    let head_spec = format!("+refs/pull/{pr_number}/head:{local_head_ref}");
+    let base_spec = format!("+refs/heads/{base_branch}:{local_base_ref}");
+
+    if run_cmd_capture(
+        "git",
+        &["fetch", "--no-tags", remote, &head_spec, &base_spec],
+        &repo.root,
+        &[],
+    )
+    .is_err()
+    {
+        run_cmd_capture("git", &["fetch", "--no-tags", remote, &head_spec], &repo.root, &[])?;
+        let base_candidates = [
+            format!("refs/remotes/{remote}/{base_branch}"),
+            format!("refs/heads/{base_branch}"),
+            base_branch.to_string(),
+        ];
+        let base_commit = base_candidates
+            .iter()
+            .find_map(|cand| resolve_git_commit_ref(&repo.root, cand).ok())
+            .with_context(|| {
+                format!(
+                    "fetched PR #{pr_number} head, but could not resolve base branch `{base_branch}`"
+                )
+            })?;
+        run_cmd_capture(
+            "git",
+            &["update-ref", &local_base_ref, &base_commit],
+            &repo.root,
+            &[],
+        )?;
+    }
+
+    let (base_sha, head_sha) = resolve_pr_shas(&repo.root, &local_base_ref, &local_head_ref)?;
+    Ok(FetchedPrRefs {
+        local_base_ref,
+        local_head_ref,
+        base_sha,
+        head_sha,
+    })
+}
+
 /// Identify the checkout even for detached Git heads and unbookmarked jj changes.
 pub fn checkout_branch(repo: &RepoContext) -> Result<String> {
     let raw = match repo.vcs {
@@ -735,10 +892,11 @@ pub(crate) fn load_view_diffs(
     scope: DiffScope,
     previous: &mut [FileDiff],
 ) -> Result<ViewDiffs> {
+    let active_ref = state.active_ref();
     load_for_review(
         repo,
         scope,
-        state.active_ref(),
+        active_ref.as_deref(),
         state.snapshot_ref(scope),
         previous,
         Some(state),
@@ -980,14 +1138,15 @@ pub(crate) fn diff_sources(
     state: &ReviewState,
     file: &FileDiff,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let active_ref = state.active_ref();
     let target = match state.scope {
-        DiffScope::Commit | DiffScope::Branch => state.active_ref(),
+        DiffScope::Commit | DiffScope::Branch | DiffScope::PullRequest => active_ref.as_deref(),
         _ => None,
     };
     let old_path = file.old_path.as_deref().unwrap_or(&file.path);
     let snapshot = state.snapshot_ref(state.scope);
     let (before, after) = match (repo.vcs, state.scope) {
-        (VcsKind::Git, DiffScope::Commit | DiffScope::LastCommit) => {
+        (VcsKind::Git, DiffScope::Commit | DiffScope::LastCommit | DiffScope::PullRequest) => {
             let rev = target.unwrap_or("HEAD");
             match rev.split_once("..") {
                 Some((a, b)) => (a.to_owned(), Some(b.to_owned())),
@@ -1002,6 +1161,13 @@ pub(crate) fn diff_sources(
         (VcsKind::Jj, DiffScope::Commit | DiffScope::LastCommit) => {
             let rev = target.unwrap_or(if state.scope == DiffScope::Commit { "@" } else { "@-" });
             (format!("({rev})-"), Some(rev.to_owned()))
+        }
+        (VcsKind::Jj, DiffScope::PullRequest) => {
+            let rev = target.unwrap_or("@");
+            match rev.split_once("..") {
+                Some((a, b)) => (a.to_owned(), Some(b.to_owned())),
+                None => (format!("({rev})-"), Some(rev.to_owned())),
+            }
         }
         (VcsKind::Jj, DiffScope::Branch) => (target.or(repo.default_branch.as_deref()).unwrap_or("@-").into(), None),
         (VcsKind::Jj, DiffScope::LastTurn | DiffScope::Interdiff) => {
@@ -1089,6 +1255,13 @@ fn load_git_diffs(
             };
             let current_tree = capture_snapshot(repo)?;
             let raw = git_patch(&repo.root, "diff", &[snap, &current_tree])?;
+            Ok(parse_unified_diff(&raw))
+        }
+        DiffScope::PullRequest => {
+            let Some(range) = base_ref.filter(|r| r.contains("..")) else {
+                return Ok(Vec::new());
+            };
+            let raw = git_patch(&repo.root, "diff", &["--end-of-options", range, "--"])?;
             Ok(parse_unified_diff(&raw))
         }
     }
@@ -1210,6 +1383,17 @@ fn load_jj_diffs(
             run_cmd_capture(
                 "jj",
                 &["diff", "--git", "--from", &from_rev, "--to", "@"],
+                &repo.root,
+                &[],
+            )?
+        }
+        DiffScope::PullRequest => {
+            let Some((base, head)) = base_ref.and_then(|r| r.split_once("..")) else {
+                return Ok(Vec::new());
+            };
+            run_cmd_capture(
+                "jj",
+                &["diff", "--git", "--from", base, "--to", head],
                 &repo.root,
                 &[],
             )?
@@ -1720,7 +1904,8 @@ deleted file mode 100644
             DiffScope::Interdiff,
         ] {
             state.scope = scope;
-            let expected = load_diffs(&repo, scope, state.active_ref(), Some(&snap)).unwrap();
+            let active_ref = state.active_ref();
+            let expected = load_diffs(&repo, scope, active_ref.as_deref(), Some(&snap)).unwrap();
             assert_eq!(expected.len(), 1);
             let mut view = load_view_diffs(&repo, &state, scope, &mut []).unwrap();
             assert!(view.pending_hashes.contains(path), "{scope:?}");
@@ -1938,7 +2123,8 @@ deleted file mode 100644
             &root.to_string_lossy(), VcsKind::Git, None, Some(DiffScope::Commit),
         ).unwrap();
         state.commit_ref = Some(range);
-        let files = load_diffs(&repo, state.scope, state.active_ref(), None).unwrap();
+        let active_ref = state.active_ref();
+        let files = load_diffs(&repo, state.scope, active_ref.as_deref(), None).unwrap();
         let file = files.iter().find(|f| f.path == "a.rs").unwrap();
         assert_eq!(file.file_sha, sha256_bytes(source.as_bytes()));
         assert_eq!(file.symbols[0].name, "original");
@@ -2146,6 +2332,131 @@ deleted file mode 100644
                 "src/lib.rs".to_string(),
                 "src/untracked.rs".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn fetch_pr_refs_and_load_pr_diff_without_touching_dirty_worktree() {
+        let workspace = TempDir::new().unwrap();
+        let remote_dir = workspace.path().join("remote.git");
+        let author_dir = workspace.path().join("author");
+        let reviewer_dir = workspace.path().join("reviewer");
+        fs::create_dir_all(&remote_dir).unwrap();
+        fs::create_dir_all(&author_dir).unwrap();
+
+        git(&remote_dir, &["init", "--bare", "-b", "main"]);
+        git(&author_dir, &["init", "-b", "main"]);
+        git(
+            &author_dir,
+            &["remote", "add", "origin", remote_dir.to_str().unwrap()],
+        );
+        fs::create_dir_all(author_dir.join("src")).unwrap();
+        fs::write(
+            author_dir.join("src/lib.rs"),
+            "pub fn greet() -> &'static str {\n    \"hello\"\n}\n",
+        )
+        .unwrap();
+        git(&author_dir, &["add", "."]);
+        git(&author_dir, &["commit", "-m", "initial"]);
+        let main_sha = git(&author_dir, &["rev-parse", "HEAD"]).trim().to_string();
+        git(&author_dir, &["push", "origin", "main"]);
+
+        // Author creates a PR branch and pushes it as GitHub's refs/pull/42/head.
+        git(&author_dir, &["checkout", "-b", "feat/pr-42"]);
+        fs::write(
+            author_dir.join("src/lib.rs"),
+            "pub fn greet() -> &'static str {\n    \"hello from pr 42\"\n}\n\npub fn added_in_pr() -> usize {\n    42\n}\n",
+        )
+        .unwrap();
+        git(&author_dir, &["commit", "-am", "implement pr 42"]);
+        let pr_head_sha = git(&author_dir, &["rev-parse", "HEAD"]).trim().to_string();
+        git(
+            &author_dir,
+            &["push", "origin", "HEAD:refs/pull/42/head"],
+        );
+
+        // Reviewer clones origin, checks out a different branch, and has staged + unstaged + untracked changes.
+        git(
+            workspace.path(),
+            &[
+                "clone",
+                remote_dir.to_str().unwrap(),
+                reviewer_dir.to_str().unwrap(),
+            ],
+        );
+        git(&reviewer_dir, &["checkout", "-b", "wip/unrelated"]);
+        fs::write(
+            reviewer_dir.join("src/lib.rs"),
+            "pub fn greet() -> &'static str {\n    \"dirty local wip\"\n}\n",
+        )
+        .unwrap();
+        fs::write(reviewer_dir.join("staged.txt"), "staged work\n").unwrap();
+        git(&reviewer_dir, &["add", "staged.txt"]);
+        fs::write(reviewer_dir.join("untracked.txt"), "untracked work\n").unwrap();
+
+        let head_before = git(&reviewer_dir, &["symbolic-ref", "--short", "HEAD"]);
+        let status_before = git(&reviewer_dir, &["status", "--porcelain"]);
+        let worktree_lib_before = fs::read_to_string(reviewer_dir.join("src/lib.rs")).unwrap();
+
+        let repo = detect_repo(&reviewer_dir).unwrap();
+        assert!(cached_pr_refs(&repo, 42).is_none());
+        assert!(fetch_pr_refs(&repo, 0, "main", "origin").is_err());
+        assert!(fetch_pr_refs(&repo, 42, "--bad", "origin").is_err());
+        assert!(fetch_pr_refs(&repo, 42, "main", "-origin").is_err());
+
+        let fetched = fetch_pr_refs(&repo, 42, "main", "origin").unwrap();
+        assert_eq!(fetched.local_base_ref, "refs/rex-scope/pull/42/base");
+        assert_eq!(fetched.local_head_ref, "refs/rex-scope/pull/42/head");
+        assert_eq!(fetched.base_sha, main_sha);
+        assert_eq!(fetched.head_sha, pr_head_sha);
+
+        // Cached lookup resolves immediately without network.
+        assert_eq!(cached_pr_refs(&repo, 42), Some(fetched.clone()));
+
+        // Load PR diff in DiffScope::PullRequest.
+        let mut state = crate::store::Store::fresh(
+            &repo.root.to_string_lossy(),
+            repo.vcs,
+            DiffScope::PullRequest,
+            Some("wip/unrelated".into()),
+        );
+        state.pr_scope = Some(crate::model::PrScopeRef {
+            number: 42,
+            title: "PR 42".into(),
+            url: "https://github.com/org/repo/pull/42".into(),
+            base_ref: "main".into(),
+            head_ref: "feat/pr-42".into(),
+            base_sha: fetched.base_sha.clone(),
+            head_sha: fetched.head_sha.clone(),
+            local_base_ref: fetched.local_base_ref.clone(),
+            local_head_ref: fetched.local_head_ref.clone(),
+            last_reviewed_head_sha: None,
+            last_reviewed_base_sha: None,
+        });
+        assert_eq!(
+            state.active_ref().as_deref(),
+            Some(format!("{main_sha}..{pr_head_sha}").as_str())
+        );
+
+        let view = load_view_diffs(&repo, &state, DiffScope::PullRequest, &mut []).unwrap();
+        assert_eq!(view.files.len(), 1);
+        let file = &view.files[0];
+        assert_eq!(file.path, "src/lib.rs");
+        assert!(file.symbols.iter().any(|s| s.name == "added_in_pr"));
+        let pr_bytes = read_review_file_bytes(&repo, &state, "src/lib.rs").unwrap();
+        let pr_text = String::from_utf8(pr_bytes).unwrap();
+        assert!(pr_text.contains("hello from pr 42"));
+        assert!(!pr_text.contains("dirty local wip"));
+
+        // Verify HEAD, index, and dirty working tree were completely untouched.
+        assert_eq!(
+            git(&reviewer_dir, &["symbolic-ref", "--short", "HEAD"]),
+            head_before
+        );
+        assert_eq!(git(&reviewer_dir, &["status", "--porcelain"]), status_before);
+        assert_eq!(
+            fs::read_to_string(reviewer_dir.join("src/lib.rs")).unwrap(),
+            worktree_lib_before
         );
     }
 }

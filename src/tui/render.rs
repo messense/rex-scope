@@ -4308,6 +4308,7 @@ fn draw_scope_menu_overlay(
             ScopeMenuItem::Interdiff => ("Round Interdiff", "Since last dispatch".into()),
             ScopeMenuItem::PickBranch => ("Compare with Branch...", "B".into()),
             ScopeMenuItem::PickCommit => ("Pick Commit...", "C".into()),
+            ScopeMenuItem::PickPullRequest => ("Pull request…", "PR".into()),
             ScopeMenuItem::RecentCommit(c) => {
                 let detail = if max_w >= 56 && !c.relative_time.is_empty() {
                     let subject = truncate_ellipsis(&c.subject, max_w.saturating_sub(c.short_sha.width() + c.relative_time.width() + 5));
@@ -5203,6 +5204,7 @@ mod tests {
             scope: DiffScope::Uncommitted,
             base_ref: None,
             commit_ref: None,
+            pr_scope: None,
             round: 1,
             snapshots: vec![],
             turn: None,
@@ -7886,7 +7888,7 @@ mod tests {
                 app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
             }
             app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            assert_eq!(app.state.active_ref(), Some(expected.as_str()));
+            assert_eq!(app.state.active_ref().as_deref(), Some(expected.as_str()));
             assert_eq!(app.diffs.len(), 2);
             assert!(app.scope_pill_label().contains(".."));
         }
@@ -10747,7 +10749,8 @@ EOF\n",
             )
             .unwrap();
         state.commit_ref = Some(commits[1].sha.clone());
-        let diffs = crate::vcs::load_diffs(&repo, state.scope, state.active_ref(), None).unwrap();
+        let active_ref = state.active_ref();
+        let diffs = crate::vcs::load_diffs(&repo, state.scope, active_ref.as_deref(), None).unwrap();
         let mut app = App::new(repo, store, state, diffs, None, 103, &LaunchOptions::default());
         assert_eq!(app.active_symbol().map(|s| s.name.as_str()), Some("alpha"));
 
@@ -13729,5 +13732,203 @@ toggle_wrap = []
                 }
             }
         }
+    }
+
+    #[test]
+    fn pull_request_scope_renders_pr_pill_and_guards_worktree_mutations() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+        app.state.scope = DiffScope::PullRequest;
+        assert_eq!(app.scope_pill_label(), "Pull request");
+        app.state.pr_scope = Some(crate::model::PrScopeRef {
+            number: 42,
+            title: "Refactor parser".into(),
+            url: "https://github.com/org/repo/pull/42".into(),
+            base_ref: "main".into(),
+            head_ref: "feat/parser".into(),
+            base_sha: "1111111".into(),
+            head_sha: "2222222".into(),
+            local_base_ref: "refs/rex-scope/pull/42/base".into(),
+            local_head_ref: "refs/rex-scope/pull/42/head".into(),
+            last_reviewed_head_sha: None,
+            last_reviewed_base_sha: None,
+        });
+        assert_eq!(app.scope_pill_label(), "PR #42");
+        let screen = render_to_string(&app, 130, 36);
+        assert!(screen.contains("PR #42 ▾"), "{screen}");
+
+        // Shift+O ($EDITOR) is blocked with a clear worktree-free message.
+        app.request_open_in_editor_with_env(Some("echo"));
+        assert!(app.pending_editor_launch.is_none());
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("PR scope is worktree-free — check out branch feat/parser to edit or apply locally")
+        );
+
+        // ApplySuggestion (A) is blocked.
+        app.status_message = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("PR scope is worktree-free — check out branch feat/parser to edit or apply locally")
+        );
+
+        // Propose staging (Space in Finish overlay) is blocked.
+        app.state.commit_proposal = Some(crate::model::CommitProposal {
+            groups: vec![crate::model::CommitGroup {
+                id: "C1".into(),
+                message: "feat: parser".into(),
+                hunks: vec!["src/auth.rs#h1".into()],
+                staged: false,
+            }],
+            updated_at: "1".into(),
+        });
+        app.overlay = Overlay::Finish;
+        app.status_message = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("PR scope is worktree-free — check out branch feat/parser to edit or apply locally")
+        );
+        assert!(!app.state.commit_proposal.as_ref().unwrap().groups[0].staged);
+    }
+
+    #[test]
+    fn grouped_pr_picker_renders_sections_filters_and_opens_cached_pr_without_checkout() {
+        let workspace = tempfile::tempdir().unwrap();
+        let remote_dir = workspace.path().join("remote.git");
+        let author_dir = workspace.path().join("author");
+        let reviewer_dir = workspace.path().join("reviewer");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        std::fs::create_dir_all(&author_dir).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&remote_dir, &["init", "--bare", "-b", "main"]);
+        git(&author_dir, &["init", "-b", "main"]);
+        git(&author_dir, &["remote", "add", "origin", remote_dir.to_str().unwrap()]);
+        std::fs::write(author_dir.join("lib.rs"), "pub fn base() {}\n").unwrap();
+        git(&author_dir, &["add", "."]);
+        git(&author_dir, &["commit", "-m", "init"]);
+        git(&author_dir, &["push", "origin", "main"]);
+        git(&author_dir, &["checkout", "-b", "feat/cache"]);
+        std::fs::write(
+            author_dir.join("lib.rs"),
+            "pub fn base() {}\npub fn pr_feature() -> u32 { 7 }\n",
+        )
+        .unwrap();
+        git(&author_dir, &["commit", "-am", "add feature"]);
+        git(&author_dir, &["push", "origin", "HEAD:refs/pull/77/head"]);
+
+        git(
+            workspace.path(),
+            &["clone", remote_dir.to_str().unwrap(), reviewer_dir.to_str().unwrap()],
+        );
+        std::fs::write(reviewer_dir.join("lib.rs"), "pub fn dirty_local() {}\n").unwrap();
+
+        let repo = crate::vcs::detect_repo(&reviewer_dir).unwrap();
+        // Pre-populate cached ref so pressing Enter opens immediately from cache.
+        crate::vcs::fetch_pr_refs(&repo, 77, "main", "origin").unwrap();
+        let store = Store::with_root(workspace.path().join("state"));
+        let state = Store::fresh(
+            &repo.root.to_string_lossy(),
+            repo.vcs,
+            DiffScope::Uncommitted,
+            Some("main".into()),
+        );
+        let diffs = crate::vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 110, &LaunchOptions::default());
+
+        // 1. Scope menu exposes "Pull request…".
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let scope_screen = render_to_string(&app, 110, 32);
+        assert!(scope_screen.contains("Pull request…"), "{scope_screen}");
+        app.overlay = Overlay::None;
+
+        // 2. When current branch has no PR, poll_pr automatically transitions to the picker.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err(anyhow::anyhow!(
+            "gh pr failed (exit status: 1): no pull requests found for branch \"main\""
+        )))
+        .unwrap();
+        app.overlay = Overlay::PullRequest;
+        app.pr = crate::tui::pr::Panel::receiving(crate::forge::PullRequestTarget::Current, rx);
+        assert!(app.poll_pr());
+        assert!(app.pr.has_picker_for_test());
+
+        // 3. Populate grouped PR list and verify sections, right-aligned metadata, and filtering.
+        let list = crate::forge::GroupedPrList {
+            current_branch: Some(crate::forge::PrSummary {
+                number: 12,
+                title: "Current branch fix".into(),
+                author: "me".into(),
+                head_ref: "fix/local".into(),
+                base_ref: "main".into(),
+                is_draft: false,
+                updated_at: String::new(),
+                url: "https://github.com/org/repo/pull/12".into(),
+            }),
+            review_requested: vec![crate::forge::PrSummary {
+                number: 77,
+                title: "Add cache warming".into(),
+                author: "alice".into(),
+                head_ref: "feat/cache".into(),
+                base_ref: "main".into(),
+                is_draft: false,
+                updated_at: String::new(),
+                url: "https://github.com/org/repo/pull/77".into(),
+            }],
+            mine: vec![crate::forge::PrSummary {
+                number: 88,
+                title: "Draft cleanup".into(),
+                author: "me".into(),
+                head_ref: "chore/cleanup".into(),
+                base_ref: "main".into(),
+                is_draft: true,
+                updated_at: String::new(),
+                url: "https://github.com/org/repo/pull/88".into(),
+            }],
+            warnings: Vec::new(),
+        };
+        app.pr.set_picker_list_for_test(list);
+        let picker_screen = render_to_string(&app, 110, 32);
+        assert!(picker_screen.contains("[ Pull Requests ]"), "{picker_screen}");
+        assert!(picker_screen.contains("This branch"), "{picker_screen}");
+        assert!(picker_screen.contains("Review requested"), "{picker_screen}");
+        assert!(picker_screen.contains("Mine"), "{picker_screen}");
+        assert!(picker_screen.contains("#77 · @alice · feat/cache"), "{picker_screen}");
+
+        // Filter to PR #77 and press Enter.
+        for ch in "cache".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let filtered_screen = render_to_string(&app, 110, 32);
+        assert!(filtered_screen.contains("Add cache warming"), "{filtered_screen}");
+        assert!(!filtered_screen.contains("Current branch fix"), "{filtered_screen}");
+        assert!(!filtered_screen.contains("Draft cleanup"), "{filtered_screen}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.state.scope, DiffScope::PullRequest);
+        assert_eq!(app.state.pr_scope.as_ref().map(|p| p.number), Some(77));
+        assert!(app.diffs.iter().any(|f| {
+            f.path == "lib.rs" && f.symbols.iter().any(|s| s.name == "pr_feature")
+        }));
+        // Dirty working tree file remains untouched.
+        assert_eq!(
+            std::fs::read_to_string(reviewer_dir.join("lib.rs")).unwrap(),
+            "pub fn dirty_local() {}\n"
+        );
     }
 }

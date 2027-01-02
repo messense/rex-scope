@@ -342,6 +342,30 @@ pub trait Forge {
     ) -> Result<()> {
         bail!("Resolving review threads is not supported by this forge")
     }
+
+    fn list_grouped_prs(&self, _root: &Path) -> Result<GroupedPrList> {
+        bail!("Listing pull requests is not supported by this forge")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrSummary {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub is_draft: bool,
+    pub updated_at: String,
+    pub url: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GroupedPrList {
+    pub current_branch: Option<PrSummary>,
+    pub review_requested: Vec<PrSummary>,
+    pub mine: Vec<PrSummary>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -903,6 +927,43 @@ enum Status {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PrSummaryJson {
+    number: u64,
+    title: String,
+    author: Option<User>,
+    head_ref_name: String,
+    base_ref_name: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    updated_at: String,
+    url: String,
+}
+
+impl From<PrSummaryJson> for PrSummary {
+    fn from(raw: PrSummaryJson) -> Self {
+        Self {
+            number: raw.number,
+            title: raw.title,
+            author: login(raw.author),
+            head_ref: raw.head_ref_name,
+            base_ref: raw.base_ref_name,
+            is_draft: raw.is_draft,
+            updated_at: raw.updated_at,
+            url: raw.url,
+        }
+    }
+}
+
+fn is_no_branch_pr_error(err: &anyhow::Error) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("no pull requests found")
+        || lower.contains("no pull request")
+        || lower.contains("not on any branch")
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct View {
     number: u64,
     state: String,
@@ -1304,6 +1365,117 @@ impl Forge for GitHub<'_> {
             bail!("GitHub GraphQL error: {msg}");
         }
         Ok(())
+    }
+
+    fn list_grouped_prs(&self, root: &Path) -> Result<GroupedPrList> {
+        const SUMMARY_FIELDS: &str =
+            "number,title,author,headRefName,baseRefName,isDraft,updatedAt,url";
+        let mut grouped = GroupedPrList::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut successes = 0usize;
+        let mut first_fatal: Option<anyhow::Error> = None;
+
+        match self.run(root, &["pr", "view", "--json", SUMMARY_FIELDS]) {
+            Ok(bytes) => {
+                let raw: PrSummaryJson =
+                    serde_json::from_slice(&bytes).context("Invalid gh pr view response")?;
+                let summary: PrSummary = raw.into();
+                seen.insert(summary.number);
+                grouped.current_branch = Some(summary);
+                successes += 1;
+            }
+            Err(err) if is_no_branch_pr_error(&err) => {
+                // Current branch simply has no PR; not an error or warning.
+            }
+            Err(err) => {
+                grouped
+                    .warnings
+                    .push(format!("Current branch PR unavailable: {err}"));
+                if first_fatal.is_none() {
+                    first_fatal = Some(err);
+                }
+            }
+        }
+
+        match self.run(
+            root,
+            &[
+                "pr",
+                "list",
+                "--search",
+                "review-requested:@me",
+                "--state",
+                "open",
+                "--limit",
+                "25",
+                "--json",
+                SUMMARY_FIELDS,
+            ],
+        ) {
+            Ok(bytes) => {
+                let items: Vec<PrSummaryJson> =
+                    serde_json::from_slice(&bytes).context("Invalid gh pr list response")?;
+                for raw in items {
+                    let summary: PrSummary = raw.into();
+                    if seen.insert(summary.number) {
+                        grouped.review_requested.push(summary);
+                    }
+                }
+                successes += 1;
+            }
+            Err(err) => {
+                grouped
+                    .warnings
+                    .push(format!("Review-requested PRs unavailable: {err}"));
+                if first_fatal.is_none() {
+                    first_fatal = Some(err);
+                }
+            }
+        }
+
+        match self.run(
+            root,
+            &[
+                "pr",
+                "list",
+                "--author",
+                "@me",
+                "--state",
+                "open",
+                "--limit",
+                "25",
+                "--json",
+                SUMMARY_FIELDS,
+            ],
+        ) {
+            Ok(bytes) => {
+                let items: Vec<PrSummaryJson> =
+                    serde_json::from_slice(&bytes).context("Invalid gh pr list response")?;
+                for raw in items {
+                    let summary: PrSummary = raw.into();
+                    if seen.insert(summary.number) {
+                        grouped.mine.push(summary);
+                    }
+                }
+                successes += 1;
+            }
+            Err(err) => {
+                grouped
+                    .warnings
+                    .push(format!("Authored PRs unavailable: {err}"));
+                if first_fatal.is_none() {
+                    first_fatal = Some(err);
+                }
+            }
+        }
+
+        if successes == 0
+            && let Some(err) = first_fatal
+        {
+            return Err(err);
+        }
+
+        Ok(grouped)
     }
 }
 
@@ -1942,5 +2114,114 @@ esac
 
         let log = std::fs::read_to_string(&log_file).unwrap();
         assert!(log.contains("If-None-Match: \"etag-pr-909\""));
+    }
+
+    #[test]
+    fn list_grouped_prs_groups_deduplicates_and_collects_partial_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let exe = root.join("gh");
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+    if [ -f no_branch_pr ]; then
+        echo "no pull requests found for branch \"main\"" >&2
+        exit 1
+    fi
+    cat <<'JSON'
+{"number":10,"title":"Current branch PR","author":{"login":"me"},"headRefName":"feat/current","baseRefName":"main","isDraft":false,"updatedAt":"2026-01-01T00:00:00Z","url":"https://github.com/org/repo/pull/10"}
+JSON
+    exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+    case "$*" in
+    *"review-requested:@me"*)
+        if [ -f fail_review_req ]; then
+            echo "rate limited" >&2
+            exit 1
+        fi
+        cat <<'JSON'
+[
+  {"number":10,"title":"Duplicate of current","author":{"login":"me"},"headRefName":"feat/current","baseRefName":"main","isDraft":false,"updatedAt":"2026-01-01T00:00:00Z","url":"https://github.com/org/repo/pull/10"},
+  {"number":20,"title":"Needs my review","author":{"login":"alice"},"headRefName":"fix/cache","baseRefName":"main","isDraft":false,"updatedAt":"2026-01-02T00:00:00Z","url":"https://github.com/org/repo/pull/20"}
+]
+JSON
+        exit 0
+        ;;
+    *"--author @me"*)
+        if [ -f fail_mine ]; then
+            echo "api timeout" >&2
+            exit 1
+        fi
+        cat <<'JSON'
+[
+  {"number":10,"title":"Duplicate of current","author":{"login":"me"},"headRefName":"feat/current","baseRefName":"main","isDraft":false,"updatedAt":"2026-01-01T00:00:00Z","url":"https://github.com/org/repo/pull/10"},
+  {"number":20,"title":"Duplicate of review req","author":{"login":"alice"},"headRefName":"fix/cache","baseRefName":"main","isDraft":false,"updatedAt":"2026-01-02T00:00:00Z","url":"https://github.com/org/repo/pull/20"},
+  {"number":30,"title":"My draft PR","author":{"login":"me"},"headRefName":"feat/draft","baseRefName":"main","isDraft":true,"updatedAt":"2026-01-03T00:00:00Z","url":"https://github.com/org/repo/pull/30"}
+]
+JSON
+        exit 0
+        ;;
+    esac
+fi
+exit 2
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let forge = GitHub { executable: &exe };
+
+        // 1. All 3 queries succeed with strict deduplication: This branch > Review requested > Mine.
+        let grouped = forge.list_grouped_prs(root).unwrap();
+        assert!(grouped.warnings.is_empty(), "{:?}", grouped.warnings);
+        assert_eq!(grouped.current_branch.as_ref().map(|p| p.number), Some(10));
+        assert_eq!(
+            grouped
+                .review_requested
+                .iter()
+                .map(|p| p.number)
+                .collect::<Vec<_>>(),
+            vec![20]
+        );
+        assert_eq!(
+            grouped.mine.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![30]
+        );
+        assert!(grouped.mine[0].is_draft);
+
+        // 2. Branch with no PR is silent (no warning) and PR #10 now surfaces in review_requested.
+        std::fs::write(root.join("no_branch_pr"), "").unwrap();
+        let no_branch = forge.list_grouped_prs(root).unwrap();
+        assert!(no_branch.warnings.is_empty(), "{:?}", no_branch.warnings);
+        assert!(no_branch.current_branch.is_none());
+        assert_eq!(
+            no_branch
+                .review_requested
+                .iter()
+                .map(|p| p.number)
+                .collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        assert_eq!(
+            no_branch.mine.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![30]
+        );
+
+        // 3. Partial failure records a non-fatal warning while returning available sections.
+        std::fs::write(root.join("fail_review_req"), "").unwrap();
+        let partial = forge.list_grouped_prs(root).unwrap();
+        assert_eq!(partial.warnings.len(), 1);
+        assert!(partial.warnings[0].contains("rate limited"));
+        assert!(partial.review_requested.is_empty());
+        assert_eq!(
+            partial.mine.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+
+        // 4. Total failure returns Err.
+        std::fs::write(root.join("fail_mine"), "").unwrap();
+        assert!(forge.list_grouped_prs(root).is_err());
     }
 }

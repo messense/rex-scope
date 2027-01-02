@@ -1,7 +1,9 @@
-//! Compare a request snapshot to the checkout without changing the open review's scope.
+//! Compare a request snapshot to the checkout without changing the open review's scope,
+//! or summarize multi-round PR re-review changes ("Since your last review").
 use super::render::popup::Popup;
 use super::*;
-use crate::model::RoundBaseline;
+use crate::model::{PrScopeRef, RoundBaseline};
+use crate::pr_rereview::{PrCommentDisposition, PrCommentReviewRow, PrDeltaReport};
 use ratatui::{Frame, style::Style, text::Line, widgets::Paragraph};
 
 enum Item {
@@ -363,6 +365,59 @@ enum State {
     Loading(mpsc::Receiver<Result<Report>>),
     Failed(String),
     Ready(Report),
+    PrLoading {
+        pr_number: u64,
+        has_checkpoint: bool,
+        rx: mpsc::Receiver<Result<PrDeltaReport>>,
+    },
+    PrReady {
+        has_checkpoint: bool,
+        report: Box<PrDeltaReport>,
+    },
+}
+
+enum PrDeltaItem<'a> {
+    Invalidated {
+        file: &'a str,
+        symbol: Option<&'a str>,
+    },
+    Comment(&'a PrCommentReviewRow),
+}
+
+impl PrDeltaReport {
+    fn items(&self) -> Vec<PrDeltaItem<'_>> {
+        let mut out = Vec::with_capacity(self.invalidated_reviewed.len() + self.comments.len());
+        for (file, sym) in &self.invalidated_reviewed {
+            out.push(PrDeltaItem::Invalidated {
+                file: file.as_str(),
+                symbol: sym.as_deref(),
+            });
+        }
+        for comment in &self.comments {
+            out.push(PrDeltaItem::Comment(comment));
+        }
+        out
+    }
+
+    fn item_label(item: &PrDeltaItem<'_>) -> String {
+        match item {
+            PrDeltaItem::Invalidated { file, symbol: Some(sym) } => {
+                format!("↻ recheck  {file}::{sym}")
+            }
+            PrDeltaItem::Invalidated { file, symbol: None } => {
+                format!("↻ recheck  {file}")
+            }
+            PrDeltaItem::Comment(row) => {
+                format!(
+                    "{}  [{}]  {}  {}",
+                    row.id,
+                    row.disposition.label(),
+                    row.location,
+                    row.summary
+                )
+            }
+        }
+    }
 }
 
 pub(super) struct Panel {
@@ -378,20 +433,39 @@ impl Panel {
         self.detail.is_some()
     }
     pub(super) fn loading(&self) -> bool {
-        matches!(self.state, State::Loading(_))
+        matches!(self.state, State::Loading(_) | State::PrLoading { .. })
+    }
+
+    fn is_pr_mode(&self) -> bool {
+        matches!(self.state, State::PrLoading { .. } | State::PrReady { .. })
     }
 
     pub(super) fn poll(&mut self) -> bool {
-        let State::Loading(rx) = &self.state else {
-            return false;
-        };
-        self.state = match rx.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(_) => State::Failed("Comparison stopped.".into()),
-            Ok(Err(e)) => State::Failed(format!("Cannot compare this snapshot. {e:#}")),
-            Ok(Ok(report)) => State::Ready(report),
-        };
-        true
+        match &self.state {
+            State::Loading(rx) => {
+                self.state = match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => return false,
+                    Err(_) => State::Failed("Comparison stopped.".into()),
+                    Ok(Err(e)) => State::Failed(format!("Cannot compare this snapshot. {e:#}")),
+                    Ok(Ok(report)) => State::Ready(report),
+                };
+                true
+            }
+            State::PrLoading { has_checkpoint, rx, .. } => {
+                let has_checkpoint = *has_checkpoint;
+                self.state = match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => return false,
+                    Err(_) => State::Failed("PR re-review comparison stopped.".into()),
+                    Ok(Err(e)) => State::Failed(format!("Cannot compare PR rounds. {e:#}")),
+                    Ok(Ok(report)) => State::PrReady {
+                        has_checkpoint,
+                        report: Box::new(report),
+                    },
+                };
+                true
+            }
+            _ => false,
+        }
     }
 
     fn scroll(&mut self, delta: isize, page: usize) {
@@ -399,6 +473,9 @@ impl Panel {
             *offset = apply_delta(*offset, delta, rows.len().saturating_sub(page) + 1);
         } else if let State::Ready(report) = &self.state {
             self.selected = apply_delta(self.selected, delta, report.items.len());
+        } else if let State::PrReady { report, .. } = &self.state {
+            let len = report.invalidated_reviewed.len() + report.comments.len();
+            self.selected = apply_delta(self.selected, delta, len);
         }
     }
 
@@ -406,6 +483,18 @@ impl Panel {
         let theme = &app.theme;
         let popup = Popup::new(area, 108);
         let width = popup.capacity().width as usize;
+
+        if let State::PrLoading { pr_number, .. } = &self.state {
+            let title = format!("PR #{pr_number} · Since your last review");
+            let inner = popup.draw(frame, app, &title, "Esc close", 1);
+            frame.render_widget(Paragraph::new("Comparing PR changes…"), inner);
+            return;
+        }
+        if let State::PrReady { has_checkpoint, report } = &self.state {
+            self.draw_pr_delta(frame, popup, app, *has_checkpoint, report);
+            return;
+        }
+
         let title = format!("Round {} → checkout", self.number);
         let multi_rounds = app.state.snapshots.len() > 1;
         let compact = width < 60;
@@ -460,6 +549,7 @@ impl Panel {
                 return;
             }
             State::Ready(report) => report,
+            State::PrLoading { .. } | State::PrReady { .. } => return,
         };
         let hint = build_hint(!report.items.is_empty(), report.can_jump(self.selected, app));
         let recheck = report.reviewed.map_or("—".into(), |n| n.to_string());
@@ -517,6 +607,131 @@ impl Panel {
         }
         frame.render_widget(Paragraph::new(rows), inner);
     }
+
+    fn draw_pr_delta(
+        &self,
+        frame: &mut Frame<'_>,
+        popup: Popup,
+        app: &App,
+        has_checkpoint: bool,
+        report: &PrDeltaReport,
+    ) {
+        let theme = &app.theme;
+        let width = popup.capacity().width as usize;
+        let title = if has_checkpoint {
+            format!("PR #{} · Since your last review", report.pr_number)
+        } else {
+            format!("PR #{} · Since base (no checkpoint yet)", report.pr_number)
+        };
+        let items = report.items();
+        let compact = width < 64;
+        let mut hint_parts = Vec::with_capacity(4);
+        if !items.is_empty() {
+            hint_parts.push("Enter jump");
+        }
+        hint_parts.push(if compact { "b mark" } else { "b checkpoint" });
+        hint_parts.push(if compact { "r" } else { "r refresh" });
+        hint_parts.push(if compact { "Esc" } else { "Esc close" });
+        let hint = hint_parts.join("  ");
+
+        let mut rows: Vec<Line<'static>> = Vec::new();
+        let history_color = if report.history.is_rewritten() {
+            theme.changed_fg
+        } else {
+            theme.added_fg
+        };
+        let history_prefix = if report.history.is_rewritten() {
+            "⚠ "
+        } else {
+            "● "
+        };
+        for wrapped in render::wrap_display_text(
+            &format!("{history_prefix}{}", report.history.badge()),
+            width,
+            width,
+        ) {
+            rows.push(Line::styled(wrapped, Style::default().fg(history_color)));
+        }
+
+        let mut exclusions = Vec::new();
+        if report.excluded_muted_files > 0 {
+            exclusions.push(format!("{} muted excluded", report.excluded_muted_files));
+        }
+        if report.formatting_only_files > 0 {
+            exclusions.push(format!(
+                "{} formatting-only excluded",
+                report.formatting_only_files
+            ));
+        }
+        let lines_summary = if exclusions.is_empty() {
+            format!(
+                "Substantive lines: {} of {}  ·  Comments: {} → {} open  ·  Recheck: {}",
+                report.substantive_lines,
+                report.total_changed_lines,
+                report.open_before,
+                report.open_after,
+                report.invalidated_reviewed.len(),
+            )
+        } else {
+            format!(
+                "Substantive lines: {} of {} ({})  ·  Comments: {} → {} open  ·  Recheck: {}",
+                report.substantive_lines,
+                report.total_changed_lines,
+                exclusions.join(", "),
+                report.open_before,
+                report.open_after,
+                report.invalidated_reviewed.len(),
+            )
+        };
+        for wrapped in render::wrap_display_text(&lines_summary, width, width) {
+            rows.push(Line::styled(wrapped, Style::default().fg(theme.accent)));
+        }
+
+        if popup.capacity().height >= 12 {
+            rows.push(Line::default());
+        }
+        if items.is_empty() {
+            rows.push(Line::styled(
+                "No invalidated marks or comments to review.",
+                Style::default().fg(theme.text_dim),
+            ));
+        }
+
+        let inner = popup.draw(frame, app, &title, &hint, rows.len() + items.len());
+        let mut map = app.hit_map.borrow_mut();
+        let visible = (inner.height as usize).saturating_sub(rows.len());
+        let clamped = self.selected.min(items.len().saturating_sub(1));
+        let start = render::compute_scroll(clamped, items.len(), visible);
+        for (idx, item) in items.iter().enumerate().skip(start).take(visible) {
+            map.push(
+                Rect::new(inner.x, inner.y + rows.len() as u16, inner.width, 1),
+                ClickTarget::OverlayItem(idx),
+            );
+            let selected = idx == clamped;
+            let prefix = if selected { "▸ " } else { "  " };
+            let label = render::truncate_ellipsis(
+                &PrDeltaReport::item_label(item),
+                width.saturating_sub(2),
+            );
+            let style = if selected {
+                render::list_selection_style(theme, true, true)
+            } else {
+                let fg = match item {
+                    PrDeltaItem::Invalidated { .. } => theme.changed_fg,
+                    PrDeltaItem::Comment(row) => match row.disposition {
+                        PrCommentDisposition::Resolved => theme.added_fg,
+                        PrCommentDisposition::CodeChangedCheckIt
+                        | PrCommentDisposition::NotFoundCheckIt => theme.changed_fg,
+                        PrCommentDisposition::RepliedCodeUnchanged => theme.accent,
+                        PrCommentDisposition::NoAnswer => theme.text,
+                    },
+                };
+                Style::default().fg(fg)
+            };
+            rows.push(Line::styled(format!("{prefix}{label}"), style));
+        }
+        frame.render_widget(Paragraph::new(rows), inner);
+    }
 }
 
 impl App {
@@ -533,6 +748,12 @@ impl App {
     }
 
     pub(super) fn show_round(&mut self, index: usize) {
+        if self.state.scope == DiffScope::PullRequest
+            && let Some(pr) = self.state.pr_scope.clone()
+        {
+            self.show_pr_delta(pr);
+            return;
+        }
         let Some(snap) = self.state.snapshots.get(index).cloned() else {
             self.show_status("No round snapshot yet. Send a review to capture one.".into());
             return;
@@ -568,6 +789,127 @@ impl App {
         }
     }
 
+    fn show_pr_delta(&mut self, pr: PrScopeRef) {
+        self.clear_status();
+        let has_checkpoint = pr.last_reviewed_head_sha.is_some();
+        let pr_number = pr.number;
+        let pr_comments = self.pr.loaded_pr_comments(pr_number);
+        let state = self.state.clone();
+        let repo = self.repo.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rounds = Some(Panel {
+            index: 0,
+            number: self.state.round,
+            selected: 0,
+            detail: None,
+            state: State::PrLoading {
+                pr_number,
+                has_checkpoint,
+                rx,
+            },
+        });
+        if let Err(e) = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let _ = tx.send(crate::pr_rereview::compute_pr_delta_report(
+                    &repo,
+                    &state,
+                    &pr,
+                    &pr_comments,
+                ));
+            })
+        {
+            self.rounds = None;
+            self.show_error(format!("Cannot start PR comparison: {e}"));
+        }
+    }
+
+    fn jump_to_pr_delta_selected(&mut self) {
+        enum JumpTarget {
+            Thread(Box<ReviewThread>),
+            FileLine {
+                file: String,
+                symbol: Option<String>,
+                line: Option<u32>,
+            },
+        }
+
+        let target = {
+            let Some(panel) = &self.rounds else { return };
+            let State::PrReady { report, .. } = &panel.state else {
+                return;
+            };
+            let items = report.items();
+            let Some(item) = items.get(panel.selected) else {
+                return;
+            };
+            match item {
+                PrDeltaItem::Invalidated { file, symbol } => JumpTarget::FileLine {
+                    file: (*file).to_owned(),
+                    symbol: symbol.map(ToOwned::to_owned),
+                    line: None,
+                },
+                PrDeltaItem::Comment(row) => {
+                    if let Some(thread) = self
+                        .state
+                        .threads
+                        .iter()
+                        .find(|t| t.id.as_str() == row.id)
+                        .cloned()
+                    {
+                        JumpTarget::Thread(Box::new(thread))
+                    } else {
+                        JumpTarget::FileLine {
+                            file: row.file.clone(),
+                            symbol: None,
+                            line: row.line,
+                        }
+                    }
+                }
+            }
+        };
+
+        self.rounds = None;
+        match target {
+            JumpTarget::Thread(thread) => self.jump_to_thread(&thread),
+            JumpTarget::FileLine { file, symbol, line } => {
+                let resolved_line = line.or_else(|| {
+                    symbol.as_deref().and_then(|sym_id| {
+                        self.diffs
+                            .iter()
+                            .find(|d| d.path == file)
+                            .and_then(|d| {
+                                d.symbols
+                                    .iter()
+                                    .find(|s| s.id == sym_id)
+                                    .map(|s| d.working_line(s))
+                            })
+                    })
+                });
+                self.push_jump_origin();
+                self.open_repo_file(&file, resolved_line);
+            }
+        }
+    }
+
+    fn checkpoint_pr_review(&mut self) {
+        let Some(pr_scope) = &mut self.state.pr_scope else {
+            return;
+        };
+        pr_scope.last_reviewed_head_sha = Some(pr_scope.head_sha.clone());
+        pr_scope.last_reviewed_base_sha = Some(pr_scope.base_sha.clone());
+        let pr_num = pr_scope.number;
+        let short = pr_scope
+            .head_sha
+            .get(..7)
+            .unwrap_or(&pr_scope.head_sha)
+            .to_owned();
+        let pr_clone = pr_scope.clone();
+        let _ = self.save_review();
+        self.show_pr_delta(pr_clone);
+        self.show_status(format!("Checkpointed PR #{pr_num} review at {short}."));
+    }
+
     pub(super) fn layout_round_detail(&mut self, width: u16) {
         let Some(panel) = &self.rounds else { return };
         let State::Ready(report) = &panel.state else {
@@ -587,6 +929,30 @@ impl App {
             return;
         };
         let page = self.hit_map.borrow().popup_height.max(1);
+        if panel.is_pr_mode() {
+            match key {
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Char('q') => {
+                    self.rounds = None;
+                }
+                KeyCode::Char('r') if !panel.loading() => {
+                    if let Some(pr) = self.state.pr_scope.clone() {
+                        self.show_pr_delta(pr);
+                    }
+                }
+                KeyCode::Char('b') if !panel.loading() => {
+                    self.checkpoint_pr_review();
+                }
+                KeyCode::Down | KeyCode::Char('j') => panel.scroll(1, page),
+                KeyCode::Up | KeyCode::Char('k') => panel.scroll(-1, page),
+                KeyCode::PageDown | KeyCode::Char(' ') => panel.scroll(page as isize, page),
+                KeyCode::PageUp => panel.scroll(-(page as isize), page),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('t') => {
+                    self.jump_to_pr_delta_selected();
+                }
+                _ => {}
+            }
+            return;
+        }
         match key {
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Char('q') => {
                 if panel.detail.take().is_none() {
@@ -749,7 +1115,8 @@ mod tests {
             git(&["rev-parse", "HEAD^"]),
             git(&["rev-parse", "HEAD"])
         ));
-        let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), None).unwrap();
+        let active_ref = state.active_ref();
+        let diffs = vcs::load_diffs(&repo, state.scope, active_ref.as_deref(), None).unwrap();
         let sym = &diffs[0].symbols[0];
         state.mark_reviewed(review_key("demo.rs", Some(&sym.id)), sym.span_hash.clone());
         let anchor = ThreadAnchor {
@@ -999,5 +1366,137 @@ mod tests {
         assert!(empty_two.contains("[ ] round"), "{empty_two}");
         assert!(!empty_two.contains("Enter view"), "{empty_two}");
         assert!(!empty_two.contains("t jump"), "{empty_two}");
+    }
+
+    #[test]
+    fn gr_in_pr_scope_shows_since_your_last_review_delta_jumps_and_checkpoints() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(dir.join("demo.rs"), "pub fn verify() -> i32 {\n    1\n}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        git(&["checkout", "-qb", "feat/pr"]);
+        fs::write(dir.join("demo.rs"), "pub fn verify() -> i32 {\n    2\n}\n").unwrap();
+        git(&["commit", "-qam", "round 1"]);
+        let r1_head = git(&["rev-parse", "HEAD"]);
+
+        let repo = vcs::detect_repo(dir).unwrap();
+        let r1_diffs = vcs::load_diffs(
+            &repo,
+            DiffScope::PullRequest,
+            Some(&format!("{base_sha}..{r1_head}")),
+            None,
+        )
+        .unwrap();
+        let verify_sym = &r1_diffs[0].symbols[0];
+
+        // Force-push round 2 (amend round 1 commit on same base).
+        fs::write(dir.join("demo.rs"), "pub fn verify() -> i32 {\n    3\n}\n").unwrap();
+        git(&["commit", "--amend", "-qam", "round 2 force-pushed"]);
+        let r2_head = git(&["rev-parse", "HEAD"]);
+
+        let mut state = Store::fresh(
+            dir.to_str().unwrap(),
+            repo.vcs,
+            DiffScope::PullRequest,
+            Some("feat/pr".into()),
+        );
+        state.pr_scope = Some(PrScopeRef {
+            number: 42,
+            title: "Verify PR".into(),
+            url: "https://github.com/org/repo/pull/42".into(),
+            base_ref: "main".into(),
+            head_ref: "feat/pr".into(),
+            base_sha: base_sha.clone(),
+            head_sha: r2_head.clone(),
+            local_base_ref: "refs/rex-scope/pull/42/base".into(),
+            local_head_ref: "refs/rex-scope/pull/42/head".into(),
+            last_reviewed_head_sha: Some(r1_head.clone()),
+            last_reviewed_base_sha: Some(base_sha.clone()),
+        });
+        state.mark_reviewed(
+            review_key("demo.rs", Some(&verify_sym.id)),
+            verify_sym.span_hash.clone(),
+        );
+        let anchor = ThreadAnchor {
+            kind: AnchorKind::Lines,
+            start_line: 2,
+            end_line: 2,
+            symbol_path: Some(verify_sym.id.clone()),
+            ..ThreadAnchor::file(&r1_diffs[0])
+        };
+        store::add_thread(
+            &mut state,
+            anchor,
+            ThreadIntent::Fix,
+            "Check return value".into(),
+            None,
+        );
+
+        let active_ref = state.active_ref();
+        let diffs = vcs::load_diffs(&repo, state.scope, active_ref.as_deref(), None).unwrap();
+        let store = Store::with_root(dir.join("state"));
+        store.create(&state).unwrap();
+        let mut app = App::new(
+            repo,
+            store,
+            state,
+            diffs,
+            None,
+            110,
+            &LaunchOptions::default(),
+        );
+
+        let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        app.handle_key(key('g'));
+        app.handle_key(key('R'));
+        wait_for_report(&mut app);
+
+        let out = screen(&mut app, 110, 28);
+        assert!(out.contains("PR #42 · Since your last review"), "{out}");
+        assert!(out.contains("Force-pushed"), "{out}");
+        assert!(out.contains("Substantive lines:"), "{out}");
+        assert!(out.contains("Comments: 1 → 1 open"), "{out}");
+        assert!(out.contains("↻ recheck  demo.rs::"), "{out}");
+        assert!(out.contains("code changed, check it"), "{out}");
+
+        // Press 'b' to checkpoint at r2_head.
+        app.handle_key(key('b'));
+        wait_for_report(&mut app);
+        assert_eq!(
+            app.state
+                .pr_scope
+                .as_ref()
+                .and_then(|p| p.last_reviewed_head_sha.as_deref()),
+            Some(r2_head.as_str())
+        );
+
+        // Press Enter on first item to jump directly to demo.rs.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.rounds.is_none());
+        assert_eq!(app.active_file().map(|f| f.path.as_str()), Some("demo.rs"));
     }
 }

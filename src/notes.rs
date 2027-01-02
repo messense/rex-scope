@@ -69,7 +69,8 @@ pub struct NoteInput {
 fn review_diffs(store: &Store, review: &str) -> Result<(ReviewState, Vec<FileDiff>)> {
     let (repo, state) = load_review_context(store, None, Some(review))?;
     let snap = state.snapshot_ref(state.scope);
-    let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)?;
+    let active_ref = state.active_ref();
+    let diffs = vcs::load_diffs(&repo, state.scope, active_ref.as_deref(), snap)?;
     Ok((state, diffs))
 }
 
