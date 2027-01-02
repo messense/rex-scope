@@ -10,7 +10,7 @@ A symbol-first, agent-paired code review TUI and plugin for [Rex](https://www.su
 
 - **Symbol-first diffs.** Browse changed functions, structs, impls, classes, configuration keys, and Markdown headings across 22 Tree-sitter grammars. Switch between Symbol Tree, Symbol Diff, and Unified or Split Full File Diff.
 - **Two-way agent review loop.** Pair with coding agents in Rex (`claude`, `codex`, `agy`, `antigravity`, `gemini`, `opencode`, `pi`, `crush`, `vibe`, `copilot`). Curate feedback batches, separate read-only questions from actionable edits, and queue delivery safely while an agent is busy or has an unsent draft.
-- **Walkthrough briefs and inline notes.** Render Markdown briefs with grouped review steps, `Focus` and `Low` salience signals, and anchored agent notes.
+- **Walkthrough briefs and inline notes.** Render Markdown briefs with grouped review steps, `Start here` and `Skim` priorities, and anchored agent notes.
 - **Git, Jujutsu, and GitHub pull requests.** Review `uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff` scopes without modifying your index or working tree. Switch Git worktrees or submodules in place and inspect GitHub pull requests through `gh`.
 - **Search, LSP, and editor handoff.** Open any repository file with `Ctrl+P`, search changed files or the worktree, inspect LSP hover and definitions, sync Rex's read-only file viewer, or jump into `$EDITOR` and external diff tools.
 - **Native Rex integration.** Match Rex terminal colors, also when they switch between light and dark, and reopen the review where you left it after Rex restarts. Expose Rex command palette actions, emit OSC 7501 status and OSC 7577 resume metadata, and use keyboard or mouse controls on macOS, Linux, and Windows.
@@ -90,7 +90,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 - **File rail and grouping.** With a Brief, files appear under `Start here`, `Then`, and `Skim`, in the order the agent suggests. Otherwise they appear in folders, and core source files appear ahead of tests and configuration. Lockfiles, snapshots, and generated assets stay under a muted group (`M` toggles them). Press `gt` to show or hide test files in Changes (saved per repository unless using `--no-persist`). Narrow panes (`< 96` columns) collapse the rail into a clickable `Files` tab.
 - **Languages and symbols.** With default features, `rex-scope` parses symbols and syntax for Bash, C, C++, C#, CUDA, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript, TSX, and Zig. Configuration navigation covers HCL (`.hcl`, `.tf`, `.tfvars`, `.tofu`, `.tofuvars`), TOML, YAML, and JSON. Markdown uses heading navigation, and other text files use fallback highlighting. Changed lines outside every symbol, such as imports, are listed as `lines` entries, so they can be reviewed too.
 - **Diff scopes.** Press `v` for the scope menu, `B` to compare against a branch, `C` to pick a commit, or `Shift+Tab` to cycle scopes (`uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff`). `last-turn` shows what changed since the linked agent last started working, and `interdiff` what changed since you last sent comments. In the Git commit picker (`C`), press `Space` on one commit and `Enter` on another (`Ctrl+Space` while filtering) to compare two trees. The CLI also accepts `--commit A..B`.
-- **Folding and context.** Press `Z` or click the file header to fold or unfold all visible hunks or symbols. Press `Enter` on a hunk header or click it to toggle that hunk. Press `Left` or `Backspace` inside a hunk to fold it, and `Right` on its header to expand it. On an unchanged context gap, press `e` to reveal up to 10 lines, `Enter` to expand the full gap, or `E` to toggle all context.
+- **Folding and context.** Press `Z` or click the file header to fold or unfold all visible hunks or symbols. Press `Enter` on a hunk header or click it to toggle that hunk. Press `Left`, `Backspace`, or `Delete` inside a hunk to fold it, and `Right` on its header to expand it. When there is nothing left to fold or expand, `Left` and `Right` switch between the file rail and the main pane. On an unchanged context gap, press `e` to reveal up to 10 lines, `Enter` to expand the full gap, or `E` to toggle all context.
 - **Reviewed marks and filtering.** Press `Space` to mark a symbol, file, or folder as reviewed, or `V` to mark the active file. Marks hash file content and invalidate automatically when the code changes. Use `g]` and `g[` to move between unreviewed items, `gA` to auto-advance after marking, and `gU` to hide reviewed files while keeping unresolved threads visible. Type `g/` to filter the Changes rail with space-separated fragments and `!` exclusions (for example, `src/ tests/ !generated`).
 - **Paging.** `PageUp` and `PageDown` scroll a page, and `Ctrl+U` and `Ctrl+D` half a page. Clicking a line never scrolls the view, and switching back to a file returns to where you left it.
 - **Jump history.** Press `gb` and `gF` (or `Alt+Left` and `Alt+Right`) to move backward and forward across searches, definitions, notes, and walkthrough steps.
@@ -120,7 +120,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 
 Agents can attach a Markdown walkthrough brief and inline annotations to guide your review.
 
-- **Briefs and walkthroughs.** Press `b` to expand or collapse the Brief, scroll it with `Alt+Up` and `Alt+Down`, and jump to steps with `1` through `9` or by clicking. Press `gw` and `gW` to step forward and backward through the full walkthrough, including grouped steps beyond nine. Press `I` to filter the file list to `Focus` items.
+- **Briefs and walkthroughs.** Press `b` to expand or collapse the Brief, scroll it with `Alt+Up` and `Alt+Down`, and jump to steps with `1` through `9` or by clicking. Press `gw` and `gW` to step forward and backward through the full walkthrough, including grouped steps beyond nine. Press `I` to filter the file list to `Start here` items.
 - **Agent notes.** A diamond beside a symbol marks an inline note. Notes start hidden and do not change review progress or outgoing threads. Press `ga` to show or hide notes, `gn` and `gN` to jump between them, `gq` to start a question quoting the focused note, and `gx` to dismiss it.
 
 Agents can inspect the patch-free review outline first, then publish a grouped walkthrough or inline notes using the exact review and symbol IDs:
@@ -174,18 +174,18 @@ Press `?` for the keys that matter on the current row, `?` again for all shortcu
 | Category | Keys | Action |
 | --- | --- | --- |
 | Navigation | `j`, `k`, `Up`, `Down`, `PageUp`, `PageDown`, `Ctrl+U`, `Ctrl+D`, `gg`, `G`, `Home`, `End` | Move cursor, scroll a page or half a page, jump to top or bottom |
-| Hierarchy and views | `Enter`, `l`, `h`, `Left`, `Backspace`, `f`, `1`, `2`, `3` | Expand or collapse, open file diff, switch view mode |
+| Hierarchy and views | `Enter`, `l`, `Right`, `h`, `Left`, `Backspace`, `Delete`, `Tab`, `f`, `1`, `2`, `3`, `F` | Expand, collapse, or switch pane, open file diff, switch view mode |
 | Diff display | `\|`, `Z`, `e`, `E`, `u`, `[`, `]`, `z`, `M`, `gt` | Unified or Split, fold file, expand gap or all context, unchanged symbols, previous or next file, toggle rail, muted files, test files |
 | Long lines | `w`, `g~`, `H`, `L`, `0`, `<`, `>` | Toggle wrap, reset adaptive wrap, pan horizontally, reset pan, resize file rail |
 | Explore | `4`, `Ctrl+G`, `Ctrl+F`, `:`, `(`, `)`, `m`, `W`, `D`, `P` | All Files, worktree search, find in file, go to line, jump hunks, Markdown preview or image view mode, switch checkout, external diff, pull request |
 | Review navigation | `g]`, `g[`, `gA`, `gU`, `g/`, `gb`, `gF` | Next or previous unreviewed, auto-advance, hide reviewed, path filter, jump history |
-| Guidance | `b`, `1`..`9`, `Alt+Up`, `Alt+Down`, `I`, `gw`, `gW`, `ga`, `gn`, `gN`, `gq`, `gx`, `gR` | Toggle Brief, jump step, scroll Brief, Focus filter, walkthrough steps, toggle or jump notes, ask or dismiss note, re-review |
+| Guidance | `b`, `1`..`9`, `Alt+Up`, `Alt+Down`, `I`, `gw`, `gW`, `ga`, `gn`, `gN`, `gq`, `gx`, `gR` | Toggle Brief, jump step, scroll Brief, Start here filter, walkthrough steps, toggle or jump notes, ask or dismiss note, re-review |
 | Search, scopes, and LSP | `Ctrl+P`, `/`, `}`, `{`, `v`, `B`, `C`, `Shift+Tab`, `K`, `gd`, `F12`, `Ctrl+T` | Quick Open, changed-file search, next or previous match, scope menu, branch, commit, cycle scope, LSP hover, definition, jump back |
 | Selection and drafts | `Shift+Up`, `Shift+Down`, `J`, `Esc`, `gf`, `d` then `e` or `D`, `U`, `p`, `y` | Multi-line range, clear range, file comment, edit or delete draft, recover draft, Preview, copy selected |
 | Threads and marks | `Space`, `V`, `c`, `Q`, `x`, `n`, `N`, `d`, `t`, `a`, `A`, `R` | Mark reviewed, mark file, comment, question, Explain, next or previous thread, drawer, toggle inline threads, resolve, apply suggestion, reopen |
 | Agent and files | `S`, `s`, `@`, `o`, `O`, `r`, `?`, `q` | Preview or submit pasted prompt, Preview, agent picker, Rex viewer, `$EDITOR`, reload, help, quit |
 
-Code wraps automatically in narrow panes, and shrinking the viewport switches Split diffs to Unified until both sides fit. A manual wrap toggle (`w`) lasts until `g~` or session exit.
+Code wraps between words automatically when the code column is narrower than 100 columns, and shrinking the viewport switches Split diffs to Unified until both sides fit. A manual wrap toggle (`w`) lasts until `g~` or session exit.
 
 Mouse controls support clicking header pills, tabs, file rail items, reviewed marks, Brief steps, inline thread actions, and modal buttons. Click or drag the line-number gutter to anchor a comment, right-click for Instant Explain, drag across code to copy text, drag the rail divider to resize it, or hold `Shift` or `Option` to select native terminal text.
 
@@ -233,6 +233,7 @@ These commands are also documented in the installed `rex-scope` agent skill:
 ```sh
 rex-scope agent list [--review ID] [--threads T1,T3] [--all] [--json]
 rex-scope agent start T1 [--review ID]
+rex-scope agent turn [--cwd DIR] [--review ID]
 rex-scope agent flush-queued [--review ID] [--block BLOCK] [--submit]
 rex-scope agent harvest [--review ID] [--block BLOCK]
 rex-scope agent status [--review ID] [--json]
@@ -265,16 +266,20 @@ rex_scope.setup({
 - **`$EDITOR`.** Required for `Shift+O` and used as the fallback for `D`. Supports quoted paths and arguments (for example `EDITOR="nvim -u NONE"` or `EDITOR="code --wait"`). `rex-scope` ignores `$VISUAL`.
 - **`$REX_SCOPE_DIFF_EDITOR`.** Overrides `$EDITOR` for external diffs (`D`), such as `code`, `nvim`, or `vimdiff`.
 - **`$XDG_STATE_HOME`.** Stores per-repository review state under `$XDG_STATE_HOME/rex-scope` (default `~/.local/state/rex-scope`). Share a custom value between `rex-scope` and the linked agent to isolate temporary reviews.
-- **`$XDG_CONFIG_HOME` and `%APPDATA%`.** Override the Rex configuration directory used by `rex-scope install` and `rex-scope uninstall`.
+- **`$REX_CONFIG`, `$XDG_CONFIG_HOME`, and `%APPDATA%`.** Override the Rex configuration directory used by `rex-scope install` and `rex-scope uninstall`.
 
 ## Development
 
-Run the test suite and linter:
+Run the checks that CI enforces:
 
 ```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
+python3 design/tui/mockup.py --check
+lua5.4 tests/actions.lua
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
+
+TUI layout changes start in `design/tui/mockup.py` before editing Rust rendering code. See [design/tui/README.md](design/tui/README.md) for the mockup workflow.
 
 ## License
 
