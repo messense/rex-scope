@@ -617,6 +617,21 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
+impl DiffHunk {
+    /// What the hunk does to the code, with its added and deleted line counts.
+    pub fn change(&self) -> (SymbolChange, usize, usize) {
+        let count = |kind| self.lines.iter().filter(|l| l.kind == kind).count();
+        let (added, deleted) = (count(DiffLineKind::Add), count(DiffLineKind::Delete));
+        let change = match (added, deleted) {
+            (0, 0) => SymbolChange::Unchanged,
+            (_, 0) => SymbolChange::Added,
+            (0, _) => SymbolChange::Removed,
+            _ => SymbolChange::Changed,
+        };
+        (change, added, deleted)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SymbolChange {
@@ -633,6 +648,16 @@ impl SymbolChange {
             Self::Changed => "changed",
             Self::Removed => "removed",
             Self::Unchanged => "unchanged",
+        }
+    }
+
+    /// The marker shown next to change counts.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Added => "A",
+            Self::Changed => "M",
+            Self::Removed => "D",
+            Self::Unchanged => "·",
         }
     }
 }
@@ -670,6 +695,14 @@ impl FileStatus {
             Self::Deleted => "D",
             Self::Renamed => "R",
             Self::Untracked => "?",
+        }
+    }
+
+    /// `code` for reviewing, where a file Git does not track yet is simply new.
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::Untracked => Self::Added.code(),
+            _ => self.code(),
         }
     }
 }

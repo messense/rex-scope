@@ -1,6 +1,8 @@
 mod batch;
 pub mod actions;
 mod input;
+mod code_intel;
+mod keymap;
 mod pr;
 pub mod render;
 mod display;
@@ -21,11 +23,12 @@ mod watch;
 #[cfg(test)]
 use watch::should_ignore_watch_path;
 use watch::{WatchKind, start_fs_watcher};
+use input::{Edit, TextInput};
 
 use crate::agent::{self, DispatchMode};
 use crate::editor::{self, EditorLaunchRequest, LaunchMode};
 use crate::highlight::{self, FileHighlights};
-use crate::lsp::{HoverInfo, LspLocation, LspManager};
+use crate::lsp::{HoverInfo, LspLocation};
 use crate::model::{
     AnchorKind, DiffHunk, DiffLineKind, DiffScope, FileDiff, FileStatus, LineDrift, ReplyAuthor,
     ReviewSalience, ReviewState, ReviewThread, RoundSnapshot, SymbolChange, SymbolNode,
@@ -66,6 +69,9 @@ use unicode_width::UnicodeWidthStr;
 
 pub const NARROW_WIDTH_THRESHOLD: u16 = 96;
 pub const SPLIT_MIN_WIDTH: u16 = 100;
+/// Rows kept visible around the cursor while moving it with the keyboard.
+const SCROLL_MARGIN: usize = 3;
+const SUGGESTION_LABEL: &str = "Replace  ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -78,8 +84,8 @@ impl ViewMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::SymbolTree => "Symbols",
-            Self::SymbolDiff => "SymDiff",
-            Self::FullFileDiff => "FullDiff",
+            Self::SymbolDiff => "Symbol diff",
+            Self::FullFileDiff => "File diff",
         }
     }
 }
@@ -164,7 +170,7 @@ pub struct ContentMatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickSearchState {
     pub mode: SearchMode,
-    pub query: String,
+    pub query: TextInput,
     pub selected: usize,
     pub case_sensitive: bool,
     pub changed_only: bool,
@@ -172,7 +178,7 @@ pub struct QuickSearchState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
-    Preview { scroll: usize, edit: Option<String> },
+    Preview { scroll: usize, edit: Option<TextInput> },
     PullRequest,
     None,
     Threads {
@@ -181,6 +187,8 @@ pub enum Overlay {
     },
     Help {
         scroll: usize,
+        /// Set while finding a shortcut.
+        filter: Option<TextInput>,
     },
     ScopeMenu {
         selected: usize,
@@ -188,13 +196,13 @@ pub enum Overlay {
     },
     BranchPicker {
         selected: usize,
-        filter: String,
+        filter: TextInput,
         branches: Vec<BranchInfo>,
     },
     CommitPicker {
         selected: usize,
         endpoint: Option<usize>,
-        filter: String,
+        filter: TextInput,
         commits: Vec<CommitInfo>,
     },
     QuickSearch(QuickSearchState),
@@ -240,8 +248,8 @@ pub struct ComposerState {
     /// Set when saving was refused because nothing was written yet.
     needs_text: bool,
     pub mode: ComposerMode,
-    pub body: String,
-    pub suggestion: String,
+    pub body: TextInput,
+    pub suggestion: TextInput,
     pub active_field: ComposerField,
     /// `None` auto-follows the cursor at the bottom; `Some(y)` pins manual scroll offset.
     pub scroll: Option<usize>,
@@ -262,8 +270,8 @@ impl ComposerState {
                 intent,
                 line_kind,
             },
-            body: String::new(),
-            suggestion: String::new(),
+            body: TextInput::default(),
+            suggestion: TextInput::default(),
             active_field: ComposerField::Body,
             scroll: None,
         }
@@ -275,8 +283,8 @@ impl ComposerState {
             recovered_note: None,
             needs_text: false,
             mode: ComposerMode::ReopenThread { thread_id },
-            body: String::new(),
-            suggestion: String::new(),
+            body: TextInput::default(),
+            suggestion: TextInput::default(),
             active_field: ComposerField::Body,
             scroll: None,
         }
@@ -293,7 +301,15 @@ impl ComposerState {
         self.intent() == Some(ThreadIntent::Suggestion)
     }
 
-    pub fn current_buffer_mut(&mut self) -> &mut String {
+    /// Text drawn in front of the active field's first row.
+    fn active_label(&self) -> &'static str {
+        match self.active_field {
+            ComposerField::Body => "",
+            ComposerField::Suggestion => SUGGESTION_LABEL,
+        }
+    }
+
+    pub fn current_buffer_mut(&mut self) -> &mut TextInput {
         if self.is_suggestion() && self.active_field == ComposerField::Suggestion {
             &mut self.suggestion
         } else {
@@ -837,6 +853,7 @@ pub struct UiHitMap {
     pub brief_max_scroll: usize,
     pub max_code_offset: usize,
     help_max_scroll: usize,
+    help_page: usize,
     popup_height: usize,
     hover_max_scroll: usize,
     hover_page: usize,
@@ -850,6 +867,7 @@ pub struct UiHitMap {
     note_outdated: bool,
     note_max_scroll: usize,
     pub composer_max_scroll: usize,
+    composer_width: usize,
     pub overlay_modal_area: Option<Rect>,
     pub regions: Vec<(Rect, ClickTarget)>,
 }
@@ -867,6 +885,7 @@ impl UiHitMap {
         self.note_outdated = false;
         self.note_max_scroll = 0;
         self.composer_max_scroll = 0;
+        self.composer_width = 0;
         self.overlay_modal_area = None;
         self.regions.clear();
     }
@@ -927,7 +946,7 @@ pub struct App {
     pub linked_agent_label: Option<String>,
     pub pending_paste_submit: Option<PendingPasteSubmit>,
     recoverable: Option<ComposerState>,
-    goto_line: Option<String>,
+    goto_line: Option<TextInput>,
     diff_snapshots: Vec<tempfile::TempDir>,
     pub pending_editor_launch: Option<EditorLaunchRequest>,
     pub theme: Theme,
@@ -938,7 +957,7 @@ pub struct App {
     active_image_cache: RefCell<Option<BinaryImageCacheEntry>>,
     markdown_image_cache: RefCell<MarkdownImageCache>,
     pub raw_mode_active: bool,
-    pub lsp: LspManager,
+    lsp: code_intel::CodeIntel,
     pr: pr::Panel,
 
     pub view_mode: ViewMode,
@@ -954,6 +973,8 @@ pub struct App {
     pub diff_cursor: usize,
     pub code_offset: usize,
     display: display::DisplayState,
+    /// Where the reviewer left each file, by path.
+    positions: HashMap<String, history::Position>,
     inline_threads: inline_threads::InlineThreads,
 
     pub selection_anchor: Option<usize>,
@@ -1068,7 +1089,7 @@ impl App {
             active_image_cache: RefCell::new(None),
             markdown_image_cache: RefCell::new(MarkdownImageCache::default()),
             raw_mode_active: false,
-            lsp: LspManager::new(),
+            lsp: code_intel::CodeIntel::default(),
             pr: pr::Panel::default(),
             view_mode: ViewMode::SymbolTree,
             diff_layout: DiffLayout::Unified,
@@ -1086,6 +1107,7 @@ impl App {
             diff_cursor: 0,
             code_offset: 0,
             display: display::DisplayState::default(),
+            positions: HashMap::new(),
             inline_threads: inline_threads::InlineThreads::default(),
             selection_anchor: None,
             gutter_dragging: false,
@@ -1298,6 +1320,7 @@ impl App {
                     | Overlay::BranchPicker { .. }
                     | Overlay::CommitPicker { .. }
                     | Overlay::Preview { edit: Some(_), .. }
+                    | Overlay::Help { filter: Some(_), .. }
             )
             || (matches!(self.overlay, Overlay::PullRequest) && self.pr.has_lookup())
     }
@@ -3315,17 +3338,17 @@ impl App {
     fn handle_paste(&mut self, text: String) {
         if let Some(comp) = self.composer.as_mut() {
             comp.current_buffer_mut()
-                .push_str(&input::clean_paste(&text, true));
+                .insert(&input::clean_paste(&text, true));
             comp.scroll = None;
         } else if let Some(input_text) = &mut self.nav.draft {
-            input_text.push_str(&input::clean_paste(&text, false));
+            input_text.insert(&input::clean_paste(&text, false));
         } else if self.overlay == Overlay::PullRequest {
             self.pr.paste(&text);
         } else if let Overlay::Preview {
             edit: Some(note), ..
         } = &mut self.overlay
         {
-            note.push_str(&input::clean_paste(&text, true));
+            note.insert(&input::clean_paste(&text, true));
         } else {
             let line = input::clean_paste(&text, false);
             if let Some(search) = &mut self.repo_search {
@@ -3334,12 +3357,19 @@ impl App {
                 picker.paste(&line);
             } else if let Some(input_text) = &mut self.goto_line {
                 if line.bytes().all(|c| c.is_ascii_digit()) && input_text.len() + line.len() <= 10 {
-                    input_text.push_str(&line);
+                    input_text.insert(&line);
                 }
             } else {
                 match &mut self.overlay {
+                    Overlay::Help {
+                        filter: Some(filter),
+                        scroll,
+                    } => {
+                        filter.insert(&line);
+                        *scroll = 0;
+                    }
                     Overlay::QuickSearch(qs) => {
-                        qs.query.push_str(&line);
+                        qs.query.insert(&line);
                         qs.selected = 0;
                     }
                     Overlay::BranchPicker {
@@ -3348,7 +3378,7 @@ impl App {
                     | Overlay::CommitPicker {
                         filter, selected, ..
                     } => {
-                        filter.push_str(&line);
+                        filter.insert(&line);
                         *selected = 0;
                     }
                     _ => {}
@@ -3363,6 +3393,7 @@ impl App {
         }
 
         self.display.drag = None;
+        self.display.scroll_margin = SCROLL_MARGIN;
         if !matches!(key.code, KeyCode::Char('H' | 'L')) {
             self.display.wrap_offset = 0;
         }
@@ -3409,39 +3440,8 @@ impl App {
                 self.pr_key(key);
                 return;
             }
-            Overlay::Help { scroll } => {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
-                        self.overlay = Overlay::None;
-                    }
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        self.overlay = Overlay::Help {
-                            scroll: scroll.saturating_add(1).min(self.hit_map.borrow().help_max_scroll),
-                        };
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        self.overlay = Overlay::Help {
-                            scroll: scroll.saturating_sub(1),
-                        };
-                    }
-                    KeyCode::PageDown | KeyCode::Char(' ') => {
-                        self.overlay = Overlay::Help {
-                            scroll: scroll.saturating_add(8).min(self.hit_map.borrow().help_max_scroll),
-                        };
-                    }
-                    KeyCode::PageUp => {
-                        self.overlay = Overlay::Help {
-                            scroll: scroll.saturating_sub(8),
-                        };
-                    }
-                    KeyCode::Char('g') | KeyCode::Home => {
-                        self.overlay = Overlay::Help { scroll: 0 };
-                    }
-                    KeyCode::Char('G') | KeyCode::End => {
-                        self.overlay = Overlay::Help { scroll: self.hit_map.borrow().help_max_scroll };
-                    }
-                    _ => {}
-                }
+            Overlay::Help { scroll, filter } => {
+                self.handle_help_key(key, scroll, filter);
                 return;
             }
             Overlay::Threads { selected, scroll } => {
@@ -3507,17 +3507,30 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Backspace => { input_text.pop(); }
                 _ => {
-                    if let Some(c) = input::accepts_text_char(key)
-                        && c.is_ascii_digit()
-                        && input_text.len() < 10
+                    if input::accepts_text_char(key)
+                        .is_none_or(|c| c.is_ascii_digit() && input_text.len() < 10)
                     {
-                        input_text.push(c);
+                        input_text.edit(key);
                     }
                 }
             }
             self.goto_line = Some(input_text);
+            return;
+        }
+
+        let after_g = std::mem::take(&mut self.pending_g);
+        if after_g {
+            self.clear_status();
+        }
+        let after_g_command = after_g.then(|| keymap::lookup(key, true)).flatten();
+        let command = after_g_command.or_else(|| keymap::lookup(key, false));
+        // An unbound Ctrl or Alt combination must not act as the plain letter.
+        if command.is_none() && keymap::has_command_modifier(key) {
+            return;
+        }
+
+        if key.code == KeyCode::Esc && self.cancel_lsp() {
             return;
         }
 
@@ -3568,106 +3581,12 @@ impl App {
             return;
         }
 
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('g') {
-            self.repo_search = Some(repo_search::RepoSearch::default());
-            self.pending_g = false;
+        if let Some(command) = after_g_command {
+            self.run(command);
             return;
         }
-
-        if self.pending_g {
-            self.pending_g = false;
-            self.clear_status();
-            if self.guidance_key(key.code) || self.review_nav_key(key.code) {
-                return;
-            }
-            match key.code {
-                KeyCode::Char('~') => {
-                    self.display.wrap_override = None;
-                    self.code_offset = 0;
-                    self.change_rail(self.rail_override, None);
-                    self.persist_rail_width(None);
-                    self.show_status("Automatic layout restored.".into());
-                    return;
-                }
-                KeyCode::Char('b') => { self.jump_back(); return; }
-                KeyCode::Char('F') => { self.history_step(true); return; }
-                KeyCode::Char('g') => {
-                    self.clear_selection();
-                    self.move_cursor_top();
-                    return;
-                }
-                KeyCode::Char('f') => {
-                    if let Some(file) = self.active_file() {
-                        self.composer = Some(ComposerState::new_thread(
-                            ThreadAnchor::file(file), ThreadIntent::Fix, None,
-                        ));
-                    }
-                    return;
-                }
-                KeyCode::Char('R') => {
-                    self.show_round(self.state.snapshots.len().saturating_sub(1));
-                    return;
-                }
-                KeyCode::Char('d') => {
-                    self.trigger_lsp_definition();
-                    return;
-                }
-                KeyCode::Esc => {
-                    self.clear_status();
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('o'))
-        {
-            self.open_quick_search(SearchMode::Files);
+        if after_g && key.code == KeyCode::Esc {
             return;
-        }
-
-        if (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t'))
-            || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Left)
-        {
-            self.jump_back();
-            return;
-        }
-
-        if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Right {
-            self.history_step(true);
-            return;
-        }
-
-        if key.code == KeyCode::F(12) {
-            self.trigger_lsp_definition();
-            return;
-        }
-
-        if self.brief_expanded
-            && self.state.brief.is_some()
-            && (key.modifiers.contains(KeyModifiers::CONTROL)
-                || key.modifiers.contains(KeyModifiers::ALT))
-        {
-            match key.code {
-                KeyCode::Up => {
-                    self.scroll_brief(-2);
-                    return;
-                }
-                KeyCode::Down => {
-                    self.scroll_brief(2);
-                    return;
-                }
-                KeyCode::Char('k' | 'K') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.scroll_brief(-2);
-                    return;
-                }
-                KeyCode::Char('j' | 'J') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.scroll_brief(2);
-                    return;
-                }
-                _ => {}
-            }
         }
 
         // Brief step jumps: 1..9 when the Agent Review Brief is expanded.
@@ -3690,284 +3609,51 @@ impl App {
             }
         }
 
-        if self.browse_key(key) {
+        if !keymap::has_command_modifier(key) && self.browse_key(key) {
             return;
         }
 
-        // Multi-line range selection extension with Shift+Down/Up or Shift+J (and Shift+K while selecting).
-        if self.focus == Focus::Main {
-            let extend_down = (key.code == KeyCode::Down
-                && key.modifiers.contains(KeyModifiers::SHIFT))
-                || key.code == KeyCode::Char('J');
-            let extend_up = (key.code == KeyCode::Up
-                && key.modifiers.contains(KeyModifiers::SHIFT))
-                || (key.code == KeyCode::Char('K') && self.selection_anchor.is_some());
-
-            if extend_down {
-                self.extend_range_selection(1);
-                return;
-            }
-            if extend_up {
-                self.extend_range_selection(-1);
-                return;
-            }
+        if let Some(command) = command {
+            self.run(command);
+        } else if key.code == KeyCode::Char('g') {
+            self.pending_g = true;
+            self.clear_status();
         }
+    }
 
-        match key.code {
-            KeyCode::Char('w') => {
-                self.display.wrap_override = Some(!self.wraps_code());
-                self.code_offset = 0;
+    fn handle_help_key(&mut self, key: KeyEvent, scroll: usize, mut filter: Option<TextInput>) {
+        let (max, page) = {
+            let map = self.hit_map.borrow();
+            (map.help_max_scroll, map.help_page)
+        };
+        let mut scroll = scroll.min(max);
+        match (key.code, &mut filter) {
+            (KeyCode::Down, _) | (KeyCode::Char('j'), None) => scroll = (scroll + 1).min(max),
+            (KeyCode::Up, _) | (KeyCode::Char('k'), None) => scroll = scroll.saturating_sub(1),
+            (KeyCode::PageDown, _) | (KeyCode::Char(' '), None) => scroll = (scroll + page).min(max),
+            (KeyCode::PageUp, _) => scroll = scroll.saturating_sub(page),
+            (KeyCode::Esc, Some(_)) => {
+                filter = None;
+                scroll = 0;
             }
-            KeyCode::Char('<') => self.resize_rail(-4),
-            KeyCode::Char('>') => self.resize_rail(4),
-            KeyCode::Char('H' | 'L') if self.wraps_code() => {
-                self.scroll_wrapped_line(if key.code == KeyCode::Char('H') { -8 } else { 8 });
-            }
-            KeyCode::Char('H') => {
-                self.code_offset = self.code_offset.saturating_sub(8);
-            }
-            KeyCode::Char('L') => {
-                let limit = self.hit_map.borrow().max_code_offset;
-                if self.code_offset < limit {
-                    self.code_offset = (self.code_offset + 8).min(limit);
+            (_, Some(text)) => {
+                if text.edit(key) == Edit::Changed {
+                    scroll = 0;
                 }
             }
-            KeyCode::Char('0') => {
-                self.code_offset = 0;
+            (KeyCode::Esc | KeyCode::Char('?' | 'q'), None) => {
+                self.overlay = Overlay::None;
+                return;
             }
-            KeyCode::Char('q') => {
-                self.explicit_quit = true;
-                self.should_quit = true;
+            (KeyCode::Char('/'), None) => {
+                filter = Some(TextInput::default());
+                scroll = 0;
             }
-            KeyCode::Char('P') => self.open_pr(),
-            KeyCode::Char('?') => {
-                self.overlay = Overlay::Help { scroll: 0 };
-            }
-            KeyCode::Char(':') => {
-                self.goto_line = Some(String::new());
-                self.clear_status();
-            }
-            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.open_quick_search(SearchMode::Find);
-            }
-            KeyCode::Char(')') => self.jump_hunk(true),
-            KeyCode::Char('(') => self.jump_hunk(false),
-            KeyCode::Char('/') => {
-                self.open_quick_search(SearchMode::Content);
-            }
-            KeyCode::Char('}') => {
-                self.step_content_match(true);
-            }
-            KeyCode::Char('{') => {
-                self.step_content_match(false);
-            }
-            KeyCode::Char('@') => {
-                self.open_agent_picker();
-            }
-            KeyCode::Char('I') => {
-                self.toggle_focus_only();
-            }
-            KeyCode::Char('K') => {
-                self.trigger_lsp_hover();
-            }
-            KeyCode::Char('d') => {
-                self.open_threads();
-            }
-            KeyCode::Char('v') => {
-                self.open_scope_menu();
-            }
-            KeyCode::Char('W') => self.show_checkouts(),
-            KeyCode::Char('B') => {
-                self.open_branch_picker();
-            }
-            KeyCode::Char('C') => {
-                self.open_commit_picker();
-            }
-            KeyCode::Char('b') => {
-                if self.state.brief.is_some() {
-                    let was_expanded = self.brief_expanded;
-                    self.brief_expanded = !self.brief_expanded;
-                    self.brief_scroll = 0;
-                    if was_expanded {
-                        self.kitty.evict_all();
-                    }
-                } else {
-                    self.show_status(
-                        "No agent brief attached yet (`rex-scope brief --summary ...`).".into(),
-                    );
-                }
-            }
-            KeyCode::Char('Z') => self.toggle_file_fold(),
-            KeyCode::Char('z') => {
-                self.toggle_rail();
-            }
-            KeyCode::Char('M') => {
-                self.show_muted = !self.show_muted;
-                let max = self.rail_entries().len().saturating_sub(1);
-                self.rail_index = self.rail_index.min(max);
-                self.refresh_natural_rail_width();
-            }
-            KeyCode::Char('u') => {
-                self.toggle_unchanged_symbols();
-            }
-            KeyCode::Char('|') => {
-                self.toggle_diff_layout();
-            }
-            KeyCode::Char('e') => {
-                self.expand_gap_at_cursor(10);
-            }
-            KeyCode::Char('E') => {
-                self.expand_all_context = !self.expand_all_context;
-                self.clamp_diff_cursor();
-            }
-            KeyCode::Char('1') => {
-                self.exit_svg_preview();
-                self.clear_selection();
-                if self.active_file().is_some_and(|f| !f.symbols.is_empty()) {
-                    self.view_mode = ViewMode::SymbolTree;
-                    self.focus = Focus::Main;
-                    self.sync_symbol_row_cursor_to_symbol();
-                } else {
-                    self.show_status("No symbols extracted for this file.".into());
-                }
-            }
-            KeyCode::Char('2') => {
-                self.exit_svg_preview();
-                self.clear_selection();
-                if self.active_symbol().is_some() {
-                    self.view_mode = ViewMode::SymbolDiff;
-                    self.diff_cursor = 0;
-                    self.focus = Focus::Main;
-                } else {
-                    self.show_status("No symbol selected to diff.".into());
-                }
-            }
-            KeyCode::Char('3') | KeyCode::Char('F') => {
-                self.clear_selection();
-                self.view_mode = ViewMode::FullFileDiff;
-                self.diff_cursor = 0;
-                self.focus = Focus::Main;
-            }
-            KeyCode::Char('f') => {
-                self.clear_selection();
-                self.handle_open_in_file();
-            }
-            KeyCode::Tab => {
-                self.clear_selection();
-                if self.is_rail_visible(self.last_width) {
-                    self.focus = match self.focus {
-                        Focus::FileRail => Focus::Main,
-                        Focus::Main => Focus::FileRail,
-                    };
-                } else {
-                    self.toggle_narrow_view();
-                }
-            }
-            KeyCode::BackTab => {
-                self.clear_selection();
-                self.cycle_scope();
-            }
-            KeyCode::Char('[') => {
-                self.clear_selection();
-                self.step_active_file(-1);
-            }
-            KeyCode::Char(']') => {
-                self.clear_selection();
-                self.step_active_file(1);
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.clear_selection();
-                self.move_cursor(1);
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.clear_selection();
-                self.move_cursor(-1);
-            }
-            KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => {
-                self.clear_selection();
-                self.handle_left();
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.clear_selection();
-                self.handle_right();
-            }
-            KeyCode::Char('g') => {
-                self.pending_g = true;
-                self.clear_status();
-            }
-            KeyCode::Char('G') => {
-                self.clear_selection();
-                self.move_cursor_bottom();
-            }
-            KeyCode::Char('n') => {
-                self.clear_selection();
-                self.jump_thread(true);
-            }
-            KeyCode::Char('N') => {
-                self.clear_selection();
-                self.jump_thread(false);
-            }
-            KeyCode::Enter => {
-                self.clear_selection();
-                self.handle_enter();
-            }
-            KeyCode::Esc => {
-                if self.selection_anchor.is_some() {
-                    self.clear_selection();
-                } else if matches!(self.view_mode, ViewMode::SymbolDiff | ViewMode::FullFileDiff)
-                    && self.active_file().is_some_and(|f| !f.symbols.is_empty())
-                {
-                    self.view_mode = ViewMode::SymbolTree;
-                    self.sync_symbol_row_cursor_to_symbol();
-                } else if self.focus == Focus::Main && self.is_rail_visible(self.last_width) {
-                    self.focus = Focus::FileRail;
-                }
-            }
-            KeyCode::Char(' ') => self.toggle_reviewed(),
-            KeyCode::Char('V') => {
-                let idx = self.active_file_idx;
-                self.toggle_file_reviewed_and_save(idx);
-            }
-            KeyCode::Char('c') => self.open_new_composer(ThreadIntent::Fix),
-            KeyCode::Char('U') => {
-                let Some(comp) = self.recoverable.take() else {
-                    self.show_status("No cancelled or deleted draft.".into());
-                    return;
-                };
-                match &comp.mode {
-                    ComposerMode::NewThread { anchor, .. } => {
-                        if self.build_anchor_at_cursor(false).is_none_or(|(here, _)| here != *anchor)
-                            && self.diffs.iter().any(|file| file.path == anchor.file)
-                        {
-                            self.open_repo_file(&anchor.file, Some(anchor.end_line));
-                        }
-                    }
-                    ComposerMode::ReopenThread { thread_id } => {
-                        if let Some(thread) = self.state.threads.iter()
-                            .find(|t| t.id.as_str() == thread_id).cloned()
-                        {
-                            self.jump_to_thread(&thread);
-                        }
-                    }
-                }
-                self.composer = Some(comp);
-            }
-            KeyCode::Char('p') => self.open_preview(),
-            KeyCode::Char('y') => self.copy_review(),
-            KeyCode::Char('Q') => self.open_new_composer(ThreadIntent::Question),
-            KeyCode::Char('x') => self.instant_explain(false),
-            KeyCode::Char('t') if key.modifiers.is_empty() => self.toggle_inline_threads(),
-            KeyCode::Char('a') => self.resolve_active_thread(),
-            KeyCode::Char('A') => self.apply_active_suggestion(),
-            KeyCode::Char('R') => self.open_reopen_composer(),
-            KeyCode::Char('s') => self.dispatch_pending_threads(false),
-            KeyCode::Char('S') => self.dispatch_pending_threads(true),
-            KeyCode::Char('o') => self.sync_viewer_active_file(),
-            KeyCode::Char('D') => self.open_external_diff(),
-            KeyCode::Char('O') => self.request_open_in_editor(),
-            KeyCode::Char('r') => self.reload_all(true),
+            (KeyCode::Char('g') | KeyCode::Home, None) => scroll = 0,
+            (KeyCode::Char('G') | KeyCode::End, None) => scroll = max,
             _ => {}
         }
+        self.overlay = Overlay::Help { scroll, filter };
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
@@ -3976,6 +3662,8 @@ impl App {
         }
         let col = mouse.column;
         let row = mouse.row;
+        // A clicked row stays under the pointer, even next to an edge.
+        self.display.scroll_margin = 0;
         let (rail_area, main_area, brief_area, modal_area, hit) = {
             let map = self.hit_map.borrow();
             (
@@ -4126,7 +3814,7 @@ impl App {
                 } else if rail_area.is_some_and(|r| rect_contains(r, col, row)) {
                     self.scroll_rail(-1);
                 } else if main_area.is_some_and(|r| rect_contains(r, col, row)) {
-                    self.scroll_main(-3);
+                    self.scroll_viewport(-3);
                 }
             }
             MouseEventKind::ScrollDown => {
@@ -4135,7 +3823,7 @@ impl App {
                 } else if rail_area.is_some_and(|r| rect_contains(r, col, row)) {
                     self.scroll_rail(1);
                 } else if main_area.is_some_and(|r| rect_contains(r, col, row)) {
-                    self.scroll_main(3);
+                    self.scroll_viewport(3);
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => match hit {
@@ -4459,6 +4147,10 @@ impl App {
     }
 
     fn scroll_rail(&mut self, delta: isize) {
+        if let Some(tree) = &mut self.browse.tree {
+            tree.shift(delta);
+            return;
+        }
         let entries = self.rail_entries();
         if entries.is_empty() {
             return;
@@ -4466,6 +4158,27 @@ impl App {
         self.rail_index = apply_delta(self.rail_index, delta, entries.len());
         if let Some(RailEntry::File { file_idx, .. }) = entries.get(self.rail_index) {
             self.select_file_by_idx(*file_idx);
+        }
+    }
+
+    /// Moves the rows under the cursor, so the cursor keeps its place on screen.
+    fn scroll_viewport(&mut self, delta: isize) {
+        let top = &self.display.viewport.top;
+        top.set(top.get().saturating_add_signed(delta));
+        self.scroll_main(delta);
+    }
+
+    fn scroll_page(&mut self, direction: isize, divisor: usize) {
+        self.clear_selection();
+        let rows = match self.focus {
+            Focus::FileRail => self.hit_map.borrow().rail_area.map_or(0, |r| r.height.into()),
+            Focus::Main => self.display.viewport.height.get(),
+        };
+        // Keep a little overlap so a full page never skips a line.
+        let rows = direction * (rows.saturating_sub(2) / divisor).max(1) as isize;
+        match self.focus {
+            Focus::FileRail => self.scroll_rail(rows),
+            Focus::Main => self.scroll_viewport(rows),
         }
     }
 
@@ -4595,13 +4308,13 @@ impl App {
                     };
                 }
             }
-            Overlay::Help { scroll } => {
+            Overlay::Help { scroll, filter } => {
                 let next = if delta > 0 {
                     scroll.saturating_add(delta as usize).min(self.hit_map.borrow().help_max_scroll)
                 } else {
                     scroll.saturating_sub(delta.unsigned_abs())
                 };
-                self.overlay = Overlay::Help { scroll: next };
+                self.overlay = Overlay::Help { scroll: next, filter };
             }
             Overlay::None => {}
         }
@@ -4731,7 +4444,7 @@ impl App {
         }
         self.overlay = Overlay::QuickSearch(QuickSearchState {
             mode,
-            query: String::new(),
+            query: TextInput::default(),
             selected: 0,
             case_sensitive: false,
             changed_only: false,
@@ -4816,7 +4529,7 @@ impl App {
                 FileSearchHit::ChangedFile {
                     file_idx,
                     path: diff.path.clone(),
-                    detail: format!("{} +{} -{}", diff.status.code(), diff.added, diff.deleted),
+                    detail: format!("{} +{} -{}", diff.status.marker(), diff.added, diff.deleted),
                 }
             }
             Hit::Symbol(file_idx, sym_idx) => {
@@ -4828,7 +4541,7 @@ impl App {
                     file: diff.path.clone(),
                     symbol: sym.id.clone(),
                     line: sym.start_line,
-                    detail: format!("{} +{} -{}", sym.kind, sym.added, sym.deleted),
+                    detail: format!("{} {} +{} -{}", sym.kind, sym.change.code(), sym.added, sym.deleted),
                 }
             }
             Hit::Repo(path) => FileSearchHit::RepoFile { path: path.to_string() },
@@ -5021,6 +4734,7 @@ impl App {
             .insert(rel_path.to_string(), highlights);
         self.transient_paths.insert(rel_path.to_string());
 
+        self.remember_position();
         let new_idx = self.diffs.len();
         self.diffs.push(FileDiff {
             path: rel_path.to_string(),
@@ -5292,14 +5006,8 @@ impl App {
                 let idx = qs.selected.min(result_len().saturating_sub(1));
                 self.activate_quick_search_item(&qs, idx);
             }
-            KeyCode::Backspace => {
-                qs.query.pop();
-                qs.selected = 0;
-                self.overlay = Overlay::QuickSearch(qs);
-            }
             _ => {
-                if let Some(ch) = input::accepts_text_char(key) {
-                    qs.query.push(ch);
+                if qs.query.edit(key) == Edit::Changed {
                     qs.selected = 0;
                 }
                 self.overlay = Overlay::QuickSearch(qs);
@@ -5425,155 +5133,6 @@ impl App {
                 }
             }
             _ => {}
-        }
-    }
-
-    pub fn trigger_lsp_hover(&mut self) {
-        let Some(file) = self.active_file().cloned() else {
-            self.show_status("No active file for LSP hover.".into());
-            return;
-        };
-        let Some((line, col)) = self.lsp_cursor_position(&file) else {
-            self.show_status("Move cursor onto a code line or symbol for LSP hover.".into());
-            return;
-        };
-        let content = self.read_view_file(&file.path).or_else(|_| {
-            self.file_lines_cache
-                .get(&file.path)
-                .map(|lines| lines.join("\n"))
-                .ok_or_else(|| anyhow::anyhow!("file not readable on disk"))
-        });
-        let content = match content {
-            Ok(c) => c,
-            Err(e) => {
-                self.show_error(format!("LSP: cannot read `{}`: {e}", file.path));
-                return;
-            }
-        };
-
-        match self
-            .lsp
-            .hover_and_references(&self.repo.root, &file.path, &content, line, col)
-        {
-            Ok(info) => {
-                if info.signature_and_docs.is_empty() && info.references.is_empty() {
-                    self.show_status(format!(
-                        "LSP ({}): no hover info or references at {}:{}.",
-                        info.server_name, file.path, line
-                    ));
-                } else {
-                    self.overlay = Overlay::LspHover {
-                        info,
-                        selected_ref: 0,
-                        scroll: 0,
-                    };
-                }
-            }
-            Err(e) => {
-                self.show_error(format!("LSP: {e}"));
-            }
-        }
-    }
-
-    pub fn trigger_lsp_definition(&mut self) {
-        let Some(file) = self.active_file().cloned() else {
-            self.show_status("No active file for LSP go-to-definition.".into());
-            return;
-        };
-        let Some((line, candidates)) = self.lsp_definition_candidates(&file) else {
-            self.show_status("Move cursor onto a code line or symbol for go-to-definition.".into());
-            return;
-        };
-        let content = self.read_view_file(&file.path).or_else(|_| {
-            self.file_lines_cache
-                .get(&file.path)
-                .map(|lines| lines.join("\n"))
-                .ok_or_else(|| anyhow::anyhow!("file not readable on disk"))
-        });
-        let content = match content {
-            Ok(c) => c,
-            Err(e) => {
-                self.show_error(format!("LSP: cannot read `{}`: {e}", file.path));
-                return;
-            }
-        };
-
-        let mut server_name = String::new();
-        let mut chosen_symbol = String::new();
-        let mut non_self_locs: Vec<LspLocation> = Vec::new();
-        let mut self_locs: Vec<LspLocation> = Vec::new();
-
-        for (ident, col) in candidates.into_iter().take(6) {
-            match self
-                .lsp
-                .definition(&self.repo.root, &file.path, &content, line, col)
-            {
-                Ok(res) => {
-                    if server_name.is_empty() {
-                        server_name = res.server_name;
-                    }
-                    let mut found_non_self_for_ident = false;
-                    for loc in res.locations {
-                        let is_self = loc.file == file.path && loc.line == line;
-                        if is_self {
-                            if !self_locs.contains(&loc) {
-                                self_locs.push(loc);
-                            }
-                        } else {
-                            found_non_self_for_ident = true;
-                            if chosen_symbol.is_empty() {
-                                chosen_symbol = ident.clone();
-                            }
-                            if !non_self_locs.contains(&loc) {
-                                non_self_locs.push(loc);
-                            }
-                        }
-                    }
-                    if found_non_self_for_ident {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    self.show_error(format!("LSP: {e}"));
-                    return;
-                }
-            }
-        }
-
-        let locations = if !non_self_locs.is_empty() {
-            non_self_locs
-        } else {
-            self_locs
-        };
-
-        if locations.is_empty() {
-            let srv = if server_name.is_empty() {
-                "LSP"
-            } else {
-                server_name.as_str()
-            };
-            self.show_status(format!(
-                "LSP ({srv}): no definition found at {}:{}.",
-                file.path, line
-            ));
-            return;
-        }
-
-        if locations.len() == 1 {
-            let loc = &locations[0];
-            self.push_jump_origin();
-            self.open_repo_file(&loc.file, Some(loc.line));
-            self.show_status(format!(
-                "Definition {}:{} (Ctrl+T to go back).",
-                loc.file, loc.line
-            ));
-        } else {
-            self.overlay = Overlay::LspDefinitions {
-                server_name,
-                symbol_hint: chosen_symbol,
-                locations,
-                selected: 0,
-            };
         }
     }
 
@@ -5788,7 +5347,7 @@ impl App {
         let branches = vcs::list_branches(&self.repo).unwrap_or_default();
         self.overlay = Overlay::BranchPicker {
             selected: 0,
-            filter: String::new(),
+            filter: TextInput::default(),
             branches,
         };
     }
@@ -5798,7 +5357,7 @@ impl App {
         self.overlay = Overlay::CommitPicker {
             selected: 0,
             endpoint: None,
-            filter: String::new(),
+            filter: TextInput::default(),
             commits,
         };
     }
@@ -5910,7 +5469,7 @@ impl App {
         &mut self,
         key: KeyEvent,
         selected: usize,
-        mut filter: String,
+        mut filter: TextInput,
         branches: Vec<BranchInfo>,
     ) {
         let filtered_len = Self::filtered_branches(&branches, &filter).len();
@@ -5970,23 +5529,13 @@ impl App {
                     self.overlay = Overlay::None;
                 }
             }
-            KeyCode::Backspace => {
-                filter.pop();
+            _ => {
+                let changed = filter.edit(key) == Edit::Changed;
                 self.overlay = Overlay::BranchPicker {
-                    selected: 0,
+                    selected: if changed { 0 } else { selected },
                     filter,
                     branches,
                 };
-            }
-            _ => {
-                if let Some(ch) = input::accepts_text_char(key) {
-                    filter.push(ch);
-                    self.overlay = Overlay::BranchPicker {
-                        selected: 0,
-                        filter,
-                        branches,
-                    };
-                }
             }
         }
     }
@@ -6022,13 +5571,8 @@ impl App {
                 let idx = *selected;
                 self.activate_overlay_item(idx);
             }
-            KeyCode::Backspace => {
-                filter.pop();
-                *selected = 0;
-            }
             _ => {
-                if let Some(ch) = input::accepts_text_char(key) {
-                    filter.push(ch);
+                if filter.edit(key) == Edit::Changed {
                     *selected = 0;
                 }
             }
@@ -6560,31 +6104,20 @@ impl App {
                     comp.scroll = None;
                 }
             }
-            KeyCode::Down => {
-                let is_sugg = self.composer.as_ref().is_some_and(ComposerState::is_suggestion);
-                let has_scroll = self.hit_map.borrow().composer_max_scroll > 0;
-                let switch_to_sugg = is_sugg
-                    && (!has_scroll
-                        || self.composer.as_ref().is_some_and(|c| {
-                            c.scroll.is_none() && c.active_field == ComposerField::Body
-                        }));
-                if switch_to_sugg {
-                    if let Some(comp) = self.composer.as_mut() {
-                        comp.active_field = ComposerField::Suggestion;
+            KeyCode::Down | KeyCode::Up => {
+                let down = key.code == KeyCode::Down;
+                let width = self.hit_map.borrow().composer_width;
+                if let Some(comp) = self.composer.as_mut() {
+                    let label = comp.active_label().width();
+                    let moved = comp.current_buffer_mut().move_row(down, width, label);
+                    if !moved && comp.is_suggestion() {
+                        comp.active_field = if down {
+                            ComposerField::Suggestion
+                        } else {
+                            ComposerField::Body
+                        };
                     }
-                } else {
-                    self.scroll_composer(1);
-                }
-            }
-            KeyCode::Up => {
-                let is_sugg = self.composer.as_ref().is_some_and(ComposerState::is_suggestion);
-                let has_scroll = self.hit_map.borrow().composer_max_scroll > 0;
-                if is_sugg && (!has_scroll || self.composer.as_ref().is_some_and(|c| c.active_field == ComposerField::Suggestion && c.scroll == Some(0))) {
-                    if let Some(comp) = self.composer.as_mut() {
-                        comp.active_field = ComposerField::Body;
-                    }
-                } else {
-                    self.scroll_composer(-1);
+                    comp.scroll = None;
                 }
             }
             KeyCode::PageDown => {
@@ -6593,25 +6126,9 @@ impl App {
             KeyCode::PageUp => {
                 self.scroll_composer(-4);
             }
-            KeyCode::Home => {
-                if let Some(comp) = self.composer.as_mut() {
-                    comp.scroll = Some(0);
-                }
-            }
-            KeyCode::End => {
-                if let Some(comp) = self.composer.as_mut() {
-                    comp.scroll = None;
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(comp) = self.composer.as_mut() {
-                    comp.current_buffer_mut().pop();
-                    comp.scroll = None;
-                }
-            }
-            KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => {
+            _ if input::inserts_newline(key) => {
                 if let Some(comp) = &mut self.composer {
-                    comp.current_buffer_mut().push('\n');
+                    comp.current_buffer_mut().insert("\n");
                     comp.scroll = None;
                 }
             }
@@ -6625,10 +6142,9 @@ impl App {
                 self.submit_composer(send_now);
             }
             _ => {
-                if let Some(ch) = input::accepts_text_char(key)
-                    && let Some(comp) = self.composer.as_mut()
+                if let Some(comp) = self.composer.as_mut()
+                    && comp.current_buffer_mut().edit(key) != Edit::Ignored
                 {
-                    comp.current_buffer_mut().push(ch);
                     comp.scroll = None;
                 }
             }
@@ -6657,7 +6173,7 @@ impl App {
                 let suggestion = if intent == ThreadIntent::Suggestion
                     && !comp.suggestion.trim().is_empty()
                 {
-                    Some(comp.suggestion)
+                    Some(comp.suggestion.to_string())
                 } else {
                     None
                 };
@@ -6732,8 +6248,8 @@ impl App {
             return;
         }
         let mut comp = ComposerState::new_thread(thread.anchor.clone(), thread.intent, None);
-        comp.body.clone_from(&thread.body);
-        comp.suggestion = thread.suggestion.clone().unwrap_or_default();
+        comp.body = thread.body.as_str().into();
+        comp.suggestion = thread.suggestion.clone().unwrap_or_default().into();
         self.overlay = Overlay::None;
         if delete {
             comp.recovered_note.clone_from(&thread.review_note);
@@ -6838,6 +6354,7 @@ impl App {
                 self.show_muted = true;
             }
             self.reveal_test(idx);
+            self.remember_position();
             self.active_file_idx = idx;
             self.sync_rail_to_active_file();
             self.ensure_active_file_cached();
@@ -6993,6 +6510,7 @@ impl App {
         if self.kitty.cached_slot_count() > 0 {
             self.kitty.evict_all();
         }
+        self.remember_position();
         self.svg_preview_active = false;
         self.active_image_cache.borrow_mut().take();
         self.image_diff_mode = ImageDiffViewMode::Compare;
@@ -7012,6 +6530,7 @@ impl App {
             self.symbol_row_cursor = 0;
             self.view_mode = ViewMode::FullFileDiff;
         }
+        self.restore_position();
     }
 
     fn handle_enter(&mut self) {
@@ -9162,7 +8681,7 @@ impl Drop for TerminalPanicGuard {
 
 fn enter_alt_terminal(stdout: &mut io::Stdout) -> Result<()> {
     execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
-    if let Err(err) = input::enable_quiet_mouse(stdout)
+    if let Err(err) = input::enable_input_modes(stdout)
         .and_then(|()| execute!(stdout, EnableBracketedPaste))
         .and_then(|()| stdout.flush())
     {
@@ -9174,7 +8693,7 @@ fn enter_alt_terminal(stdout: &mut io::Stdout) -> Result<()> {
 
 fn leave_alt_terminal(writer: &mut impl Write) -> io::Result<()> {
     let _ = execute!(writer, DisableBracketedPaste);
-    let _ = input::disable_quiet_mouse(writer);
+    let _ = input::disable_input_modes(writer);
     let _ = execute!(writer, SetCursorStyle::DefaultUserShape, LeaveAlternateScreen);
     writer.flush()
 }
@@ -9233,7 +8752,7 @@ impl Drop for TerminalSuspendGuard<'_> {
         KITTY_ACTIVE_FOR_PANIC.store(self.kitty_active, Ordering::SeqCst);
         *self.raw_mode_active = true;
         let _ = execute!(self.terminal.backend_mut(), EnterAlternateScreen);
-        let _ = input::enable_quiet_mouse(self.terminal.backend_mut());
+        let _ = input::enable_input_modes(self.terminal.backend_mut());
         let _ = execute!(self.terminal.backend_mut(), EnableBracketedPaste);
         let _ = self.terminal.hide_cursor();
         let _ = self.terminal.clear();
@@ -9505,7 +9024,7 @@ pub fn run_tui(
                 if app.rounds.as_mut().is_some_and(rounds::Panel::poll) {
                     break;
                 }
-                if app.poll_repo_search() || app.poll_pr() {
+                if app.poll_repo_search() || app.poll_pr() || app.poll_lsp() {
                     break;
                 }
                 #[cfg(unix)]
@@ -9517,7 +9036,7 @@ pub fn run_tui(
                     break;
                 }
                 let polling = listening || watcher_rx.is_some() || app.repo_search_running()
-                    || app.pr.loading() || app.rounds.as_ref().is_some_and(rounds::Panel::loading);
+                    || app.lsp.waiting() || app.pr.loading() || app.rounds.as_ref().is_some_and(rounds::Panel::loading);
                 let timeout = app.status_deadline.map(|deadline| deadline.saturating_duration_since(now));
                 let wait = if polling {
                     let interval = Duration::from_millis(120);
@@ -9637,7 +9156,7 @@ fn draw_repo_picker_frame(
     frame: &mut ratatui::Frame<'_>,
     base_dir: &Path,
     filtered: &[&crate::vcs::DiscoveredRepo],
-    filter: &str,
+    filter: &TextInput,
     selected: usize,
     theme: &Theme,
 ) -> (Rect, usize) {
@@ -9745,7 +9264,7 @@ pub fn run_repo_picker(
     base_dir: &Path,
     repos: Vec<crate::vcs::DiscoveredRepo>,
 ) -> Result<Option<std::path::PathBuf>> {
-    let mut filter = String::new();
+    let mut filter = TextInput::default();
     let mut selected: usize = 0;
     let mut list_inner_area = Rect::default();
     let mut list_offset: usize = 0;
@@ -9806,7 +9325,7 @@ pub fn run_repo_picker(
                 Event::Paste(text) => {
                     let cleaned = input::clean_paste(&text, false);
                     if !cleaned.is_empty() {
-                        filter.push_str(&cleaned);
+                        filter.insert(&cleaned);
                         selected = 0;
                         dirty = true;
                     }
@@ -9844,19 +9363,14 @@ pub fn run_repo_picker(
                             return Ok(Some(std::path::PathBuf::from(&repo.path)));
                         }
                     }
-                    KeyCode::Backspace => {
-                        if filter.pop().is_some() {
+                    _ => match filter.edit(key) {
+                        Edit::Changed => {
                             selected = 0;
                             dirty = true;
                         }
-                    }
-                    _ => {
-                        if let Some(ch) = input::accepts_text_char(key) {
-                            filter.push(ch);
-                            selected = 0;
-                            dirty = true;
-                        }
-                    }
+                        Edit::Moved => dirty = true,
+                        Edit::Ignored => {}
+                    },
                 },
                 Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => match mouse.kind {
                     MouseEventKind::ScrollUp => {

@@ -423,9 +423,13 @@ impl Theme {
         } else {
             blend(bg, fg, 0.68)
         };
-        let muted_rgb = palette.ansi[8]
+        let muted_rgb = readable(
+            palette.ansi[8]
             .filter(|c| color_distance(*c, bg) > 35.0 && color_distance(*c, fg) > 35.0)
-            .unwrap_or_else(|| blend(bg, fg, 0.44));
+            .unwrap_or_else(|| blend(bg, fg, 0.44)),
+            bg,
+            fg,
+        );
 
         let accent_rgb = cyan;
         let number_rgb = blend(yellow, red, 0.45);
@@ -754,6 +758,32 @@ fn color_distance(a: Rgb, b: Rgb) -> f32 {
     (dr * dr + dg * dg + db * db).sqrt()
 }
 
+/// WCAG relative luminance, unlike the perceptual estimate in `luminance`.
+fn relative_luminance(c: Rgb) -> f32 {
+    let linear = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (a, b) = (relative_luminance(a), relative_luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Moves `color` towards the foreground until text in it meets the WCAG AA contrast of 4.5.
+fn readable(color: Rgb, bg: Rgb, fg: Rgb) -> Rgb {
+    (0..=20u8)
+        .map(|step| blend(color, fg, f32::from(step) / 20.0))
+        .find(|c| contrast(*c, bg) >= 4.5)
+        .unwrap_or(fg)
+}
+
 const fn to_color(rgb: Rgb) -> Color {
     Color::Rgb(rgb.r, rgb.g, rgb.b)
 }
@@ -821,7 +851,12 @@ mod tests {
         assert_eq!(theme.canvas_bg, Color::Reset);
         assert_eq!(theme.text, Color::Rgb(0xe5, 0xed, 0xed));
         assert_eq!(theme.text_dim, Color::Rgb(0xa9, 0xb7, 0xb7));
-        assert_eq!(theme.text_muted, Color::Rgb(0x57, 0x64, 0x66));
+        // The palette's own muted gray has a contrast of 2.5, too low for comments and hints.
+        let Color::Rgb(r, g, b) = theme.text_muted else {
+            panic!("{:?}", theme.text_muted);
+        };
+        assert!(contrast(Rgb::new(r, g, b), Rgb::new(0x1f, 0x25, 0x27)) >= 4.5);
+        assert!(r < 0xa9, "muted text must stay quieter than dim text");
         assert_eq!(theme.accent, Color::Rgb(0x66, 0xc2, 0xb5));
         assert_eq!(theme.added_fg, Color::Rgb(0x7c, 0xbf, 0xa0));
         assert_eq!(theme.deleted_fg, Color::Rgb(0xdd, 0x7a, 0x72));

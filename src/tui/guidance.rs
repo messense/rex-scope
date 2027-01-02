@@ -18,7 +18,7 @@ impl App {
         self.state.agent_notes.iter().any(|n| self.note_in_scope(n))
     }
 
-    fn step_note(&mut self, forward: bool) {
+    pub(super) fn step_note(&mut self, forward: bool) {
         let notes: Vec<_> = self
             .state
             .agent_notes
@@ -87,7 +87,7 @@ impl App {
         self.clear_status();
     }
 
-    fn act_on_note(&mut self, ask: bool) {
+    pub(super) fn act_on_note(&mut self, ask: bool) {
         let active = self.hit_map.borrow().active_note.clone();
         let Some(note) = self
             .state
@@ -105,7 +105,7 @@ impl App {
                 return;
             }
             let mut comp = ComposerState::new_thread(note.anchor, ThreadIntent::Question, None);
-            comp.body = format!("> {}\n\n", note.body.replace('\n', "\n> "));
+            comp.body = format!("> {}\n\n", note.body.replace('\n', "\n> ")).into();
             self.composer = Some(comp);
         } else {
             if let Some(store) = &self.store
@@ -136,30 +136,18 @@ impl App {
         true
     }
 
-    pub(super) fn guidance_key(&mut self, key: KeyCode) -> bool {
-        match key {
-            KeyCode::Char('a') => { self.toggle_agent_notes(); }
-            KeyCode::Char('n' | 'N') => self.step_note(key == KeyCode::Char('n')),
-            KeyCode::Char('q' | 'x') => self.act_on_note(key == KeyCode::Char('q')),
-            KeyCode::Char('w' | 'W') => {
-                let len = self.state.brief.as_ref().map_or(0, |b| b.steps.len());
-                if len == 0 {
-                    self.show_status("No walkthrough steps in this review.".into());
-                } else {
-                    let i = match (
-                        self.guidance.step.filter(|i| *i < len),
-                        key == KeyCode::Char('w'),
-                    ) {
-                        (Some(i), true) => (i + 1) % len,
-                        (Some(i), false) => (i + len - 1) % len,
-                        (None, true) => 0,
-                        (None, false) => len - 1,
-                    };
-                    self.jump_to_brief_step(i);
-                }
-            }
-            _ => return false,
+    pub(super) fn step_walkthrough(&mut self, forward: bool) {
+        let len = self.state.brief.as_ref().map_or(0, |b| b.steps.len());
+        if len == 0 {
+            self.show_status("No walkthrough steps in this review.".into());
+            return;
         }
-        true
+        let next = match (self.guidance.step.filter(|i| *i < len), forward) {
+            (Some(i), true) => (i + 1) % len,
+            (Some(i), false) => (i + len - 1) % len,
+            (None, true) => 0,
+            (None, false) => len - 1,
+        };
+        self.jump_to_brief_step(next);
     }
 }

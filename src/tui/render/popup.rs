@@ -1,4 +1,4 @@
-use super::super::input;
+use super::super::input::{self, TextInput};
 use super::*;
 
 // Measure at the final text width, then fit the frame to the rows actually used.
@@ -24,6 +24,23 @@ impl Popup {
             block: Block::bordered().padding(Padding::new(x, x, y, y)),
             centered: true,
         }
+    }
+
+    /// Uses the whole screen height when the content needs it.
+    pub(crate) fn tall(area: Rect, max_width: u16) -> Self {
+        let mut popup = Self::new(area, max_width);
+        popup.bounds.height = area.height.saturating_sub(2);
+        popup
+    }
+
+    /// Keeps the top edge where a centered popup with `rows` rows would have it.
+    pub(crate) fn pin_top(mut self, rows: usize) -> Self {
+        let chrome = self.bounds.height - self.capacity().height;
+        let height = (rows.min(usize::from(u16::MAX - chrome)) as u16 + chrome).min(self.bounds.height);
+        self.bounds.y = self.area.y + (self.area.height - height) / 2;
+        self.bounds.height = height;
+        self.centered = false;
+        self
     }
 
     // Keep input and toggles stationary while the number of matches changes.
@@ -116,7 +133,7 @@ pub(crate) fn render_query(
     frame: &mut Frame<'_>,
     area: Rect,
     t: &Theme,
-    query: &str,
+    query: &TextInput,
     placeholder: &str,
 ) {
     if area.width == 0 || area.height == 0 {
@@ -134,7 +151,7 @@ pub(crate) fn render_query(
         ));
         0
     } else {
-        let (shown, shown_w) = input::tail_graphemes(query, available);
+        let (shown, shown_w) = query.window(available);
         line.push_span(Span::styled(shown.to_owned(), Style::default().fg(t.text)));
         shown_w
     };

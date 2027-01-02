@@ -170,12 +170,24 @@ impl Notes {
         out
     }
 
-    pub(super) fn scroll(&self, cursor: usize, heights: &mut [usize], budget: usize) -> usize {
-        // Center the whole annotation, but keep source hit targets limited to code rows.
+    /// Picks the first of `heights` to draw. `first` is the row number of `heights[0]`.
+    pub(super) fn scroll(
+        &self,
+        app: &App,
+        first: usize,
+        cursor: usize,
+        heights: &mut [usize],
+        budget: usize,
+    ) -> usize {
+        // Fit the whole annotation, but keep source hit targets limited to code rows.
         for (i, (_, lines)) in &self.0 {
             heights[*i] += lines.len();
         }
-        let start = compute_visual_scroll(cursor, heights, budget);
+        let top = app.viewport_top().map(|top| top.saturating_sub(first));
+        let margin = app.display.scroll_margin;
+        let start = compute_visual_scroll(top, cursor, heights, budget, margin);
+        app.set_viewport(first + start);
+        app.display.viewport.height.set(budget);
         for (i, (_, lines)) in &self.0 {
             heights[*i] -= lines.len();
         }

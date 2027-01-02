@@ -111,7 +111,7 @@ impl Report {
                 .unwrap_or_else(|| format!("{id}  unavailable")),
             Item::File(i) => {
                 let file = &self.files[*i];
-                format!("{}  +{} -{}", file.path, file.added, file.deleted)
+                format!("{}  {} +{} -{}", file.path, file.status.marker(), file.added, file.deleted)
             }
             Item::Symbol { name, new, .. } => {
                 format!("  {}  {name}", if *new { "+ new" } else { "↻ recheck" })
@@ -187,7 +187,7 @@ impl Report {
             })
             .collect();
         add(
-            &format!("{}  +{} -{}", file.path, file.added, file.deleted),
+            &format!("{}  {} +{} -{}", file.path, file.status.marker(), file.added, file.deleted),
             theme.text_dim,
         );
         if file.binary {

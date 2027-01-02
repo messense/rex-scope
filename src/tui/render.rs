@@ -1,4 +1,5 @@
 mod batch;
+use super::input::TextInput;
 use super::status::StatusSeverity;
 mod notes;
 mod threads;
@@ -6,6 +7,8 @@ pub(super) mod popup;
 use popup::Popup;
 mod composer;
 mod footer;
+mod header;
+mod help;
 
 use super::display::{CodeRow, split_gutter, unified_gutter, wrap_spans};
 use crate::highlight::{self, StyledSpan, TokenKind};
@@ -27,6 +30,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
@@ -169,10 +173,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     } else {
         match &app.overlay {
             Overlay::None => {}
-            Overlay::Preview { scroll, edit } => batch::draw(frame, area, app, *scroll, edit.as_deref()),
+            Overlay::Preview { scroll, edit } => batch::draw(frame, area, app, *scroll, edit.as_ref()),
             Overlay::PullRequest => super::pr::draw(frame, area, app),
             Overlay::Threads { selected, scroll } => threads::draw(frame, area, app, *selected, *scroll),
-            Overlay::Help { scroll } => draw_help_overlay(frame, area, app, *scroll),
+            Overlay::Help { scroll, filter } => help::draw(frame, area, app, *scroll, filter.as_ref()),
             Overlay::ScopeMenu { selected, commits } => {
                 draw_scope_menu_overlay(frame, area, app, *selected, commits);
             }
@@ -257,7 +261,6 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let rail_visible = app.is_rail_visible(area.width);
     let has_symbols = app.active_file_has_symbols();
     let is_image_view = app.active_binary_image_meta().is_some();
-    let scope_pill = format!("[{}]", app.scope_pill_label());
 
     let bar_style = Style::default().fg(t.text);
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -381,258 +384,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    let gap = if area.width >= 120 { "  " } else { " " };
-    if area.width >= NARROW_WIDTH_THRESHOLD {
-        if has_symbols {
-            let tabs = [ViewMode::SymbolTree, ViewMode::SymbolDiff, ViewMode::FullFileDiff];
-            for (i, mode) in tabs.into_iter().enumerate() {
-                if i > 0 {
-                    push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
-                }
-                let icon = view_tab_icon(mode);
-                let (label, style) = if app.view_mode == mode {
-                    (
-                        format!("{icon} {}", mode.label()),
-                        bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    (icon.into(), bar_style.fg(t.text_muted))
-                };
-                push_header_span(
-                    &mut spans,
-                    &mut x,
-                    area,
-                    label,
-                    style,
-                    app,
-                    Some(ClickTarget::SetView(mode)),
-                );
-            }
-        } else {
-            let icon = view_tab_icon(ViewMode::FullFileDiff);
-            push_header_span(
-                &mut spans,
-                &mut x,
-                area,
-                format!("{icon} {}", ViewMode::FullFileDiff.label()),
-                bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
-                app,
-                None,
-            );
-        }
-    } else {
-        let view_click = has_symbols.then_some(ClickTarget::SetView(match app.view_mode {
-            ViewMode::SymbolTree => ViewMode::FullFileDiff,
-            ViewMode::SymbolDiff | ViewMode::FullFileDiff => ViewMode::SymbolTree,
-        }));
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            view_tab_icon(app.view_mode).into(),
-            bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
-            app,
-            view_click,
-        );
-    }
-
-    if !is_image_view {
-        push_header_span(&mut spans, &mut x, area, gap.into(), bar_style, app, None);
-
-        let (context_label, context_target) = match app.view_mode {
-            ViewMode::SymbolTree => (
-                if app.show_unchanged_symbols {
-                    "All u"
-                } else {
-                    "Changed u"
-                },
-                ClickTarget::ToggleUnchangedSymbols,
-            ),
-            ViewMode::SymbolDiff | ViewMode::FullFileDiff => (
-                if app.is_split_degraded(area.width) {
-                    "Split→Unified"
-                } else if app.diff_layout == DiffLayout::Split {
-                    "Split |"
-                } else {
-                    "Unified |"
-                },
-                ClickTarget::ToggleDiffLayout,
-            ),
-        };
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            context_label.into(),
-            bar_style.fg(t.text_dim),
-            app,
-            Some(context_target),
-        );
-    }
-    push_header_span(&mut spans, &mut x, area, "   ".into(), bar_style, app, None);
-    push_header_span(
-        &mut spans,
-        &mut x,
-        area,
-        scope_pill,
-        bar_style.fg(t.text_dim),
-        app,
-        Some(ClickTarget::OpenScopeMenu),
-    );
-
-    if app.has_focus_items() || app.focus_only {
-        push_header_span(&mut spans, &mut x, area, gap.into(), bar_style, app, None);
-        let pill_start = x;
-        let all_st = if !app.focus_only {
-            bar_style.fg(t.text).add_modifier(Modifier::BOLD)
-        } else {
-            bar_style.fg(t.text_muted)
-        };
-        let foc_st = if app.focus_only {
-            bar_style.fg(t.focus_fg).add_modifier(Modifier::BOLD)
-        } else {
-            bar_style.fg(t.text_muted)
-        };
-        push_header_span(&mut spans, &mut x, area, "[".into(), bar_style.fg(t.text_muted), app, None);
-        push_header_span(&mut spans, &mut x, area, "All".into(), all_st, app, None);
-        push_header_span(&mut spans, &mut x, area, "|".into(), bar_style.fg(t.text_muted), app, None);
-        push_header_span(&mut spans, &mut x, area, "Focus".into(), foc_st, app, None);
-        push_header_span(&mut spans, &mut x, area, " I]".into(), bar_style.fg(t.text_muted), app, None);
-        let w = x.saturating_sub(pill_start);
-        app.hit_map.borrow_mut().push(
-            Rect::new(pill_start, area.y, w, 1),
-            ClickTarget::ToggleFocusOnly,
-        );
-    }
-
-    if app.history.has_back() {
-        push_header_span(&mut spans, &mut x, area, gap.into(), bar_style, app, None);
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            "[← Back]".into(),
-            bar_style.fg(t.accent),
-            app,
-            Some(ClickTarget::JumpBack),
-        );
-    }
-
-    push_header_span(&mut spans, &mut x, area, gap.into(), bar_style, app, None);
-
-    let focus_label = match app.focus {
-        Focus::FileRail => "● Files",
-        Focus::Main => "● Main",
-    };
-    push_header_span(
-        &mut spans,
-        &mut x,
-        area,
-        focus_label.into(),
-        bar_style.fg(t.accent).add_modifier(Modifier::BOLD),
-        app,
-        Some(ClickTarget::ToggleFocus),
-    );
-
-    let progress_text = format!("  R{} {reviewed}/{total}", app.state.round);
-    push_header_span(
-        &mut spans,
-        &mut x,
-        area,
-        progress_text,
-        bar_style.fg(t.text_dim),
-        app,
-        None,
-    );
-
-    if open_threads > 0 {
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            format!(" {open_threads}T"),
-            bar_style.fg(t.thread_fg).add_modifier(Modifier::BOLD),
-            app,
-            Some(ClickTarget::OpenThreadsOverlay),
-        );
-    }
-
-    if app.store.is_some() && pending_drafts > 0 {
-        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
-        let label = if pending_drafts == 1 {
-            "[1 draft · Preview]".to_string()
-        } else {
-            format!("[{pending_drafts} drafts · Preview]")
-        };
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            label,
-            chip_thread_style(t),
-            app,
-            Some(ClickTarget::SendAllPending),
-        );
-    } else if app.pending_paste_submit.is_some() {
-        push_header_span(&mut spans, &mut x, area, " ".into(), bar_style, app, None);
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            "[Submit pasted (S)]".into(),
-            chip_thread_style(t),
-            app,
-            Some(ClickTarget::SendAllPending),
-        );
-    }
-
-    let remain = area.x.saturating_add(area.width).saturating_sub(x) as usize;
-    if let Some(agent_display) = app.linked_agent_display() {
-        // Reserve 9 chars for " · agent:" prefix and fit cleanly inside the remaining header width.
-        if remain > 12 {
-            let max_name = remain.saturating_sub(9).min(34);
-            let truncated = truncate_ellipsis(&agent_display, max_name);
-            push_header_span(
-                &mut spans,
-                &mut x,
-                area,
-                " · ".into(),
-                bar_style.fg(t.text_muted),
-                app,
-                None,
-            );
-            push_header_span(
-                &mut spans,
-                &mut x,
-                area,
-                format!("agent:{truncated}"),
-                bar_style.fg(t.added_fg),
-                app,
-                Some(ClickTarget::OpenAgentPicker),
-            );
-        }
-    } else if app.store.is_some() && area.width >= 96 && remain >= 17 {
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            " · ".into(),
-            bar_style.fg(t.text_muted),
-            app,
-            None,
-        );
-        push_header_span(
-            &mut spans,
-            &mut x,
-            area,
-            "agent:pick [@]".into(),
-            bar_style.fg(t.text_muted),
-            app,
-            Some(ClickTarget::OpenAgentPicker),
-        );
-    }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar_style), area);
+    header::draw_wide(frame, area, app);
 }
 
 fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
@@ -741,7 +493,7 @@ fn draw_file_rail(
     }
 
     let visible_height = inner.height as usize;
-    let scroll = compute_scroll(app.rail_index, entries.len(), visible_height);
+    let scroll = keep_visible(&app.display.rail_top, app.rail_index, entries.len(), visible_height);
     let total_w = inner.width as usize;
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(entries.len()));
@@ -944,7 +696,7 @@ fn draw_file_rail(
                     Span::raw(format!(" {indent}")),
                     Span::styled(rev_icon, rev_style),
                     Span::raw(" "),
-                    Span::styled(file.status.code(), status_file_style(t, file)),
+                    Span::styled(file.status.marker(), status_file_style(t, file)),
                     Span::raw(" "),
                 ];
                 if is_focus {
@@ -2040,13 +1792,22 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
         (ViewMode::SymbolTree, Some(file), _) => {
             let changed = file.changed_symbol_count();
             format!(
-                " Symbols · {} ({changed} changed, +{} -{}) ",
-                file.path, file.added, file.deleted
+                " Symbols · {} ({changed} changed, {} +{} -{}) ",
+                file.path,
+                file.status.marker(),
+                file.added,
+                file.deleted
             )
         }
         (ViewMode::SymbolDiff, Some(file), Some(sym)) => format!(
-            " {} · {} (L{}–{}){layout_tag} [Esc: tree] ",
-            file.path, sym.id, sym.start_line, sym.end_line
+            " {} · {} ({} +{} -{}, L{}–{}){layout_tag} [Esc: tree] ",
+            file.path,
+            sym.id,
+            sym.change.code(),
+            sym.added,
+            sym.deleted,
+            sym.start_line,
+            sym.end_line
         ),
         (ViewMode::FullFileDiff, Some(file), _) => {
             if let Some(meta) = app.active_binary_image_meta() {
@@ -2061,8 +1822,11 @@ fn draw_viewport(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16)
                 format!(" Repo File · {} (read-only) ", file.path)
             } else {
                 format!(
-                    " Full Diff · {} (+{} -{}){layout_tag} ",
-                    file.path, file.added, file.deleted
+                    " Full Diff · {} ({} +{} -{}){layout_tag} ",
+                    file.path,
+                    file.status.marker(),
+                    file.added,
+                    file.deleted
                 )
             }
         }
@@ -2397,7 +2161,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
             _ => symbol_tree_row_visual_height(r, total_w),
         });
     let mut notes = notes::Notes::prepare(app, &rows, 0, Some(cursor), tree_area);
-    let scroll = notes.scroll(cursor, &mut row_heights, scroll_budget);
+    let scroll = notes.scroll(app, 0, cursor, &mut row_heights, scroll_budget);
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
@@ -2467,29 +2231,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                         thread_status_style(t, tr.status),
                     )]);
                 }
-                let mut stat_parts = Vec::new();
-                if sym.added > 0 {
-                    stat_parts.push((format!("+{}", sym.added), Style::default().fg(t.added_fg)));
-                }
-                if sym.deleted > 0 {
-                    if !stat_parts.is_empty() {
-                        stat_parts.push((" ".to_string(), Style::default()));
-                    }
-                    stat_parts.push((
-                        format!("-{}", sym.deleted),
-                        Style::default().fg(t.deleted_fg),
-                    ));
-                }
-                if stat_parts.is_empty() {
-                    let (label, color) = match sym.change {
-                        SymbolChange::Added => ("+", t.added_fg),
-                        SymbolChange::Changed => ("~", t.changed_fg),
-                        SymbolChange::Removed => ("-", t.deleted_fg),
-                        SymbolChange::Unchanged => ("·", t.text_muted),
-                    };
-                    stat_parts.push((label.into(), Style::default().fg(color)));
-                }
-                right_groups.push(stat_parts);
+                right_groups.push(change_stat(t, sym.change, sym.added, sym.deleted));
                 if !compact || selected {
                     let line_span = if sym.end_line > sym.start_line {
                         format!("L{}–{}", sym.start_line, sym.end_line)
@@ -2501,7 +2243,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
 
                 let is_focus = salience == Some(ReviewSalience::Focus);
                 let focus_w = if is_focus { 2 } else { 0 };
-                let sep_w = if compact { 1 } else { 2 };
+                let sep_w = if total_w < 84 { 1 } else { 2 };
                 let right_w: usize = right_groups
                     .iter()
                     .map(|grp| grp.iter().map(|(s, _)| s.chars().count()).sum::<usize>())
@@ -3343,7 +3085,7 @@ fn draw_binary_image_view(
         }
     }
     let mut notes = notes::Notes::prepare(app, &rows, 0, Some(cursor), area);
-    let scroll = notes.scroll(cursor, &mut row_heights, visible_height.max(1));
+    let scroll = notes.scroll(app, 0, cursor, &mut row_heights, visible_height.max(1));
     let active_thread_id = rows.get(cursor).and_then(DiffRow::thread_id);
 
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
@@ -3484,7 +3226,41 @@ fn hunk_header(
     } else {
         Span::raw("  ")
     };
-    Line::from(vec![caret, Span::styled(text.to_owned(), Style::default().fg(t.text_dim))])
+    let dim = Style::default().fg(t.text_dim);
+    let Some(hunk) = app.active_file().and_then(|f| f.hunks.get(hunk_idx)) else {
+        return Line::from(vec![caret, Span::styled(text.to_owned(), dim)]);
+    };
+    // Between the range and the enclosing code, where a long signature cannot push it off screen.
+    let range_end = text.rfind("@@").map_or(text.len(), |i| i + 2);
+    let (range, context) = text.split_at(range_end);
+    let (change, added, deleted) = hunk.change();
+    let mut line = Line::from(vec![caret, Span::styled(format!("{range} "), dim)]);
+    for (text, style) in change_stat(t, change, added, deleted) {
+        line.push_span(Span::styled(text, style));
+    }
+    line.push_span(Span::styled(format!(" {context}"), dim));
+    line
+}
+
+fn change_color(t: &Theme, change: SymbolChange) -> Color {
+    match change {
+        SymbolChange::Added => t.added_fg,
+        SymbolChange::Changed => t.changed_fg,
+        SymbolChange::Removed => t.deleted_fg,
+        SymbolChange::Unchanged => t.text_muted,
+    }
+}
+
+/// An A, M or D marker followed by the line counts, such as `M +4 -2`.
+fn change_stat(t: &Theme, change: SymbolChange, added: usize, deleted: usize) -> Vec<(String, Style)> {
+    let style = |color| Style::default().fg(color);
+    let mut parts = vec![(change.code().to_string(), style(change_color(t, change)))];
+    for (sign, count, color) in [("+", added, t.added_fg), ("-", deleted, t.deleted_fg)] {
+        if count > 0 {
+            parts.push((format!(" {sign}{count}"), style(color)));
+        }
+    }
+    parts
 }
 
 fn draw_diff_row_slice(
@@ -3521,7 +3297,7 @@ fn draw_diff_row_slice(
                 + usize::from(space_hunks && matches!(r, DiffRow::HunkHeader { .. })),
         });
     let mut notes = notes::Notes::prepare(app, rows, first, cursor, area);
-    let scroll = cursor.map_or(0, |c| notes.scroll(c - first, &mut row_heights, scroll_budget));
+    let scroll = cursor.map_or(0, |c| notes.scroll(app, first, c - first, &mut row_heights, scroll_budget));
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
     let active_thread_id = cursor.and_then(|c| rows.get(c - first).and_then(|r| r.thread_id()));
 
@@ -3794,7 +3570,7 @@ fn draw_split_diff_rows(
             }
         });
     let mut notes = notes::Notes::prepare(app, rows, first, Some(cursor), area);
-    let scroll = notes.scroll(cursor - first, &mut row_heights, scroll_budget);
+    let scroll = notes.scroll(app, first, cursor - first, &mut row_heights, scroll_budget);
     let file_path = app.active_file().map(|f| f.path.as_str()).unwrap_or("");
     let active_thread_id = rows.get(cursor - first).and_then(|r| r.thread_id());
 
@@ -4928,40 +4704,49 @@ fn viewport_heights<T>(rows: &[T], cursor: usize, height: usize, measure: impl F
     heights
 }
 
-fn compute_visual_scroll(selected: usize, row_heights: &[usize], visible_height: usize) -> usize {
+/// The first row to draw. Keeps `top` while the cursor stays `margin` rows inside the screen,
+/// follows short moves by the least amount, and centers the cursor after a jump.
+fn compute_visual_scroll(
+    top: Option<usize>,
+    selected: usize,
+    row_heights: &[usize],
+    visible_height: usize,
+    margin: usize,
+) -> usize {
     if row_heights.is_empty() || visible_height == 0 {
         return 0;
     }
-    let total_h: usize = row_heights.iter().copied().sum();
-    if total_h <= visible_height {
-        return 0;
-    }
-
     let sel = selected.min(row_heights.len() - 1);
     let sel_h = row_heights[sel].max(1);
-    let half_budget = visible_height.saturating_sub(sel_h) / 2;
+    // The first row that leaves at most `budget` screen lines above the cursor.
+    let back_from_cursor = |budget: usize| {
+        let mut used = 0;
+        let above = row_heights[..sel].iter().rev().take_while(|h| {
+            used += (**h).max(1);
+            used <= budget
+        });
+        sel - above.count()
+    };
+    let room = visible_height.saturating_sub(sel_h);
+    let margin = margin.min(room / 2);
+    let highest = back_from_cursor(room - margin);
+    let lowest = back_from_cursor(margin);
+    let mut start = match top {
+        Some(top) if (highest..=lowest).contains(&top) => top,
+        Some(top) if top < highest && highest - top <= visible_height / 2 => highest,
+        Some(top) if top > lowest && top - lowest <= visible_height / 2 => lowest,
+        _ => back_from_cursor(room / 2),
+    };
 
-    let mut start = sel;
-    let mut used_above = 0usize;
+    // Never leave blank space below the last row while rows above could fill it.
+    let mut tail_h: usize = row_heights[start..].iter().sum();
     while start > 0 {
-        let prev_h = row_heights[start - 1].max(1);
-        if used_above + prev_h > half_budget {
+        tail_h += row_heights[start - 1].max(1);
+        if tail_h > visible_height {
             break;
         }
         start -= 1;
-        used_above += prev_h;
     }
-
-    let mut tail_h: usize = row_heights[start..].iter().copied().sum();
-    while start > 0 {
-        let prev_h = row_heights[start - 1].max(1);
-        if tail_h + prev_h > visible_height {
-            break;
-        }
-        start -= 1;
-        tail_h += prev_h;
-    }
-
     start
 }
 
@@ -5174,7 +4959,7 @@ fn draw_branch_picker_overlay(
     area: Rect,
     app: &App,
     selected: usize,
-    filter: &str,
+    filter: &TextInput,
     branches: &[BranchInfo],
 ) {
     let t = &app.theme;
@@ -5242,7 +5027,7 @@ fn draw_commit_picker_overlay(
     area: Rect,
     app: &App,
     selected: usize,
-    filter: &str,
+    filter: &TextInput,
     commits: &[CommitInfo],
     endpoint: Option<usize>,
 ) {
@@ -5883,154 +5668,6 @@ fn draw_lsp_definitions_overlay(
     frame.render_widget(List::new(items), inner);
 }
 
-fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize) {
-    let t = &app.theme;
-    let popup = Popup::new(area, 110);
-    let rex_toggle = if cfg!(target_os = "macos") {
-        "Shift+Cmd+R"
-    } else {
-        "Ctrl+Shift+R"
-    };
-    let send_now_key = "Ctrl+Enter/Ctrl+S";
-
-    let inner = popup.capacity();
-    let inner_w = inner.width as usize;
-    let inner_h = inner.height as usize;
-    let compact = inner_w < 78;
-
-    let heading = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
-    let mut lines: Vec<Line<'static>> = if compact {
-        vec![
-            Line::from(Span::styled("Navigation & Diff", heading)),
-            Line::from(format!(" {rex_toggle:<12} Toggle Rex Scope")),
-            Line::from(" j/k ↑/↓      Move   gg/G: Top/Bottom"),
-            Line::from(" Shift+↑/↓ J  Multi-line range (Esc clears)"),
-            Line::from(" Enter l →    Expand symbol / toggle folder"),
-            Line::from(" Enter / Z    Toggle hunk / all in file"),
-            Line::from(" ← / →        Collapse / expand hunk"),
-            Line::from(" h ← Backspace  Collapse / jump to parent"),
-            Line::from(" f 1 2 3      FileDiff / Symbols / Sym / Full"),
-            Line::from(" | e E        Unified↔Split / Gap / All ctx"),
-            Line::from(" H / L / 0    Pan code left / right / reset"),
-            Line::from(" u [ ] z M    All syms / Prev-Next / Rail / Muted"),
-            Line::from(" Tab          Focus pane / Switch view (rail hidden)"),
-            Line::from(" Shift+Tab    Cycle scope"),
-            Line::raw(""),
-            Line::from(Span::styled("Search, LSP & Agent", heading)),
-            Line::from(" Ctrl+P  /    Quick open files / Content search"),
-            Line::from(" } {          Next / prev content search match"),
-            Line::from(" v B C        Scope menu / Branch / Commit"),
-            Line::from(" b 1..9 I     Brief / Jump step / Focus filter"),
-            Line::from(" gd F12 K     Go to Def (Ctrl+T back) / Hover"),
-            Line::from(" Space V      Mark reviewed / Mark active file"),
-            Line::from(format!(" c Q x        Comment ({send_now_key}=send) / Q / Explain")),
-            Line::from(" n N d @      Next-Prev thread / Drawer / Agent"),
-            Line::from(" a A R        Resolve / Apply / Reopen thread"),
-            Line::from(" p s S / r    Review batch / Reload"),
-            Line::from(" o / O / q    Rex viewer (ro) / Open $EDITOR / Quit"),
-            Line::raw(""),
-        ]
-    } else {
-        vec![
-            Line::from(Span::styled("Navigation, Symbols & Diff", heading)),
-            Line::from(format!("  {rex_toggle:<15} Toggle Rex Scope inside Rex")),
-            Line::from("  j/k / ↑/↓       Move cursor        gg / G     Top / Bottom"),
-            Line::from("  Shift+↑/↓ / J   Multi-line range selection (Esc clears range)"),
-            Line::from("  Enter / l / →   Toggle symbol or folder / open file / expand hunk"),
-            Line::from("  h ← Backspace   Collapse symbol, hunk or folder / jump to parent"),
-            Line::from("  Enter / Z       Toggle hunk header / fold or unfold file"),
-            Line::from("  f / 1 / 2 / 3   Open in Full Diff / Symbol Tree / SymDiff / FullDiff"),
-            Line::from("  | / e / E       Unified↔Split diff / Expand gap / Toggle all context"),
-            Line::from("  H / L / 0       Pan code left / right / reset"),
-            Line::from("  u / [ / ] / z   All symbols / Prev-Next file / Toggle rail   M: Muted"),
-            Line::from("  Tab             Focus pane / Switch view when the rail is hidden"),
-            Line::raw(""),
-            Line::from(Span::styled("Search, Salience, LSP & Agent Loop", heading)),
-            Line::from("  Ctrl+P / /      Quick open any repo file & symbols / Content search (}/{} next/prev)"),
-            Line::from("  v / Shift+Tab   Scope menu / Cycle scope    B: Branch   C: Commit"),
-            Line::from("  b / 1..9 / I    Toggle Brief / Jump brief step / Focus-only filter"),
-            Line::from("  gd / F12 / K    LSP Go to Definition (Ctrl+T / gb back) / Hover + Refs"),
-            Line::from("  Space / V       Mark reviewed (symbol/file/folder) / Mark active file"),
-            Line::from(format!(
-                "  c / Q / x       Comment (Enter=draft, {send_now_key}=send) / Question / Instant Explain"
-            )),
-            Line::from("  n / N / d / @   Next-Prev thread / Threads drawer / Link Agent Picker"),
-            Line::from("  a / A / R       Resolve or dismiss / Apply suggestion / Reopen thread"),
-            Line::from("  S / s / r       Review batch / Reload"),
-            Line::from("  o / O / q       Rex viewer (read-only) / Open in $EDITOR / Quit"),
-            Line::from("  Shift or Option with drag selects native terminal text"),
-        ]
-    };
-
-    lines.push(Line::default());
-    lines.push(Line::styled("Files & review", heading));
-    for (keys, label) in [
-        ("w  g~", "Toggle wrap · reset automatic wrap"),
-        ("< >", "Resize file rail"),
-        ("( )  :", "Previous / next hunk · go to line"),
-        ("Ctrl+F", "Find in file"),
-        ("K PgUp/Dn", "Page through hover documentation"),
-        ("Ctrl+G", "Search worktree"),
-        ("4  m", "All Files · Markdown / image view"),
-        ("W  D", "Switch checkout · external diff"),
-        ("C Space", "Pin range start · Enter to compare"),
-        ("P", "Pull request · n/N comments · o browser"),
-        ("t", "Toggle inline threads"),
-        ("PgUp/PgDn", "Scroll details in Threads"),
-        ("Enter", "Expand / collapse resolved thread"),
-        ("ga  gn gN", "Agent notes · next / previous"),
-        ("gq gx", "Ask / dismiss note · PgUp/PgDn scroll"),
-        ("gw gW", "Next / previous Brief step"),
-        ("Ctrl+↑/↓", "Scroll expanded Brief"),
-        ("e Enter", "Reveal 10 lines / whole context gap"),
-        ("g] g[", "Next / previous unreviewed"),
-        ("gt", "Show/hide tests · saved per repo"),
-        ("gU gA", "Hide reviewed / auto-advance"),
-        ("g/", "Filter paths · !exclude · Ctrl+U clear"),
-        ("gR", "Review changes since a request"),
-        ("P /", "Open PR by number or URL"),
-        ("gb gF", "Jump back / forward"),
-        ("gf", "Comment on file · c on a hunk header"),
-        ("d e / d D", "Edit / delete selected draft"),
-        ("U", "Recover deleted or cancelled draft"),
-        ("p  y", "Preview batch · copy selected"),
-        ("Space A", "Preview: include/exclude · select all"),
-        ("Enter D", "Preview: details · delete draft"),
-        ("e @", "Preview: overall note · choose agent"),
-        ("s S Q", "Preview: paste · submit · queue if busy"),
-        ("Drag", "Copy code · resize rail at divider"),
-        ("Ctrl+click", "Open web link in code"),
-    ] {
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {keys:<12}"), Style::default().fg(t.text)),
-            Span::styled(label, Style::default().fg(t.text_dim)),
-        ]));
-    }
-
-    lines.push(Line::raw(""));
-    lines.push(Line::styled("Mouse (Shift/Option drag copies text)", heading));
-    lines.push(Line::from(" Click or drag gutter to comment · right-click to explain"));
-    lines.push(Line::from(" Click file names, Brief steps and thread actions"));
-
-    // Count the same word-wrapped rows we render, especially on narrow terminals.
-    let lines = lines.into_iter().flat_map(|line| {
-        let style = line.style;
-        wrap_styled_spans(line.spans, Vec::new(), vec![Span::raw("  ")], inner_w)
-            .into_iter().map(move |row| row.style(style))
-    }).collect::<Vec<_>>();
-    let wrapped_rows = lines.len();
-    let max_scroll = wrapped_rows.saturating_sub(inner_h);
-    app.hit_map.borrow_mut().help_max_scroll = max_scroll;
-    let clamped_scroll = scroll.min(max_scroll);
-
-    let hint = format!("j/k: scroll {}/{}   Esc close", clamped_scroll + 1, max_scroll + 1);
-    let inner = popup.draw(frame, app, "Keybindings & Mouse", &hint, wrapped_rows);
-    frame.render_widget(
-        Paragraph::new(lines).scroll((clamped_scroll as u16, 0)),
-        inner,
-    );
-}
-
 pub(super) fn centered_rect(area: Rect, percent_w: u16, height: u16) -> Rect {
     let effective_pct = if area.width < NARROW_WIDTH_THRESHOLD {
         percent_w.max(94)
@@ -6055,6 +5692,19 @@ pub(super) fn compute_scroll(selected: usize, total: usize, visible: usize) -> u
         return 0;
     }
     (selected - visible / 2).min(total.saturating_sub(visible))
+}
+
+/// `compute_scroll` for lists with one-line rows that remember where they were scrolled to.
+pub(super) fn keep_visible(top: &Cell<usize>, selected: usize, total: usize, visible: usize) -> usize {
+    let start = if total <= visible {
+        0
+    } else {
+        top.get()
+            .clamp((selected + 1).saturating_sub(visible), selected)
+            .min(total - visible)
+    };
+    top.set(start);
+    start
 }
 
 fn status_file_style(t: &Theme, file: &FileDiff) -> Style {
@@ -6574,14 +6224,14 @@ mod tests {
         next.select_file_by_idx(0);
         assert!(!next.passes_filters(&next.diffs[idx]));
         next.store = None;
-        next.review_nav_key(KeyCode::Char('t'));
+        next.toggle_tests();
         assert!(store.tests_hidden(&next.state.repo_root));
-        app.review_nav_key(KeyCode::Char('t'));
+        app.toggle_tests();
         assert!(!store.tests_hidden(&app.state.repo_root));
         app.diffs = vec![app.diffs[idx].clone()];
-        app.review_nav_key(KeyCode::Char('t'));
+        app.toggle_tests();
         assert!(render_to_string(&app,60,14).contains("gt show tests"));
-        app.review_nav_key(KeyCode::Char('t'));
+        app.toggle_tests();
         assert!(app.active_file().is_some());
     }
 
@@ -6818,7 +6468,7 @@ mod tests {
             ("first\n界".to_owned(), 2, 1),
             ("x".repeat(usize::from(area.width - 5)), 0, 1),
         ] {
-            app.composer.as_mut().unwrap().body = text;
+            app.composer.as_mut().unwrap().body = text.into();
             terminal.draw(|frame| draw(frame, &app)).unwrap();
             terminal.backend_mut().assert_cursor_position((x + col, y + row));
             assert_eq!(app.hit_map.borrow().overlay_modal_area, Some(area));
@@ -7222,7 +6872,7 @@ mod tests {
                 is_remote: false,
                 is_current: i == 0,
             }).collect();
-            app.overlay = Overlay::BranchPicker { selected: 39, filter: String::new(), branches };
+            app.overlay = Overlay::BranchPicker { selected: 39, filter: TextInput::default(), branches };
             let screen = render_to_string(&app, w, h);
             let full = app.hit_map.borrow().overlay_modal_area.unwrap();
             let hit = find_hit_rect(&app, |t| matches!(t, ClickTarget::OverlayItem(39)));
@@ -7240,7 +6890,7 @@ mod tests {
             assert_eq!(app.overlay, Overlay::None);
 
             app.overlay = Overlay::CommitPicker {
-                selected: 0, endpoint: None, filter: "界".repeat(120) + "tail", commits: Vec::new()
+                selected: 0, endpoint: None, filter: ("界".repeat(120) + "tail").into(), commits: Vec::new()
             };
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
             terminal.draw(|f| draw(f, &app)).unwrap();
@@ -7292,9 +6942,9 @@ mod tests {
         app.overlay = Overlay::AgentPicker { selected: 0, panes: vec![] };
         let empty = render_to_string(&app, 40, 10);
         assert!(empty.contains("No Rex agent panes detected.") && empty.contains("Esc close"), "{empty}");
-        app.overlay = Overlay::Help { scroll: usize::MAX };
+        app.overlay = Overlay::Help { scroll: usize::MAX, filter: None };
         let help = render_to_string(&app, 40, 10);
-        assert!(help.contains("thread actions"), "{help}");
+        assert!(help.contains("Option+drag"), "{help}");
         app.overlay = Overlay::QuickSearch(QuickSearchState {
             query: "secret".into(), selected: 0, mode: SearchMode::Content,
             changed_only: false, case_sensitive: false,
@@ -7684,8 +7334,11 @@ mod tests {
         // Help overlay (`?`) renders platform-aware Rex toggle and closes with Esc.
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         let help_screen = render_to_string(&app, 120, 35);
-        assert!(help_screen.contains("Keybindings & Mouse"));
-        assert!(help_screen.contains("Shift or Option"));
+        assert!(help_screen.contains("Shortcuts") && help_screen.contains("Here · "));
+        for ch in "/toggle rex".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let help_screen = render_to_string(&app, 120, 35);
         let expected_toggle = if cfg!(target_os = "macos") {
             "Shift+Cmd+R"
         } else {
@@ -7695,6 +7348,10 @@ mod tests {
             help_screen.contains(expected_toggle),
             "expected platform Rex toggle shortcut `{expected_toggle}`:\n{help_screen}"
         );
+        assert!(!help_screen.contains("Go to line"), "{help_screen}");
+        // Esc first returns to the full list.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(render_to_string(&app, 120, 35).contains("Here · "));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overlay, Overlay::None);
 
@@ -7741,6 +7398,211 @@ mod tests {
             app.code_offset = 49_995;
             let end = render_to_string(&app, 140, 28);
             assert!(end.contains("TAIL"), "{end}");
+        }
+    }
+
+    fn app_with_long_files(width: u16) -> (TempDir, App) {
+        let (tmp, mut app) = sample_app(width);
+        app.state.threads.clear();
+        app.state.brief = None;
+        let patch: String = ["a.txt", "b.txt"]
+            .iter()
+            .map(|name| {
+                let lines: String = (1..=200).map(|i| format!("+row-{i}-\n")).collect();
+                format!("diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1,200 @@\n{lines}")
+            })
+            .collect();
+        app.diffs = vcs::parse_unified_diff(&patch);
+        app.active_file_idx = 0;
+        app.view_mode = ViewMode::FullFileDiff;
+        app.focus = Focus::Main;
+        (tmp, app)
+    }
+
+    fn screen_row(app: &App, text: &str) -> Option<usize> {
+        render_to_string(app, app.last_width, 30).lines().position(|l| l.contains(text))
+    }
+
+    #[test]
+    fn change_markers_sit_next_to_file_symbol_and_hunk_counts() {
+        let (_tmp, mut app) = sample_app(140);
+        app.state.threads.clear();
+        app.diffs = vcs::parse_unified_diff(
+            "diff --git a/demo.rs b/demo.rs\n--- a/demo.rs\n+++ b/demo.rs\n\
+             @@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n fn c() {}\n\
+             @@ -20,3 +21,2 @@ mod late\n fn x() {}\n-fn y() {}\n fn z() {}\n\
+             @@ -40,1 +40,1 @@\n-fn old() {}\n+fn new() {}\n",
+        );
+        app.active_file_idx = 0;
+        app.focus = Focus::Main;
+        app.view_mode = ViewMode::FullFileDiff;
+        for layout in [DiffLayout::Unified, DiffLayout::Split] {
+            app.diff_layout = layout;
+            let screen = render_to_string(&app, 140, 36);
+            assert!(screen.contains("demo.rs (M +2 -2)"), "{screen}");
+            assert!(screen.contains("@@ -1,2 +1,3 @@ A +1"), "{screen}");
+            assert!(screen.contains("@@ -20,3 +21,2 @@ D -1  mod late"), "{screen}");
+            assert!(screen.contains("@@ -40,1 +40,1 @@ M +1 -1"), "{screen}");
+        }
+        app.diffs[0].status = crate::model::FileStatus::Untracked;
+        assert!(render_to_string(&app, 140, 36).contains("demo.rs (A +2 -2)"));
+
+        let content = "fn b() {}\n";
+        app.diffs[0].symbols = crate::symbols::extract_symbols("demo.rs", content, &[]);
+        app.view_mode = ViewMode::SymbolTree;
+        for (change, marker) in [
+            (SymbolChange::Added, "A +7"),
+            (SymbolChange::Changed, "M +7"),
+            (SymbolChange::Removed, "D +7"),
+        ] {
+            app.diffs[0].symbols[0].change = change;
+            app.diffs[0].symbols[0].added = 7;
+            let screen = render_to_string(&app, 140, 36);
+            assert!(screen.contains(&format!("{marker}  L1")), "{screen}");
+        }
+    }
+
+    #[test]
+    fn help_uses_the_screen_height_and_fits_results_while_finding() {
+        let (_tmp, mut app) = sample_app(140);
+        let press = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        press(&mut app, KeyCode::Char('?'));
+        let frame = |app: &App, width, height| {
+            let screen = render_to_string(app, width, height);
+            (app.hit_map.borrow().overlay_modal_area.unwrap(), screen)
+        };
+        // A tall screen shows every section at once, so nothing scrolls.
+        let (modal, screen) = frame(&app, 140, 90);
+        assert!(modal.height < 88 && app.hit_map.borrow().help_max_scroll == 0);
+        assert!(screen.contains("Here · ") && screen.contains("Shift+drag"), "{screen}");
+
+        for (width, height) in [(140, 36), (80, 24), (40, 10)] {
+            press(&mut app, KeyCode::Char('?'));
+            press(&mut app, KeyCode::Char('?'));
+            let (modal, _) = frame(&app, width, height);
+            assert_eq!(modal.height, height - 2);
+            // A page overlaps by one row, so no shortcut is skipped.
+            let page = app.hit_map.borrow().help_page;
+            press(&mut app, KeyCode::PageDown);
+            assert!(matches!(app.overlay, Overlay::Help { scroll, .. } if scroll == page));
+            press(&mut app, KeyCode::Char('/'));
+            assert_eq!(frame(&app, width, height).0, modal);
+            // The query row stays in place, and the frame shrinks to the results.
+            app.handle_paste("reload".into());
+            let (found, screen) = frame(&app, width, height);
+            assert_eq!((found.x, found.y, found.width), (modal.x, modal.y, modal.width));
+            assert!(found.height < 10 && screen.contains("Reload"), "{screen}");
+            press(&mut app, KeyCode::Esc);
+        }
+    }
+
+    #[test]
+    fn viewport_moves_only_when_the_cursor_reaches_an_edge() {
+        let (_tmp, mut app) = app_with_long_files(120);
+        let press = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        app.diff_cursor = 100;
+        let top = screen_row(&app, "row-100-").unwrap();
+
+        // Clicking a row near the bottom leaves every row in place.
+        let target = screen_row(&app, "row-110-").unwrap();
+        app.handle_mouse(click_left(60, target as u16));
+        app.handle_mouse(release_left(60, target as u16));
+        assert_eq!(app.diff_cursor, 110);
+        assert_eq!(screen_row(&app, "row-100-"), Some(top));
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!(screen_row(&app, "row-100-"), Some(top));
+        for _ in 0..40 {
+            press(&mut app, KeyCode::Down);
+            screen_row(&app, "");
+        }
+        // The cursor stays clear of the last row, and the view scrolled just enough for that.
+        let last = (1..=200).rev().find(|i| screen_row(&app, &format!("row-{i}-")).is_some());
+        assert_eq!((app.diff_cursor, last), (149, Some(152)));
+
+        // A jump far away centers its target.
+        app.diff_cursor = 20;
+        let centered = screen_row(&app, "row-20-").unwrap();
+        assert!((10..=20).contains(&centered), "{centered}");
+    }
+
+    #[test]
+    fn paging_keeps_the_cursor_row_and_reaches_both_ends() {
+        let (_tmp, mut app) = app_with_long_files(120);
+        let press = |app: &mut App, code, modifiers| {
+            app.handle_key(KeyEvent::new(code, modifiers));
+            screen_row(app, "");
+        };
+        const NONE: KeyModifiers = KeyModifiers::NONE;
+        const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+        app.diff_cursor = 100;
+        let row = screen_row(&app, "row-100-");
+        let page = app.display.viewport.height.get() - 2;
+        press(&mut app, KeyCode::PageDown, NONE);
+        assert_eq!(app.diff_cursor, 100 + page);
+        assert_eq!(screen_row(&app, &format!("row-{}-", app.diff_cursor)), row);
+        press(&mut app, KeyCode::PageUp, NONE);
+        press(&mut app, KeyCode::Char('d'), CTRL);
+        assert_eq!(app.diff_cursor, 100 + page / 2);
+        assert_eq!(app.overlay, Overlay::None, "Ctrl+D must not open Threads");
+        press(&mut app, KeyCode::Char('u'), CTRL);
+        assert_eq!(app.diff_cursor, 100);
+        press(&mut app, KeyCode::End, NONE);
+        assert_eq!(app.diff_cursor, 200);
+        press(&mut app, KeyCode::Home, NONE);
+        assert_eq!(app.diff_cursor, 0);
+    }
+
+    #[test]
+    fn returning_to_a_file_restores_the_cursor_and_the_viewport() {
+        let (_tmp, mut app) = app_with_long_files(120);
+        app.diff_cursor = 100;
+        screen_row(&app, "");
+        app.handle_mouse(click_left(60, 24));
+        app.handle_mouse(release_left(60, 24));
+        let cursor = app.diff_cursor;
+        let text = format!("row-{cursor}-");
+        let row = screen_row(&app, &text);
+        assert!(cursor > 100 && row == Some(24));
+        for key in [']', '['] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            if key == ']' {
+                assert_eq!((app.active_file_idx, app.diff_cursor), (1, 0));
+                screen_row(&app, "");
+            }
+        }
+        assert_eq!((app.active_file_idx, app.diff_cursor), (0, cursor));
+        assert_eq!(screen_row(&app, &text), row);
+    }
+
+    #[test]
+    fn unbound_ctrl_and_alt_keys_never_act_as_the_plain_letter() {
+        let (_tmp, mut app) = sample_app(120);
+        app.focus = Focus::Main;
+        let threads = app.state.threads.clone();
+        for c in ('a'..='z').chain('A'..='Z').filter(|c| !"cdfgjkoptu".contains(c.to_ascii_lowercase())) {
+            for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                app.handle_key(KeyEvent::new(KeyCode::Char(c), modifiers));
+                assert!(app.overlay == Overlay::None && app.composer.is_none(), "{c:?}");
+            }
+        }
+        assert!(app.state.threads == threads && !app.should_quit && app.status_message.is_none());
+    }
+
+    #[test]
+    fn narrowing_the_header_keeps_drafts_and_the_agent() {
+        let (_tmp, mut app) = sample_app(160);
+        app.linked_agent_label = Some("codex".into());
+        for thread in &mut app.state.threads {
+            thread.status = ThreadStatus::Draft;
+        }
+        app.push_jump_origin();
+        for width in [160, 130, 110, 100, 96] {
+            app.on_resize(width);
+            let screen = render_to_string(&app, width, 24);
+            let header = screen.lines().next().unwrap();
+            assert!(header.contains("[1 draft") && header.contains("agent:"), "{width}: {header}");
+            assert!(header.contains("[uncommitted]"), "{width}: {header}");
         }
     }
 
@@ -9487,7 +9349,13 @@ while True:
             root,
         )
         .expect("spawn mock lsp");
-        app.lsp.insert_client_for_test("rust", root, client);
+        app.lsp.servers().insert_client_for_test("rust", root, client);
+        let wait_for_answer = |app: &mut App| {
+            assert!(app.status_message.as_ref().unwrap().starts_with("Waiting for rust-analyzer"));
+            while !app.poll_lsp() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
 
         // Open src/main.rs line 3 (`let ans = defs::compute_answer();`) and press `g` then `d`.
         app.open_in_full_file_at(3);
@@ -9495,6 +9363,7 @@ while True:
         assert!(app.pending_g);
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         assert!(!app.pending_g);
+        wait_for_answer(&mut app);
 
         assert_eq!(app.active_file().map(|f| f.path.as_str()), Some("src/defs.rs"));
         assert!(app.transient_paths.contains("src/defs.rs"));
@@ -9518,7 +9387,19 @@ while True:
 
         // Multi-definition picker (F12 on line 2 returns 2 definitions -> overlay renders & Enter jumps).
         app.open_in_full_file_at(2);
+        // An answer is dropped after the reviewer moves on, and Esc cancels the request.
         app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        wait_for_answer(&mut app);
+        assert!(app.overlay == Overlay::None && app.status_message.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.lsp.waiting() && app.status_message.is_none());
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+
+        app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+        wait_for_answer(&mut app);
         assert!(matches!(app.overlay, Overlay::LspDefinitions { .. }));
         let def_screen = render_to_string(&app, 130, 30);
         assert!(def_screen.contains("Go to Definition"), "\n{def_screen}");
@@ -9981,16 +9862,16 @@ while True:
 
         // 4. `?` Help overlay on tight 76x18 pane scrolls cleanly so bottom Mouse section is reachable.
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
-        assert!(matches!(app.overlay, Overlay::Help { scroll: 0 }));
+        assert!(matches!(app.overlay, Overlay::Help { scroll: 0, .. }));
         let help_top = render_to_string(&app, 76, 18);
-        assert!(help_top.contains("Navigation & Diff"), "\n{help_top}");
-        assert!(help_top.contains("j/k: scroll"), "\n{help_top}");
+        assert!(help_top.contains("Here · Symbols"), "\n{help_top}");
+        assert!(help_top.contains("j/k scroll"), "\n{help_top}");
 
         // Scroll to bottom with `G` -> Mouse section becomes fully visible!
         app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
         let help_bot = render_to_string(&app, 76, 18);
         assert!(
-            help_bot.contains("Mouse (Shift/Option drag copies text)"),
+            help_bot.contains("Mouse") && help_bot.contains("Shift+drag"),
             "scrolling Help modal must reveal Mouse section without permanent clipping:\n{help_bot}"
         );
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -10799,9 +10680,12 @@ EOF\n",
             app.status_message
         );
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        for ch in "/open in".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
         let help_screen = render_to_string(&app, 120, 34);
         assert!(
-            help_screen.contains("Rex viewer (read-only)") && help_screen.contains("Open in $EDITOR"),
+            help_screen.contains("Open in the Rex viewer") && help_screen.contains("Open in $EDITOR"),
             "Help must clearly document both `o` (Rex viewer) and `O` ($EDITOR):\n{help_screen}"
         );
 
@@ -11281,7 +11165,7 @@ EOF\n",
         let inner_w = popup::Popup::picker(Rect::new(0, 0, 100, 30), 96).capacity().width as usize;
         app.overlay = Overlay::Preview {
             scroll: 0,
-            edit: Some("a".repeat(inner_w)),
+            edit: Some("a".repeat(inner_w).into()),
         };
         let (_, wrapped_pos) = assert_cursor_clean(&app, "Preview::edit right edge");
         assert!(wrapped_pos.y > pos.y && wrapped_pos.x < modal.right());
@@ -11319,7 +11203,7 @@ EOF\n",
                     f,
                     std::path::Path::new("/tmp"),
                     &refs,
-                    "",
+                    &"".into(),
                     0,
                     &Theme::no_color(),
                 );
@@ -11334,7 +11218,7 @@ EOF\n",
                     f,
                     std::path::Path::new("/tmp"),
                     &refs,
-                    "alp",
+                    &"alp".into(),
                     0,
                     &Theme::no_color(),
                 );
@@ -11492,7 +11376,7 @@ EOF\n",
         wt_app.handle_mouse(click_left(0, 0));
         assert!(wt_app.checkout.is_none());
 
-        app.overlay = Overlay::Help { scroll: 0 };
+        app.overlay = Overlay::Help { scroll: 0, filter: None };
         let _ = render_to_string(&app, 120, 30);
         let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
         app.hit_map.borrow_mut().push(
@@ -12581,7 +12465,7 @@ EOF\n",
         let wide = render_to_string(&app, 130, 28);
         let header = wide.lines().next().unwrap_or("");
         let footer = wide.lines().last().unwrap_or("");
-        assert!(header.contains("3 ≡ FullDiff"), "{header}");
+        assert!(header.contains("3 ≡ File diff"), "{header}");
         assert!(!header.contains("1 ├") && !header.contains("2 Δ"), "{header}");
         assert!(
             !app.hit_map

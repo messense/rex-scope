@@ -33,7 +33,7 @@ impl Drop for Job {
 
 #[derive(Default)]
 pub(super) struct RepoSearch {
-    query: String,
+    query: TextInput,
     exact_case: bool,
     selected: usize,
     matches: Vec<Match>,
@@ -104,7 +104,7 @@ fn search(
 
 impl RepoSearch {
     pub(super) fn paste(&mut self, line: &str, repo: RepoContext) {
-        self.query.push_str(line);
+        self.query.insert(line);
         self.restart(repo);
     }
 
@@ -122,7 +122,7 @@ impl RepoSearch {
             result,
             cancelled: cancelled.clone(),
         });
-        let query = self.query.clone();
+        let query = self.query.to_string();
         let exact_case = self.exact_case;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(140));
@@ -261,13 +261,8 @@ impl App {
                 s.exact_case = !s.exact_case;
                 s.restart(self.repo.clone());
             }
-            KeyCode::Backspace => {
-                s.query.pop();
-                s.restart(self.repo.clone());
-            }
             _ => {
-                if let Some(c) = input::accepts_text_char(key) {
-                    s.query.push(c);
+                if s.query.edit(key) == Edit::Changed {
                     s.restart(self.repo.clone());
                 }
             }

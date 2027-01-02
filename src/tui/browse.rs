@@ -2,6 +2,7 @@ use super::*;
 use ratatui::Frame;
 use ratatui::style::Style;
 use ratatui::widgets::{Block, Borders, Paragraph};
+use std::cell::Cell;
 
 #[derive(Default)]
 pub(super) struct Browser {
@@ -13,6 +14,7 @@ pub(super) struct FileTree {
     rows: Vec<TreeRow>,
     closed: HashSet<String>,
     selected: usize,
+    top: Cell<usize>,
 }
 
 struct TreeRow {
@@ -53,9 +55,11 @@ impl FileTree {
 
     fn start(&self, area: Rect) -> usize {
         let h = area.height.saturating_sub(1) as usize;
-        self.selected
-            .saturating_sub(h / 2)
-            .min(self.rows.len().saturating_sub(h))
+        render::keep_visible(&self.top, self.selected, self.rows.len(), h)
+    }
+
+    pub(super) fn shift(&mut self, delta: isize) {
+        self.selected = apply_delta(self.selected, delta, self.rows.len());
     }
 
     pub(super) fn natural_width(&self) -> u16 {
@@ -176,23 +180,22 @@ impl App {
         }
     }
 
-    pub(super) fn browse_key(&mut self, key: KeyEvent) -> bool {
-        if key.code == KeyCode::Char('4') && key.modifiers.is_empty() {
-            if self.browse.tree.take().is_some() {
-                self.sync_rail_to_active_file();
-                self.refresh_natural_rail_width();
-            } else {
-                let path = self.active_file().map(|f| f.path.clone());
-                self.refresh_tree(path.as_deref());
-                if !self.is_rail_visible(self.last_width) {
-                    self.toggle_rail();
-                }
-                self.focus = Focus::FileRail;
+    pub(super) fn toggle_all_files(&mut self) {
+        if self.browse.tree.take().is_some() {
+            self.sync_rail_to_active_file();
+            self.refresh_natural_rail_width();
+        } else {
+            let path = self.active_file().map(|f| f.path.clone());
+            self.refresh_tree(path.as_deref());
+            if !self.is_rail_visible(self.last_width) {
+                self.toggle_rail();
             }
-            self.clear_selection();
-            return true;
+            self.focus = Focus::FileRail;
         }
+        self.clear_selection();
+    }
 
+    pub(super) fn browse_key(&mut self, key: KeyEvent) -> bool {
         let Some(tree) = self
             .browse
             .tree
@@ -205,8 +208,6 @@ impl App {
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => tree.selected = (tree.selected + 1).min(last),
             KeyCode::Char('k') | KeyCode::Up => tree.selected = tree.selected.saturating_sub(1),
-            KeyCode::PageDown => tree.selected = (tree.selected + 10).min(last),
-            KeyCode::PageUp => tree.selected = tree.selected.saturating_sub(10),
             KeyCode::Home | KeyCode::Char('g') => tree.selected = 0,
             KeyCode::End | KeyCode::Char('G') => tree.selected = last,
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.open_tree_row(),

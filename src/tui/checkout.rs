@@ -89,13 +89,13 @@ fn destinations(repo: &RepoContext) -> Result<Vec<Destination>> {
 
 pub(super) struct Picker {
     choices: Vec<Destination>,
-    query: String,
+    query: TextInput,
     selected: usize,
 }
 
 impl Picker {
     pub(super) fn paste(&mut self, line: &str) {
-        self.query.push_str(line);
+        self.query.insert(line);
         self.selected = 0;
     }
 
@@ -191,7 +191,7 @@ impl App {
             Ok(choices) => {
                 self.checkout = Some(Picker {
                     choices,
-                    query: String::new(),
+                    query: TextInput::default(),
                     selected: 0,
                 })
             }
@@ -215,13 +215,8 @@ impl App {
                 picker.selected =
                     (picker.selected + 1).min(picker.matches().len().saturating_sub(1))
             }
-            KeyCode::Backspace => {
-                picker.query.pop();
-                picker.selected = 0;
-            }
             _ => {
-                if let Some(c) = input::accepts_text_char(key) {
-                    picker.query.push(c);
+                if picker.query.edit(key) == Edit::Changed {
                     picker.selected = 0;
                 }
             }

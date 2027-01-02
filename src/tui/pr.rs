@@ -1,6 +1,8 @@
 use super::input;
 use super::render::popup::Popup;
-use super::{App, ClickTarget, DiffLayout, DiffRow, Overlay, SplitRow, apply_delta, render};
+use super::{
+    App, ClickTarget, DiffLayout, DiffRow, Overlay, SplitRow, TextInput, apply_delta, render,
+};
 use crate::forge::{Forge, GitHub, Location, PullRequest, PullRequestTarget};
 use crate::theme::Theme;
 use anyhow::Result;
@@ -24,7 +26,7 @@ pub(super) struct Panel {
 
 #[derive(Default)]
 struct Lookup {
-    input: String,
+    input: TextInput,
     error: Option<String>,
 }
 
@@ -194,7 +196,7 @@ impl Panel {
     pub(super) fn paste(&mut self, text: &str) {
         if let Some(lookup) = &mut self.lookup {
             lookup.error = None;
-            lookup.input.push_str(&input::clean_paste(text, false));
+            lookup.input.insert(&input::clean_paste(text, false));
         }
     }
 
@@ -283,13 +285,8 @@ impl App {
                     Ok(target) => self.fetch_pr(target),
                     Err(e) => lookup.error = Some(format!("{e}")),
                 },
-                KeyCode::Backspace => {
-                    lookup.input.pop();
-                }
                 _ => {
-                    if let Some(c) = input::accepts_text_char(key) {
-                        lookup.input.push(c);
-                    }
+                    lookup.input.edit(key);
                 }
             }
             return;
@@ -503,9 +500,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let label = "PR  ";
         let area = Rect { height: 1, ..inner };
         let max = usize::from(area.width.saturating_sub(label.width() as u16 + 1));
-        let input_text = lookup.input.as_str();
-        let (value, value_w) = input::tail_graphemes(input_text, max);
-        let field = if input_text.is_empty() {
+        let (value, value_w) = lookup.input.window(max);
+        let field = if lookup.input.is_empty() {
             Span::styled(
                 "Number or pull request URL",
                 Style::default().fg(t.text_muted),

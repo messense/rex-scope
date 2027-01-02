@@ -17,6 +17,19 @@ pub(super) struct DisplayState {
     pub(super) drag: Option<Drag>,
     pub(super) wrap_override: Option<bool>,
     pub(super) wrap_offset: usize,
+    pub(super) viewport: Viewport,
+    pub(super) scroll_margin: usize,
+    pub(super) rail_top: Cell<usize>,
+}
+
+/// Which part of the main pane was drawn last. Rendering only moves it when the cursor would
+/// leave the screen.
+#[derive(Default)]
+pub(super) struct Viewport {
+    /// The file, view and layout that `top` belongs to. Rows differ between them.
+    shown: Cell<Option<(usize, super::ViewMode, super::DiffLayout)>>,
+    pub(super) top: Cell<usize>,
+    pub(super) height: Cell<usize>,
 }
 
 impl DisplayState {
@@ -72,6 +85,23 @@ impl App {
             };
             code < 76
         })
+    }
+
+    /// The first row drawn last time, unless the pane shows other rows now.
+    pub(super) fn viewport_top(&self) -> Option<usize> {
+        let viewport = &self.display.viewport;
+        (viewport.shown.get() == Some(self.viewport_rows())).then(|| viewport.top.get())
+    }
+
+    pub(super) fn set_viewport(&self, top: usize) {
+        let viewport = &self.display.viewport;
+        viewport.shown.set(Some(self.viewport_rows()));
+        viewport.top.set(top);
+    }
+
+    fn viewport_rows(&self) -> (usize, super::ViewMode, super::DiffLayout) {
+        let layout = self.effective_diff_layout(self.last_width);
+        (self.active_file_idx, self.view_mode, layout)
     }
 
     pub(super) fn change_rail(&mut self, visible: Option<bool>, size: Option<u16>) {

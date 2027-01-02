@@ -7,7 +7,7 @@ pub(super) fn draw(
     area: Rect,
     app: &App,
     scroll: usize,
-    edit: Option<&str>,
+    edit: Option<&TextInput>,
 ) {
     let t = &app.theme;
     let popup = Popup::picker(area, 96);
@@ -32,21 +32,10 @@ pub(super) fn draw(
     };
     let mut edit_cursor: Option<(usize, usize)> = None;
     if let Some(input_text) = edit {
-        for part in input_text.split('\n') {
-            let (rows, _) = wrap_spans(
-                vec![Span::styled(part.to_owned(), text)],
-                width.max(1),
-                usize::MAX,
-                0,
-            );
-            lines.extend(rows.into_iter().map(Line::from));
-        }
-        let mut cursor_col = lines.last().map_or(0, Line::width);
-        if cursor_col >= width && width > 0 {
-            lines.push(Line::default());
-            cursor_col = 0;
-        }
-        let cursor_row = lines.len().saturating_sub(1);
+        app.hit_map.borrow_mut().composer_width = width;
+        let rows = input_text.rows(width, 0);
+        let (cursor_row, cursor_col) = input_text.cursor_in(&rows, width, 0);
+        lines.extend(rows.into_iter().map(|r| Line::styled(input_text[r].to_owned(), text)));
         if input_text.is_empty()
             && let Some(last) = lines.last_mut()
         {

@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Location {
+pub(super) struct Location {
     file: String,
     symbol: Option<String>,
     expanded: bool,
@@ -24,8 +24,60 @@ impl History {
     }
 }
 
+pub(super) struct Position {
+    location: Location,
+    top: Option<usize>,
+}
+
 impl App {
-    fn location(&self) -> Option<Location> {
+    pub(super) fn remember_position(&mut self) {
+        if let Some(location) = self.location() {
+            let top = self.viewport_top();
+            self.positions
+                .insert(location.file.clone(), Position { location, top });
+        }
+    }
+
+    /// Returns to where the open file was left, if it was left in the current view.
+    pub(super) fn restore_position(&mut self) {
+        let Some(Position { location, top }) = self
+            .diffs
+            .get(self.active_file_idx)
+            .and_then(|file| self.positions.remove(&file.path))
+            .filter(|p| p.location.view == self.view_mode)
+        else {
+            return;
+        };
+        if self.view_mode == ViewMode::SymbolTree {
+            let symbol = location
+                .symbol
+                .as_ref()
+                .and_then(|id| {
+                    let symbols = &self.diffs[self.active_file_idx].symbols;
+                    symbols.iter().position(|s| &s.id == id)
+                });
+            let rows = self.symbol_tree_rows();
+            if symbol.is_none()
+                || rows.get(location.row).and_then(SymbolTreeRow::sym_idx) != symbol
+            {
+                return;
+            }
+            self.set_symbol_row_cursor(location.row);
+        } else {
+            self.diff_cursor = location.row;
+            self.clamp_diff_cursor();
+            if let Some(line) = location.line
+                && self.current_diff_cursor_line() != Some(line)
+            {
+                self.position_diff_cursor_at_line(line);
+            }
+        }
+        if let Some(top) = top {
+            self.set_viewport(top);
+        }
+    }
+
+    pub(super) fn location(&self) -> Option<Location> {
         let file = self.active_file()?;
         let tree = self.view_mode == ViewMode::SymbolTree;
         Some(Location {

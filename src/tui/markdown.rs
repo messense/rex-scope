@@ -4,6 +4,7 @@ use ratatui::Frame;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, ListItem};
+use std::cell::Cell;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthChar;
 
@@ -16,6 +17,7 @@ struct Layout {
     starts: Vec<usize>,
     links: Vec<(usize, Range<u16>, Arc<str>)>,
     selected: usize,
+    top: Cell<usize>,
     area: Rect,
     body: Rect,
 }
@@ -28,7 +30,8 @@ impl Layout {
     }
 
     fn start(&self) -> usize {
-        render::compute_scroll(self.selected, self.lines.len(), self.body.height as usize)
+        let height = self.body.height as usize;
+        render::keep_visible(&self.top, self.selected, self.lines.len(), height)
     }
 
     fn shift(&mut self, by: isize) {
@@ -221,7 +224,7 @@ impl App {
             .is_some_and(Preview::selected_has_link)
     }
 
-    fn show_markdown(&mut self) {
+    pub(super) fn show_markdown(&mut self) {
         self.ensure_active_file_cached();
         let Some(file) = self.active_file() else {
             return;
@@ -262,14 +265,13 @@ impl App {
 
     pub(super) fn markdown_key(&mut self, key: KeyEvent) -> bool {
         let Some(preview) = &mut self.preview else {
-            if key.code == KeyCode::Char('m') && key.modifiers.is_empty() {
-                self.show_markdown();
-                return true;
-            }
             return false;
         };
         let layout = preview.layout.get_mut();
+        let half_page = (layout.body.height / 2).max(1) as isize;
         match key.code {
+            KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => layout.shift(half_page),
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => layout.shift(-half_page),
             KeyCode::Char('j') | KeyCode::Down => layout.shift(1),
             KeyCode::Char('k') | KeyCode::Up => layout.shift(-1),
             KeyCode::PageUp => layout.shift(-(layout.body.height as isize)),

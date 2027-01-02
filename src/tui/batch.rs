@@ -97,12 +97,12 @@ impl App {
         &mut self,
         key: KeyEvent,
         scroll: usize,
-        edit: Option<String>,
+        edit: Option<TextInput>,
     ) {
         if let Some(mut text) = edit {
             match key.code {
                 KeyCode::Esc => {}
-                KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                KeyCode::Enter if !input::inserts_newline(key) => {
                     let note = (!text.trim().is_empty()).then(|| text.trim().to_owned());
                     let before = self.state.threads.clone();
                     for thread in &mut self.state.threads {
@@ -117,15 +117,14 @@ impl App {
                     }
                 }
                 code => {
-                    if let Some(c) = input::accepts_text_char(key) {
-                        text.push(c);
-                    } else {
-                        match code {
-                            KeyCode::Enter => text.push('\n'),
-                            KeyCode::Backspace => {
-                                text.pop();
-                            }
-                            _ => {}
+                    match code {
+                        _ if input::inserts_newline(key) => text.insert("\n"),
+                        KeyCode::Up | KeyCode::Down => {
+                            let width = self.hit_map.borrow().composer_width;
+                            text.move_row(code == KeyCode::Down, width, 0);
+                        }
+                        _ => {
+                            text.edit(key);
                         }
                     }
                     self.overlay = Overlay::Preview {
@@ -216,7 +215,7 @@ impl App {
                     .unwrap_or_default();
                 self.overlay = Overlay::Preview {
                     scroll: 0,
-                    edit: Some(note),
+                    edit: Some(note.into()),
                 };
             }
             KeyCode::Char('y') => self.copy_review(),

@@ -3,7 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct ReviewNav {
     pub paths: String,
-    pub draft: Option<String>,
+    pub draft: Option<TextInput>,
     pub hide_reviewed: bool,
     pub advance: bool,
     pub hide_tests: bool,
@@ -79,18 +79,9 @@ impl App {
                 self.nav.draft = None;
                 self.apply_filters();
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => input.clear(),
-            KeyCode::Backspace => {
-                input.pop();
+            _ => {
+                input.edit(key);
             }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                input.push(c)
-            }
-            _ => {}
         }
     }
 
@@ -124,34 +115,25 @@ impl App {
         }
     }
 
-    pub(super) fn review_nav_key(&mut self, key: KeyCode) -> bool {
-        match key {
-            KeyCode::Char('/') => {
-                self.nav.draft = Some(self.nav.paths.clone());
-                self.clear_status();
-            }
-            KeyCode::Char('t') => {
-                self.nav.hide_tests = !self.nav.hide_tests;
-                self.nav.revealed_test = None;
-                self.apply_filters();
-                if let Some(store) = &self.store
-                    && let Err(err) =
-                        store.set_tests_hidden(&self.state.repo_root, self.nav.hide_tests)
-                {
-                    self.show_error(format!("Could not remember test visibility: {err}"));
-                }
-            }
-            KeyCode::Char('U') => {
-                self.nav.hide_reviewed = !self.nav.hide_reviewed;
-                self.apply_filters();
-            }
-            KeyCode::Char('A') => {
-                self.nav.advance = !self.nav.advance;
-            }
-            KeyCode::Char('[' | ']') => self.next_unreviewed(key == KeyCode::Char(']')),
-            _ => return false,
+    pub(super) fn edit_path_filter(&mut self) {
+        self.nav.draft = Some(self.nav.paths.as_str().into());
+        self.clear_status();
+    }
+
+    pub(super) fn toggle_tests(&mut self) {
+        self.nav.hide_tests = !self.nav.hide_tests;
+        self.nav.revealed_test = None;
+        self.apply_filters();
+        if let Some(store) = &self.store
+            && let Err(err) = store.set_tests_hidden(&self.state.repo_root, self.nav.hide_tests)
+        {
+            self.show_error(format!("Could not remember test visibility: {err}"));
         }
-        true
+    }
+
+    pub(super) fn toggle_hide_reviewed(&mut self) {
+        self.nav.hide_reviewed = !self.nav.hide_reviewed;
+        self.apply_filters();
     }
 
     pub(super) fn after_mark(&mut self, mark: bool) {
@@ -167,7 +149,7 @@ impl App {
             .min(self.rail_entries().len().saturating_sub(1));
     }
 
-    fn next_unreviewed(&mut self, forward: bool) {
+    pub(super) fn next_unreviewed(&mut self, forward: bool) {
         let mut items = Vec::new();
         let mut origin = 0;
         for entry in self.build_rail_entries(true) {

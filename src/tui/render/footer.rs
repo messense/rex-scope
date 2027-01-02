@@ -1,7 +1,11 @@
 use super::super::{BinaryImageMeta, UiHitMap, input};
+use super::super::keymap::{Command::*, key_for};
 use super::*;
 
 type Hint = (&'static str, &'static str);
+
+const HUNKS: &str = "( / )";
+const FILES: &str = "[ / ]";
 
 fn actions(
     app: &App,
@@ -14,9 +18,9 @@ fn actions(
     let multi_hunks = app.visible_hunks().take(2).count() > 1;
     let can_fold = app.file_folded().is_some();
     let esc_hint = if app.active_file_has_symbols() {
-        Some(("Esc", "symbols"))
+        Some((key_for(Leave), "symbols"))
     } else if rail_visible && app.focus == Focus::Main {
-        Some(("Esc", "files"))
+        Some((key_for(Leave), "files"))
     } else {
         None
     };
@@ -25,103 +29,101 @@ fn actions(
     match (app.focus, app.view_mode, rail_visible) {
         (Focus::FileRail, _, true) if app.browse.tree.is_some() => {
             out.extend([
-                ("Enter", "open"),
-                ("4", "changes"),
-                ("Tab", "code"),
-                ("Ctrl+G", "search"),
+                (key_for(Activate), "open"),
+                (key_for(AllFiles), "changes"),
+                (key_for(SwitchPane), "code"),
+                (key_for(SearchWorktree), "search"),
             ]);
         }
         _ if app.preview.is_some() => {
-            out.push(("m", "source"));
-            out.push(("c", "comment"));
+            out.push((key_for(Preview), "source"));
+            out.push((key_for(Comment), "comment"));
             if app.markdown_selected_has_link() {
-                out.push(("Enter", "link"));
+                out.push((key_for(Activate), "link"));
             }
             out.push(("j/k", "move"));
         }
         (Focus::FileRail, _, true) => match app.rail_entries().get(app.rail_index) {
             Some(RailEntry::MutedHeader(_)) => {
-                out.push((
-                    "Enter",
-                    if app.show_muted {
+                out.push((key_for(Activate), if app.show_muted {
                         "hide muted"
                     } else {
                         "show muted"
                     },
                 ));
-                out.push(("Tab", "code"));
+                out.push((key_for(SwitchPane), "code"));
             }
             Some(RailEntry::Folder { collapsed, .. }) => {
-                out.push(("Enter", if *collapsed { "expand" } else { "collapse" }));
-                out.push(("Space", "reviewed"));
-                out.push(("Tab", "code"));
+                out.push((key_for(Activate), if *collapsed { "expand" } else { "collapse" }));
+                out.push((key_for(MarkReviewed), "reviewed"));
+                out.push((key_for(SwitchPane), "code"));
                 if multi_files {
-                    out.push(("[ / ]", "file"));
+                    out.push((FILES, "file"));
                 }
             }
             Some(RailEntry::File { file_idx, .. }) => {
-                out.push(("Enter", "open"));
+                out.push((key_for(Activate), "open"));
                 let is_transient = app
                     .diffs
                     .get(*file_idx)
                     .is_none_or(|f| app.transient_paths.contains(&f.path));
                 if !is_transient {
-                    out.push(("Space", "reviewed"));
+                    out.push((key_for(MarkReviewed), "reviewed"));
                 }
-                out.push(("Tab", "code"));
+                out.push((key_for(SwitchPane), "code"));
                 if multi_files {
-                    out.push(("[ / ]", "file"));
+                    out.push((FILES, "file"));
                 }
             }
             None => {
-                out.push(("Tab", "code"));
+                out.push((key_for(SwitchPane), "code"));
             }
         },
         _ if hits.note_outdated => {
             out.extend([
-                ("gx", "dismiss"),
-                ("gn", "next note"),
-                ("ga", "hide"),
-                ("gN", "previous"),
+                (key_for(DismissNote), "dismiss"),
+                (key_for(NextNote), "next note"),
+                (key_for(ToggleNotes), "hide"),
+                (key_for(PreviousNote), "previous"),
             ]);
         }
         _ if hits.active_note.is_some() => {
             out.extend([
-                ("gq", "ask"),
-                ("gx", "dismiss"),
-                ("gn", "next note"),
-                ("ga", "hide"),
+                (key_for(AskNote), "ask"),
+                (key_for(DismissNote), "dismiss"),
+                (key_for(NextNote), "next note"),
+                (key_for(ToggleNotes), "hide"),
             ]);
         }
         _ if app.svg_preview_active && app.is_active_file_svg() => {
-            out.push(("m", "XML diff"));
+            out.push((key_for(Preview), "XML diff"));
             if image_meta.is_some_and(BinaryImageMeta::has_both) {
-                out.push(("Tab", "mode"));
+                out.push((key_for(SwitchPane), "mode"));
             }
             if app.can_open_rex_viewer() {
-                out.push(("o", "Rex viewer"));
+                out.push((key_for(OpenViewer), "Rex viewer"));
             }
-            out.push(("c", "comment"));
+            out.push((key_for(Comment), "comment"));
             if !app.diffs.is_empty() && image_meta.is_some_and(|m| !m.transient) {
-                out.push(("Space", "reviewed"));
+                out.push((key_for(MarkReviewed), "reviewed"));
             }
             if multi_files {
-                out.push(("[ / ]", "file"));
+                out.push((FILES, "file"));
             }
         }
         _ if let Some(meta) = image_meta => {
             if meta.has_both() {
-                out.push(("m", "mode"));
+                out.push((key_for(Preview), "mode"));
             }
             if app.can_open_rex_viewer() {
-                out.push(("o", "Rex viewer"));
+                out.push((key_for(OpenViewer), "Rex viewer"));
             }
-            out.push(("c", "comment"));
+            out.push((key_for(Comment), "comment"));
             if !app.diffs.is_empty() && !meta.transient {
-                out.push(("Space", "reviewed"));
+                out.push((key_for(MarkReviewed), "reviewed"));
             }
             if multi_files {
-                out.push(("[ / ]", "file"));
+                out.push((FILES, "file"));
             }
         }
         (_, ViewMode::SymbolTree, _) => {
@@ -131,35 +133,33 @@ fn actions(
             let rows = app.symbol_tree_rows();
             match rows.get(app.symbol_row_cursor) {
                 Some(SymbolTreeRow::SymbolHeader { expanded, .. }) => {
-                    out.push(("Enter", if *expanded { "collapse" } else { "expand" }));
+                    out.push((key_for(Activate), if *expanded { "collapse" } else { "expand" }));
                     if !active_transient {
-                        out.push(("Space", "reviewed"));
+                        out.push((key_for(MarkReviewed), "reviewed"));
                     }
                     if can_fold {
-                        out.push(("Z", "fold file"));
+                        out.push((key_for(FoldFile), "fold file"));
                     }
-                    out.push(("f", "diff"));
-                    out.push(("z", "files"));
+                    out.push((key_for(OpenInFile), "diff"));
+                    out.push((key_for(ToggleRail), "files"));
                 }
                 Some(SymbolTreeRow::CodeLine { .. }) => {
                     out.extend([
-                        ("c", "comment"),
-                        ("Enter", "open diff"),
-                        ("h", "collapse"),
-                        ("z", "files"),
+                        (key_for(Comment), "comment"),
+                        (key_for(Activate), "open diff"),
+                        (key_for(Collapse), "collapse"),
+                        (key_for(ToggleRail), "files"),
                     ]);
                 }
                 Some(SymbolTreeRow::UnchangedToggle { showing_all, .. }) => {
-                    out.push((
-                        "Enter",
-                        if *showing_all {
+                    out.push((key_for(Activate), if *showing_all {
                             "hide unchanged"
                         } else {
                             "show unchanged"
                         },
                     ));
-                    out.push(("f", "diff"));
-                    out.push(("z", "files"));
+                    out.push((key_for(OpenInFile), "diff"));
+                    out.push((key_for(ToggleRail), "files"));
                 }
                 Some(
                     SymbolTreeRow::ThreadHeader { thread_id, .. }
@@ -173,73 +173,77 @@ fn actions(
                         .iter()
                         .find(|t| t.id.as_str() == thread_id.as_str());
                     if thread.is_some_and(|t| t.status == ThreadStatus::Resolved) {
-                        out.extend([("Enter", "toggle"), ("R", "reopen"), ("d", "drawer")]);
+                        out.extend([(key_for(Activate), "toggle"), (key_for(Reopen), "reopen"), (key_for(Threads), "drawer")]);
                     } else {
-                        out.push(("a", "resolve"));
+                        out.push((key_for(Resolve), "resolve"));
                         if thread
                             .and_then(|t| t.suggestion.as_deref())
                             .is_some_and(|s| !s.is_empty())
                         {
-                            out.push(("A", "apply"));
+                            out.push((key_for(ApplySuggestion), "apply"));
                         }
-                        out.push(("R", "follow-up"));
-                        out.push(("d", "drawer"));
+                        out.push((key_for(Reopen), "follow-up"));
+                        out.push((key_for(Threads), "drawer"));
                     }
                 }
                 None => {
                     if can_fold {
-                        out.push(("Z", "fold file"));
+                        out.push((key_for(FoldFile), "fold file"));
                     }
-                    out.push(("f", "diff"));
-                    out.push(("z", "files"));
+                    out.push((key_for(OpenInFile), "diff"));
+                    out.push((key_for(ToggleRail), "files"));
                 }
             }
         }
         _ if hits.regions.iter().any(|(_, target)| {
             matches!(target, ClickTarget::ToggleHunkFold { row_idx } if *row_idx == app.diff_cursor)
         }) => {
-            out.push(("c", "comment"));
-            out.push(("Enter", "toggle hunk"));
+            out.push((key_for(Comment), "comment"));
+            out.push((key_for(Activate), "toggle hunk"));
             if can_fold {
-                out.push(("Z", "fold file"));
+                out.push((key_for(FoldFile), "fold file"));
             }
             if multi_hunks {
-                out.push(("( / )", "hunk"));
+                out.push((HUNKS, "hunk"));
             }
             if multi_files {
-                out.push(("[ / ]", "file"));
+                out.push((FILES, "file"));
             }
         }
         _ if hits.regions.iter().any(|(_, target)| {
             matches!(target, ClickTarget::DiffContextGap { row_idx, .. } if *row_idx == app.diff_cursor)
         }) => {
-            out.push(("e", "context"));
-            out.push(("Enter", "expand gap"));
+            out.push((key_for(ExpandGap), "context"));
+            out.push((key_for(Activate), "expand gap"));
             if let Some(esc) = esc_hint {
                 out.push(esc);
             }
             if multi_files {
-                out.push(("[ / ]", "file"));
+                out.push((FILES, "file"));
             }
         }
         _ => {
             if app.active_file().is_some() {
-                out.push(("c", "comment"));
+                out.push((key_for(Comment), "comment"));
             } else {
-                out.push(("v", "scope"));
+                out.push((key_for(ScopeMenu), "scope"));
             }
             if multi_hunks {
-                out.push(("( / )", "hunk"));
+                out.push((HUNKS, "hunk"));
             }
             if let Some(esc) = esc_hint {
                 out.push(esc);
             }
             if multi_files {
-                out.push(("[ / ]", "file"));
+                out.push((FILES, "file"));
             }
         }
     }
     out
+}
+
+fn after_g(command: super::super::keymap::Command) -> &'static str {
+    key_for(command).trim_start_matches('g')
 }
 
 fn hints(
@@ -289,7 +293,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let max_cols = width
             .saturating_sub(prefix.width() + hint.width() + 2)
             .min(width.saturating_sub(prefix.width() + 1));
-        let (tail, tail_w) = input::tail_graphemes(input_text, max_cols);
+        let (tail, tail_w) = input_text.window(max_cols);
         let x = row.x.saturating_add(prefix.width() as u16 + tail_w);
         input::set_hardware_cursor(frame, row, x, row.y);
         frame.render_widget(
@@ -345,32 +349,32 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         frame.render_widget(Line::styled("g …", Style::default().fg(t.accent)), row);
         let mut keys: Vec<Hint> = Vec::with_capacity(10);
         if app.has_in_scope_notes() {
-            keys.push(("n", "notes"));
+            keys.push((after_g(NextNote), "notes"));
         }
         if app.state.brief.as_ref().is_some_and(|b| !b.steps.is_empty()) {
-            keys.push(("w", "walk"));
+            keys.push((after_g(NextStep), "walk"));
         }
         let (rev, tot, _) = app.review_progress();
         if rev < tot {
-            keys.push(("]", "next"));
+            keys.push((after_g(NextUnreviewed), "next"));
         }
         if !app.state.snapshots.is_empty() {
-            keys.push(("R", "re-review"));
+            keys.push((after_g(Rounds), "re-review"));
         }
         if app.history.has_back() {
-            keys.push(("b", "back"));
+            keys.push((after_g(JumpBack), "back"));
         }
         if !app.diffs.is_empty() {
-            keys.push(("/", "paths"));
+            keys.push((after_g(FilterPaths), "paths"));
         }
         if app.active_file().is_some() {
-            keys.push(("f", "file comment"));
+            keys.push((after_g(CommentFile), "file comment"));
         }
         if app.active_file_has_symbols() {
-            keys.push(("d", "definition"));
+            keys.push((after_g(Definition), "definition"));
         }
-        keys.push(("t", "tests"));
-        keys.push(("U", "unreviewed"));
+        keys.push((after_g(ToggleTests), "tests"));
+        keys.push((after_g(ToggleHideReviewed), "unreviewed"));
         frame.render_widget(
             hints(t, keys, width.saturating_sub(5), true).right_aligned(),
             row,
@@ -381,7 +385,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let prefix = "Go to line  :";
         let keys = [("Esc", "cancel"), ("Enter", "jump")];
         let max_cols = width.saturating_sub(prefix.width() + 1);
-        let (tail, tail_w) = input::tail_graphemes(line, max_cols);
+        let (tail, tail_w) = line.window(max_cols);
         let prompt_w = prefix.width() + usize::from(tail_w);
         frame.render_widget(
             hints(t, keys, width.saturating_sub(prompt_w + 2), false).right_aligned(),
@@ -426,7 +430,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else if app.display.wrap_offset > 0 || hits.wrap_extra > 0 {
         Some(("H/L", "scroll line"))
     } else if app.wraps_code() {
-        Some(("w", "unwrap"))
+        Some((key_for(ToggleWrap), "unwrap"))
     } else if app.code_offset > 0 {
         Some(("H/L", "pan (0 reset)"))
     } else if hits.max_code_offset > 0 {
@@ -435,17 +439,17 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         None
     };
     let next_note = (app.guidance.visible && hits.active_note.is_none())
-        .then_some(("gn", if room >= 20 { "next note" } else { "next" }));
+        .then_some((key_for(NextNote), if room >= 20 { "next note" } else { "next" }));
     let threads = app
         .inline_threads
         .hidden
-        .then_some(("t", if room >= 22 { "show threads" } else { "show" }));
-    let preview = (app.pending_send_count() > 0).then_some(("p", "preview"));
+        .then_some((key_for(ToggleThreads), if room >= 22 { "show threads" } else { "show" }));
+    let preview = (app.pending_send_count() > 0).then_some((key_for(PreviewBatch), "preview"));
     let matches = app.active_match_idx.map(|_| ("{ / }", "match"));
     let choices = next_note
         .into_iter()
         .chain(threads)
-        .chain(app.inline_threads.hidden.then_some(("d", "drawer")))
+        .chain(app.inline_threads.hidden.then_some((key_for(Threads), "drawer")))
         .chain(matches)
         .chain(pan)
         .chain(preview)

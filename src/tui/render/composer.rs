@@ -1,4 +1,4 @@
-use super::super::input;
+use super::super::{SUGGESTION_LABEL, input};
 use super::*;
 use crate::model::AnchorKind;
 
@@ -23,30 +23,27 @@ impl InlineComposer {
         let mut fields = Vec::new();
         let mut cursor_row = 0;
         let mut cursor_col = 0;
-        let mut append = |field, label: &'static str, text: &str, placeholder: &'static str| {
+        app.hit_map.borrow_mut().composer_width = width;
+        let mut append = |field, label: &'static str, text: &TextInput, placeholder: &'static str| {
             let active = comp.active_field == field;
             let label_style = Style::default().fg(if active {
                 theme.accent
             } else {
                 theme.text_muted
             });
-            // Wrap by terminal cells so indentation and trailing spaces stay editable.
-            for (i, part) in text.split('\n').enumerate() {
-                let mut spans = Vec::new();
-                if i == 0 && !label.is_empty() {
-                    spans.push(Span::styled(label, label_style));
-                }
-                spans.push(Span::raw(part.to_owned()));
-                let (rows, _) = wrap_spans(spans, width.max(1), usize::MAX, 0);
-                fields.extend(rows.into_iter().map(Line::from));
-            }
+            let rows = text.rows(width, label.width());
             if active {
-                cursor_col = fields.last().unwrap().width();
-                if cursor_col >= width && width > 0 {
-                    fields.push(Line::default());
-                    cursor_col = 0;
+                let (row, column) = text.cursor_in(&rows, width, label.width());
+                cursor_row = fields.len() + row;
+                cursor_col = column;
+            }
+            for (i, row) in rows.into_iter().enumerate() {
+                let mut line = Line::default();
+                if i == 0 && !label.is_empty() {
+                    line.push_span(Span::styled(label, label_style));
                 }
-                cursor_row = fields.len() - 1;
+                line.push_span(Span::raw(text[row].to_owned()));
+                fields.push(line);
             }
             if text.is_empty() {
                 fields.last_mut().unwrap().push_span(Span::styled(
@@ -64,7 +61,7 @@ impl InlineComposer {
         if comp.is_suggestion() {
             append(
                 ComposerField::Suggestion,
-                "Replace  ",
+                SUGGESTION_LABEL,
                 &comp.suggestion,
                 "Replacement text…",
             );
