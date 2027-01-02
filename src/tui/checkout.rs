@@ -3,9 +3,8 @@ use super::*;
 use ratatui::Frame;
 use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{List, ListItem};
 use std::path::PathBuf;
-use unicode_width::UnicodeWidthStr;
 
 struct Destination {
     root: PathBuf,
@@ -134,10 +133,11 @@ impl Picker {
             height: inner.height.min(1),
             ..inner
         };
-        popup::render_query(
+        popup::render_query_with_chip(
             frame,
             query_row,
             t,
+            "Checkouts",
             &self.query,
             "Filter worktrees and submodules",
         );
@@ -146,15 +146,18 @@ impl Picker {
             height: inner.height.saturating_sub(1),
             ..inner
         };
-        let mut lines = vec![Line::styled(
-            format!(
+        let mut items = vec![popup::section_header(
+            &format!(
                 "Current · {}",
-                popup::tail(&current, inner.width.saturating_sub(10) as usize)
+                popup::tail(&current, inner.width.saturating_sub(11) as usize)
             ),
-            Style::default().fg(t.text_dim),
+            t,
         )];
         if choices.is_empty() {
-            lines.push(Line::raw(" No matches"));
+            items.push(ListItem::new(Line::styled(
+                " No matches",
+                Style::default().fg(t.text_muted),
+            )));
         }
         for (i, d) in choices
             .iter()
@@ -167,22 +170,29 @@ impl Picker {
             .take(inner.height.saturating_sub(2) as usize)
         {
             app.hit_map.borrow_mut().push(
-                Rect::new(rest.x, rest.y + lines.len() as u16, rest.width, 1),
+                Rect::new(rest.x, rest.y + items.len() as u16, rest.width, 1),
                 ClickTarget::OverlayItem(i),
             );
             let path = d.root.to_string_lossy();
-            let width = inner.width as usize;
-            let name = render::truncate_ellipsis(&d.label, width / 2);
-            let label = format!(
-                "{name}  {}",
-                popup::tail(&path, width.saturating_sub(name.width() + 2))
-            );
-            lines.push(Line::styled(
-                label,
-                render::list_selection_style(t, i == self.selected, true),
+            let icon = if d.label.starts_with('↑') {
+                "↑"
+            } else if d.label.starts_with("Submodule") {
+                "▣"
+            } else {
+                "⎇"
+            };
+            let detail = popup::tail(&path, usize::from(rest.width) / 2);
+            items.push(popup::picker_row(
+                icon,
+                &d.label,
+                detail,
+                false,
+                rest.width,
+                t,
+                i == self.selected,
             ));
         }
-        frame.render_widget(Paragraph::new(lines), rest);
+        frame.render_widget(List::new(items), rest);
     }
 }
 

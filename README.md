@@ -148,7 +148,9 @@ Each entry in `steps.json` requires a repo-relative `file` and a `note`, with op
 
 Install [GitHub CLI](https://cli.github.com/) and authenticate with `gh auth login` (or `gh auth login --hostname github.example.com` for GitHub Enterprise Server).
 
-Press `P` to load the current branch's pull request, checks, reviews, and inline comments. Inside the panel, press `/` to load another PR by number (`42` or `#42`) or HTTPS URL, or submit an empty input to return to the current branch. Press `n` and `N` to select an inline comment, `Enter` to jump to its code location, `Ctrl+T` to jump back, `r` to refresh, `o` to open the PR in your browser, or `Esc` to close the panel. The PR panel is read-only. Local drafts still target your coding agent.
+Press `P` to load the current branch's pull request, checks, reviews, and inline comments. Inside the panel, press `/` to load another PR by number (`42` or `#42`) or HTTPS URL, or submit an empty input to return to the current branch. Press `n` and `N` to select an inline comment, `Enter` to jump to its code location, `Ctrl+T` to jump back, `r` to refresh, `o` to open the PR in your browser, or `Esc` to close the panel.
+
+On a CI check row, press `Enter` to inspect the GitHub Actions job log inline (with live tailing while pending, `r` to reload, `o` to open in your browser, and `Esc` to return), or press `R` to confirm a rerun. Press `A` to approve with an optional note, `C` to submit a review comment or request changes (`Tab` toggles the review type), or `M` to confirm a merge (`Tab` cycles `Squash`, `Merge`, and `Rebase`). Every GitHub write requires confirmation. Inside Send Preview (`p`), press `Ctrl+G` and confirm to post selected pending threads to the current branch's pull request as inline or PR comments.
 
 ## Shortcuts
 

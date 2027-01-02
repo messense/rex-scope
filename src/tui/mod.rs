@@ -10736,7 +10736,12 @@ pub fn run_tui(
                 if app.rounds.as_mut().is_some_and(rounds::Panel::poll) {
                     break;
                 }
-                if app.poll_repo_search() || app.poll_pr() || app.poll_lsp() || app.poll_graphics() {
+                if app.poll_repo_search()
+                    || app.poll_pr()
+                    || app.poll_batch_publish()
+                    || app.poll_lsp()
+                    || app.poll_graphics()
+                {
                     break;
                 }
                 #[cfg(unix)]
@@ -10753,6 +10758,7 @@ pub fn run_tui(
                 let polling = listening || watcher_rx.is_some() || theme_rx.is_some()
                     || app.repo_search_running()
                     || app.lsp.waiting() || app.pr.loading() || app.pr.is_refreshing()
+                    || app.batch_publishing()
                     || app.graphics_loading()
                     || app.rounds.as_ref().is_some_and(rounds::Panel::loading);
                 let pr_deadline = (app.overlay == Overlay::PullRequest)
@@ -10900,8 +10906,7 @@ fn draw_repo_picker_frame(
     selected: usize,
     theme: &Theme,
 ) -> (Rect, usize) {
-    use ratatui::style::{Modifier, Style};
-    use ratatui::text::{Line, Span};
+    use ratatui::style::Style;
     use ratatui::widgets::{List, Paragraph, Wrap};
 
     let area = frame.area();
@@ -10925,7 +10930,14 @@ fn draw_repo_picker_frame(
         height: inner.height.min(1),
         ..inner
     };
-    render::popup::render_query(frame, query_row, theme, filter, "Filter repositories");
+    render::popup::render_query_with_chip(
+        frame,
+        query_row,
+        theme,
+        "Repos",
+        filter,
+        "Filter repositories",
+    );
 
     let status_row = Rect {
         y: inner.y.saturating_add(1),
@@ -10935,10 +10947,10 @@ fn draw_repo_picker_frame(
     if status_row.height > 0 {
         let summary = format!("{} repositories", filtered.len());
         frame.render_widget(
-            Line::styled(
-                render::truncate_ellipsis(&summary, status_row.width as usize),
-                Style::default().fg(theme.text_dim),
-            ),
+            List::new(vec![render::popup::section_header(
+                &render::truncate_ellipsis(&summary, status_row.width.saturating_sub(1) as usize),
+                theme,
+            )]),
             status_row,
         );
     }
@@ -10962,7 +10974,6 @@ fn draw_repo_picker_frame(
     let visible_height = list_area.height as usize;
     let clamped = selected.min(filtered.len().saturating_sub(1));
     let scroll = render::compute_scroll(clamped, filtered.len(), visible_height);
-    let max_w = list_area.width as usize;
 
     let mut items = Vec::new();
     for (idx, repo) in filtered
@@ -10971,27 +10982,21 @@ fn draw_repo_picker_frame(
         .skip(scroll)
         .take(visible_height)
     {
-        let vcs_tag = format!("[{}] ", repo.vcs);
+        let vcs_tag = format!("[{}]", repo.vcs);
         let status_text = if repo.dirty_count > 0 {
-            format!("  {} changed", repo.dirty_count)
+            format!("{} changed", repo.dirty_count)
         } else {
-            "  clean".to_string()
+            "clean".to_string()
         };
-        let path_budget = max_w.saturating_sub(vcs_tag.width() + status_text.width());
-        let path = render::truncate_ellipsis(&repo.rel_path, path_budget);
-        let status_style = if repo.dirty_count > 0 {
-            Style::default()
-                .fg(theme.changed_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.text_muted)
-        };
-        let line = Line::from(vec![
-            Span::styled(vcs_tag, Style::default().fg(theme.accent)),
-            Span::styled(path, Style::default().fg(theme.text)),
-            Span::styled(status_text, status_style),
-        ]);
-        items.push(render::popup::item(line, theme, idx == clamped));
+        items.push(render::popup::picker_row(
+            &vcs_tag,
+            &repo.rel_path,
+            &status_text,
+            false,
+            list_area.width,
+            theme,
+            idx == clamped,
+        ));
     }
 
     frame.render_widget(List::new(items), list_area);
@@ -11312,23 +11317,23 @@ mod unit_tests {
         assert_eq!(pr::classify_ci_state(&[]), None);
         assert_eq!(
             pr::classify_ci_state(&[
-                Check { name: "build".into(), status: "SUCCESS".into() },
-                Check { name: "lint".into(), status: "SKIPPED".into() },
+                Check { name: "build".into(), status: "SUCCESS".into(), ..Default::default() },
+                Check { name: "lint".into(), status: "SKIPPED".into(), ..Default::default() },
             ]),
             Some(pr::CiState::Passed { count: 2 })
         );
         assert_eq!(
             pr::classify_ci_state(&[
-                Check { name: "build".into(), status: "SUCCESS".into() },
-                Check { name: "test".into(), status: "FAILURE".into() },
+                Check { name: "build".into(), status: "SUCCESS".into(), ..Default::default() },
+                Check { name: "test".into(), status: "FAILURE".into(), ..Default::default() },
             ]),
             Some(pr::CiState::Failed { count: 1 })
         );
         assert_eq!(
             pr::classify_ci_state(&[
-                Check { name: "build".into(), status: "FAILURE".into() },
-                Check { name: "e2e".into(), status: "IN_PROGRESS".into() },
-                Check { name: "lint".into(), status: "QUEUED".into() },
+                Check { name: "build".into(), status: "FAILURE".into(), ..Default::default() },
+                Check { name: "e2e".into(), status: "IN_PROGRESS".into(), ..Default::default() },
+                Check { name: "lint".into(), status: "QUEUED".into(), ..Default::default() },
             ]),
             Some(pr::CiState::Pending { count: 2 })
         );
@@ -11341,6 +11346,7 @@ mod unit_tests {
             author: "dev".into(),
             source: "feat".into(),
             target: "main".into(),
+            head_sha: Some("deadbeef".into()),
             state: "OPEN".into(),
             body: "Line 1\n\nLine 2\n\nLine 3\n\nLine 4".into(),
             checks,
@@ -11375,8 +11381,8 @@ mod unit_tests {
         let (tx, rx) = mpsc::channel();
         app.pr = pr::Panel::receiving(PullRequestTarget::Current, rx);
         tx.send(Ok(make_pr(vec![
-            Check { name: "ci".into(), status: "IN_PROGRESS".into() },
-            Check { name: "lint".into(), status: "SUCCESS".into() },
+            Check { name: "ci".into(), status: "IN_PROGRESS".into(), ..Default::default() },
+            Check { name: "lint".into(), status: "SUCCESS".into(), ..Default::default() },
         ])))
         .unwrap();
         assert!(app.poll_pr());
@@ -11433,8 +11439,8 @@ mod unit_tests {
         let (tx2, rx2) = mpsc::channel();
         app.pr.set_silent_refresh_for_test(rx2);
         tx2.send(Ok(make_pr(vec![
-            Check { name: "ci".into(), status: "FAILURE".into() },
-            Check { name: "lint".into(), status: "SUCCESS".into() },
+            Check { name: "ci".into(), status: "FAILURE".into(), ..Default::default() },
+            Check { name: "lint".into(), status: "SUCCESS".into(), ..Default::default() },
         ])))
         .unwrap();
         assert!(app.poll_pr());
@@ -11449,8 +11455,8 @@ mod unit_tests {
         let (tx3, rx3) = mpsc::channel();
         app.pr.set_silent_refresh_for_test(rx3);
         tx3.send(Ok(make_pr(vec![
-            Check { name: "ci".into(), status: "SUCCESS".into() },
-            Check { name: "lint".into(), status: "SUCCESS".into() },
+            Check { name: "ci".into(), status: "SUCCESS".into(), ..Default::default() },
+            Check { name: "lint".into(), status: "SUCCESS".into(), ..Default::default() },
         ])))
         .unwrap();
         assert!(app.poll_pr());

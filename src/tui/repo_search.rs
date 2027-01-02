@@ -3,7 +3,6 @@ use super::*;
 use ratatui::Frame;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -278,16 +277,20 @@ impl RepoSearch {
             height: inner.height.min(1),
             ..inner
         };
-        popup::render_query(frame, query_row, t, &self.query, "Search the worktree");
+        popup::render_query_with_chip(
+            frame,
+            query_row,
+            t,
+            "Search",
+            &self.query,
+            "Search the worktree",
+        );
         let rest = Rect {
             y: inner.y.saturating_add(1),
             height: inner.height.saturating_sub(1),
             ..inner
         };
-        let mut lines = vec![Line::styled(
-            format!("Ctrl+R {case}  ·  {status}"),
-            Style::default().fg(t.text_dim),
-        )];
+        let mut items = vec![popup::section_header(&format!("Ctrl+R {case}  ·  {status}"), t)];
         for (i, m) in self
             .matches
             .iter()
@@ -300,7 +303,7 @@ impl RepoSearch {
             .take(inner.height.saturating_sub(2) as usize)
         {
             app.hit_map.borrow_mut().push(
-                Rect::new(rest.x, rest.y + lines.len() as u16, rest.width, 1),
+                Rect::new(rest.x, rest.y + items.len() as u16, rest.width, 1),
                 ClickTarget::OverlayItem(i),
             );
             let selected = i == self.selected;
@@ -311,7 +314,7 @@ impl RepoSearch {
             } else {
                 accent
             };
-            let location = format!("{path}:{}  ", m.line);
+            let location = format!(" {path}:{}  ", m.line);
             let budget = (inner.width as usize).saturating_sub(location.width());
             let mut spans = vec![Span::styled(
                 location,
@@ -322,9 +325,9 @@ impl RepoSearch {
                 },
             )];
             spans.extend(popup::snippet(&m.context, &m.term, &m.tail, budget, term));
-            lines.push(Line::from(spans).style(style));
+            items.push(popup::item(Line::from(spans), t, selected));
         }
-        frame.render_widget(Paragraph::new(lines), rest);
+        frame.render_widget(ratatui::widgets::List::new(items), rest);
     }
 }
 

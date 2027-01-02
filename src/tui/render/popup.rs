@@ -198,6 +198,146 @@ pub(crate) fn render_query(
     );
 }
 
+pub(crate) fn render_query_with_chip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    t: &Theme,
+    chip: &str,
+    query: &TextInput,
+    placeholder: &str,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let chip_text = format!("[ {chip} ]");
+    let chip_w = chip_text.width();
+    let prefix_w = chip_w + 1;
+    let available = usize::from(area.width).saturating_sub(prefix_w + 1);
+
+    let row_style = if t.uses_no_color() {
+        Style::default()
+    } else {
+        with_opt_bg(Style::default().fg(t.text), opt_bg(t.surface_bg))
+    };
+    let chip_style = if t.uses_no_color() {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        with_opt_bg(
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            opt_bg(t.accent_soft_bg).or_else(|| opt_bg(t.surface_bg)),
+        )
+    };
+    let placeholder_style = if t.uses_no_color() {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(t.text_muted)
+    };
+
+    let mut line = Line::from(vec![Span::styled(chip_text, chip_style), Span::raw(" ")]);
+    let cursor_offset = if query.is_empty() {
+        if available > 0 {
+            line.push_span(Span::styled(
+                truncate_ellipsis(placeholder, available),
+                placeholder_style,
+            ));
+        }
+        0
+    } else {
+        let (shown, shown_w) = query.window(available);
+        line.push_span(Span::styled(
+            shown.to_owned(),
+            if t.uses_no_color() {
+                Style::default()
+            } else {
+                Style::default().fg(t.text)
+            },
+        ));
+        shown_w
+    };
+
+    let row = Rect { height: 1, ..area };
+    frame.render_widget(Paragraph::new(line).style(row_style), row);
+    input::set_hardware_cursor(
+        frame,
+        row,
+        row.x.saturating_add(prefix_w as u16 + cursor_offset),
+        row.y,
+    );
+}
+
+pub(crate) fn section_header(title: &str, t: &Theme) -> ListItem<'static> {
+    let style = if t.uses_no_color() {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(t.text_dim)
+    };
+    ListItem::new(Line::styled(format!(" {title}"), style))
+}
+
+pub(crate) fn picker_row(
+    icon: &str,
+    label: &str,
+    detail: &str,
+    checked: bool,
+    width: u16,
+    t: &Theme,
+    selected: bool,
+) -> ListItem<'static> {
+    let max_w = usize::from(width);
+    let mut left = Vec::with_capacity(3);
+    let mut prefix_w = 1usize;
+    left.push(Span::raw(" "));
+    if !icon.is_empty() {
+        let icon_text = format!("{icon} ");
+        prefix_w += icon_text.width();
+        let icon_style = if t.uses_no_color() {
+            Style::default()
+        } else {
+            Style::default().fg(t.accent)
+        };
+        left.push(Span::styled(icon_text, icon_style));
+    }
+
+    let check_w = if checked { 3 } else { 0 };
+    let reserve_detail = if detail.is_empty() {
+        0
+    } else {
+        detail.width().min(max_w / 3) + 2
+    };
+    let label_budget = max_w
+        .saturating_sub(prefix_w + check_w + reserve_detail)
+        .max(max_w.saturating_sub(prefix_w + check_w).min(1));
+    let shown_label = truncate_ellipsis(label, label_budget);
+    let used_left = prefix_w + shown_label.width();
+    left.push(Span::styled(
+        shown_label,
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+
+    let mut right = Vec::with_capacity(2);
+    let detail_budget = max_w.saturating_sub(used_left + check_w + 2);
+    if !detail.is_empty() && detail_budget > 0 {
+        let detail_style = if t.uses_no_color() {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(t.text_dim)
+        };
+        right.push((truncate_ellipsis(detail, detail_budget), detail_style));
+    }
+    if checked {
+        let check_style = if t.uses_no_color() {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(t.added_fg)
+                .add_modifier(Modifier::BOLD)
+        };
+        right.push(("✓".to_owned(), check_style));
+    }
+
+    item(spread(left, right, max_w), t, selected)
+}
+
 pub(crate) fn item(line: Line<'static>, t: &Theme, selected: bool) -> ListItem<'static> {
     let mut line = line;
     if selected {

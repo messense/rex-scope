@@ -20,7 +20,7 @@ use crate::model::{
     DiffLineKind, FileDiff, ReplyAuthor, ReviewBrief, ReviewSalience, ReviewThread, SymbolChange,
     SymbolNode, ThreadIntent, ThreadStatus, review_key,
 };
-use crate::rex::{AgentActivity, AgentPane};
+use crate::rex::AgentPane;
 use crate::symbols::LOOSE_KIND;
 use crate::theme::Theme;
 use crate::tui::{
@@ -4341,10 +4341,19 @@ fn draw_branch_picker_overlay(
     let title = "Compare with Branch";
     let hint = "↑↓ select   Enter use   Esc close";
     let gap = u16::from(area.height >= 16);
-    let inner = Popup::picker(area, 84).draw(frame, app, title, hint,
-        filtered.len().max(1) + 1 + gap as usize);
+    let has_local = filtered.iter().any(|b| !b.is_remote);
+    let has_remote = filtered.iter().any(|b| b.is_remote);
+    let show_sections = has_local && has_remote;
+    let extra_headers = if show_sections { 2 } else { 0 };
+    let inner = Popup::picker(area, 84).draw(
+        frame,
+        app,
+        title,
+        hint,
+        filtered.len().max(1) + extra_headers + 1 + gap as usize,
+    );
     let chunks = Layout::vertical([Constraint::Length(1 + gap), Constraint::Min(1)]).split(inner);
-    popup::render_query(frame, chunks[0], t, filter, "Filter by branch name");
+    popup::render_query_with_chip(frame, chunks[0], t, "Branches", filter, "Filter by branch name");
     if filtered.is_empty() {
         frame.render_widget(
             Paragraph::new(" No matching branches.").style(Style::default().fg(t.text_muted)),
@@ -4353,44 +4362,62 @@ fn draw_branch_picker_overlay(
         return;
     }
 
-    let visible_height = chunks[1].height as usize;
+    enum BranchRow<'a> {
+        Header(&'static str),
+        Item { idx: usize, branch: &'a BranchInfo },
+    }
     let clamped = selected.min(filtered.len().saturating_sub(1));
-    let scroll = compute_scroll(clamped, filtered.len(), visible_height);
-    let max_w = chunks[1].width as usize;
+    let mut rows: Vec<BranchRow<'_>> = Vec::with_capacity(filtered.len() + extra_headers);
+    let mut selected_display_idx = 0usize;
+    let mut inserted_local = false;
+    let mut inserted_remote = false;
+    for (idx, b) in filtered.iter().enumerate() {
+        if show_sections {
+            if !b.is_remote && !inserted_local {
+                rows.push(BranchRow::Header("Local"));
+                inserted_local = true;
+            } else if b.is_remote && !inserted_remote {
+                rows.push(BranchRow::Header("Remote"));
+                inserted_remote = true;
+            }
+        }
+        if idx == clamped {
+            selected_display_idx = rows.len();
+        }
+        rows.push(BranchRow::Item { idx, branch: b });
+    }
+
+    let visible_height = chunks[1].height as usize;
+    let mut scroll = compute_scroll(selected_display_idx, rows.len(), visible_height);
+    if scroll > 0
+        && scroll == selected_display_idx
+        && matches!(rows.get(scroll - 1), Some(BranchRow::Header(_)))
+    {
+        scroll -= 1;
+    }
 
     let mut items = Vec::new();
-    for (vis_idx, (idx, b)) in filtered
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(visible_height)
-        .enumerate()
-    {
+    for (vis_idx, row) in rows.iter().skip(scroll).take(visible_height).enumerate() {
         let row_y = chunks[1].y.saturating_add(vis_idx as u16);
-        app.hit_map.borrow_mut().push(
-            Rect::new(chunks[1].x, row_y, chunks[1].width, 1),
-            ClickTarget::OverlayItem(idx),
-        );
-
-        let tag = if b.is_current {
-            "* "
-        } else if b.is_remote {
-            "R "
-        } else {
-            "  "
-        };
-        let name = truncate_ellipsis(&b.name, max_w.saturating_sub(3));
-        let subj_max = max_w.saturating_sub(name.width() + 5);
-        let line = Line::from(vec![
-            Span::styled(format!(" {tag}"), Style::default().fg(t.added_fg)),
-            Span::styled(name, Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw("  "),
-            Span::styled(
-                truncate_ellipsis(&b.subject, subj_max),
-                Style::default().fg(t.text_muted),
-            ),
-        ]);
-        items.push(popup::item(line, t, idx == clamped));
+        match row {
+            BranchRow::Header(name) => items.push(popup::section_header(name, t)),
+            BranchRow::Item { idx, branch } => {
+                app.hit_map.borrow_mut().push(
+                    Rect::new(chunks[1].x, row_y, chunks[1].width, 1),
+                    ClickTarget::OverlayItem(*idx),
+                );
+                let icon = if branch.is_remote { "R" } else { "⎇" };
+                items.push(popup::picker_row(
+                    icon,
+                    &branch.name,
+                    &branch.subject,
+                    branch.is_current,
+                    chunks[1].width,
+                    t,
+                    *idx == clamped,
+                ));
+            }
+        }
     }
 
     frame.render_widget(List::new(items), chunks[1]);
@@ -4422,10 +4449,11 @@ fn draw_commit_picker_overlay(
     let inner = Popup::picker(area, 98).draw(frame, app, &title, hint,
         filtered.len().max(1) + 1 + gap as usize);
     let chunks = Layout::vertical([Constraint::Length(1 + gap), Constraint::Min(1)]).split(inner);
-    popup::render_query(
+    popup::render_query_with_chip(
         frame,
         chunks[0],
         t,
+        "Commits",
         filter,
         "Filter by SHA, message or author",
     );
@@ -4440,7 +4468,6 @@ fn draw_commit_picker_overlay(
     let visible_height = chunks[1].height as usize;
     let clamped = selected.min(filtered.len().saturating_sub(1));
     let scroll = compute_scroll(clamped, filtered.len(), visible_height);
-    let max_w = chunks[1].width as usize;
 
     let mut items = Vec::new();
     for (vis_idx, (idx, &(original, c))) in filtered
@@ -4456,26 +4483,26 @@ fn draw_commit_picker_overlay(
             ClickTarget::OverlayItem(idx),
         );
 
-        let meta = if c.relative_time.is_empty() {
-            c.author.clone()
+        let is_pinned = endpoint == Some(original);
+        let meta = if chunks[1].width >= 55 {
+            if c.relative_time.is_empty() {
+                c.author.clone()
+            } else {
+                format!("{} · {}", c.author, c.relative_time)
+            }
         } else {
-            format!("{} · {}", c.author, c.relative_time)
+            String::new()
         };
-        let meta = truncate_ellipsis(&meta, if max_w >= 55 { max_w / 3 } else { 0 });
-        let subj_max = max_w.saturating_sub(c.short_sha.width() + meta.width() + 4);
-        let line = Line::from(vec![
-            Span::raw(if endpoint == Some(original) { "◆" } else { " " }),
-            Span::styled(
-                format!("{} ", c.short_sha),
-                Style::default()
-                    .fg(t.changed_fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(truncate_ellipsis(&c.subject, subj_max)),
-            Span::raw("  "),
-            Span::styled(meta, Style::default().fg(t.text_muted)),
-        ]);
-        items.push(popup::item(line, t, idx == clamped));
+        let label = format!("{}  {}", c.short_sha, c.subject);
+        items.push(popup::picker_row(
+            if is_pinned { "◆" } else { "○" },
+            &label,
+            &meta,
+            is_pinned,
+            chunks[1].width,
+            t,
+            idx == clamped,
+        ));
     }
 
     frame.render_widget(List::new(items), chunks[1]);
@@ -4600,12 +4627,12 @@ fn draw_quick_search_overlay(
     frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
 
     // Row 1: Query input.
-    let placeholder = match qs.mode {
-        SearchMode::Files => "File path or symbol",
-        SearchMode::Find => "Find in this file",
-        SearchMode::Content => "Search changed files",
+    let (chip, placeholder) = match qs.mode {
+        SearchMode::Files => ("Quick Open", "File path or symbol"),
+        SearchMode::Find => ("Find", "Find in this file"),
+        SearchMode::Content => ("Search", "Search changed files"),
     };
-    popup::render_query(frame, chunks[1], t, &qs.query, placeholder);
+    popup::render_query_with_chip(frame, chunks[1], t, chip, &qs.query, placeholder);
 
     // Row 2+: Results list.
     let list_area = chunks[2];
@@ -4637,35 +4664,39 @@ fn draw_quick_search_overlay(
                     Rect::new(list_area.x, row_y, list_area.width, 1),
                     ClickTarget::OverlayItem(idx),
                 );
-                let line = match hit {
-                    FileSearchHit::ChangedFile { path, detail, .. } => Line::from(vec![
-                        Span::styled(" [chg]  ", Style::default().fg(t.changed_fg)),
-                        Span::styled(
-                            truncate_ellipsis(path, max_w.saturating_sub(22).max(12)),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!("  {detail}"), Style::default().fg(t.text_muted)),
-                    ]),
+                let item = match hit {
+                    FileSearchHit::ChangedFile { path, detail, .. } => popup::picker_row(
+                        "●",
+                        path,
+                        detail,
+                        false,
+                        list_area.width,
+                        t,
+                        idx == clamped,
+                    ),
                     FileSearchHit::ChangedSymbol {
                         file,
                         symbol,
                         line,
                         detail,
                         ..
-                    } => Line::from(vec![
-                        Span::styled(" [sym]  ", Style::default().fg(t.accent)),
-                        Span::styled(symbol.clone(), Style::default().add_modifier(Modifier::BOLD)),
-                        Span::styled(
-                            format!("  {file}:{line}  ({detail})"),
-                            Style::default().fg(t.text_muted),
-                        ),
-                    ]),
-                    FileSearchHit::RepoFile { path } => Line::from(vec![
-                        Span::styled(" [repo] ", Style::default().fg(t.text_muted)),
-                        Span::raw(truncate_ellipsis(path, max_w.saturating_sub(10).max(12))),
-                    ]),
+                    } => {
+                        let meta = format!("{file}:{line} ({detail})");
+                        popup::picker_row(
+                            "◈",
+                            symbol,
+                            &meta,
+                            false,
+                            list_area.width,
+                            t,
+                            idx == clamped,
+                        )
+                    }
+                    FileSearchHit::RepoFile { path } => {
+                        popup::picker_row("·", path, "", false, list_area.width, t, idx == clamped)
+                    }
                 };
-                items.push(popup::item(line, t, idx == clamped));
+                items.push(item);
             }
             frame.render_widget(List::new(items), list_area);
         }
@@ -4731,20 +4762,7 @@ fn draw_quick_search_overlay(
                 let row_y = list_area.y.saturating_add(vis_idx as u16);
                 match drow {
                     ContentDisplayRow::FileHeader { file, count } => {
-                        let line = Line::from(vec![
-                            Span::styled(" ── ", Style::default().fg(t.border_inactive)),
-                            Span::styled(
-                                (*file).to_string(),
-                                Style::default()
-                                    .fg(t.accent)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!(" ({count})"),
-                                Style::default().fg(t.text_muted),
-                            ),
-                        ]);
-                        items.push(ListItem::new(line));
+                        items.push(popup::section_header(&format!("{file} ({count})"), t));
                     }
                     ContentDisplayRow::Match { match_idx, item } => {
                         app.hit_map.borrow_mut().push(
@@ -4797,8 +4815,14 @@ fn draw_agent_picker_overlay(
 ) {
     let t = &app.theme;
     let queued = app.queued_thread_count();
-    let inner = Popup::new(area, 94).draw(frame, app, "Link Agent Pane",
-        "↑↓ select   Enter link   Esc close", panes.len().max(1) + usize::from(queued > 0));
+    let header_rows = usize::from(!panes.is_empty());
+    let inner = Popup::new(area, 94).draw(
+        frame,
+        app,
+        "Link Agent Pane",
+        "↑↓ select   Enter link   Esc close",
+        panes.len().max(1) + header_rows + usize::from(queued > 0),
+    );
 
     let list_area = if queued > 0 && inner.height >= 3 {
         let chunks = Layout::default()
@@ -4830,12 +4854,17 @@ fn draw_agent_picker_overlay(
         return;
     }
 
-    let visible_height = list_area.height as usize;
+    let show_section = list_area.height >= 2;
+    let visible_height = (list_area.height as usize).saturating_sub(usize::from(show_section));
     let clamped = selected.min(panes.len().saturating_sub(1));
-    let scroll = compute_scroll(clamped, panes.len(), visible_height);
-    let max_w = list_area.width as usize;
+    let scroll = compute_scroll(clamped, panes.len(), visible_height.max(1));
 
     let mut items = Vec::new();
+    let mut y_offset = 0u16;
+    if show_section {
+        items.push(popup::section_header("Agents", t));
+        y_offset = 1;
+    }
     for (vis_idx, (idx, pane)) in panes
         .iter()
         .enumerate()
@@ -4843,22 +4872,15 @@ fn draw_agent_picker_overlay(
         .take(visible_height)
         .enumerate()
     {
-        let row_y = list_area.y.saturating_add(vis_idx as u16);
+        let row_y = list_area.y.saturating_add(y_offset + vis_idx as u16);
         app.hit_map.borrow_mut().push(
             Rect::new(list_area.x, row_y, list_area.width, 1),
             ClickTarget::OverlayItem(idx),
         );
 
         let is_linked = app.state.rex.agent_block_id.as_deref() == Some(pane.block_id.as_str());
-        let linked_marker = if is_linked { "● " } else { "  " };
-        let status_style = match pane.status {
-            AgentActivity::Idle | AgentActivity::Done => Style::default().fg(t.added_fg),
-            AgentActivity::Working => Style::default().fg(t.changed_fg),
-            AgentActivity::Blocked | AgentActivity::Error => Style::default().fg(t.deleted_fg),
-            AgentActivity::Unknown => Style::default().fg(t.text_muted),
-        };
         let display = pane.display_name();
-        let cwd_extra = if max_w >= 64 && pane.title.is_some() {
+        let cwd_extra = if list_area.width >= 64 && pane.title.is_some() {
             pane.cwd
                 .as_deref()
                 .and_then(|c| Path::new(c).file_name())
@@ -4869,27 +4891,17 @@ fn draw_agent_picker_overlay(
         } else {
             String::new()
         };
-        let short_tag = format!(" #{}", pane.short_id());
-        let status_tag = format!(" [{}]", pane.status.label());
-        let cwd_extra = truncate_ellipsis(&cwd_extra, max_w / 4);
-        let reserved = 3 + cwd_extra.width() + status_tag.width() + short_tag.width();
-        let name_budget = max_w.saturating_sub(reserved);
-
-        let line = Line::from(vec![
-            Span::styled(
-                format!(" {linked_marker}"),
-                Style::default().fg(t.added_fg).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                truncate_ellipsis(&display, name_budget),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(cwd_extra, Style::default().fg(t.text_dim)),
-            Span::styled(status_tag, status_style),
-            Span::styled(short_tag, Style::default().fg(t.text_muted)),
-        ]);
-
-        items.push(popup::item(line, t, idx == clamped));
+        let label = format!("{display}{cwd_extra}");
+        let detail = format!("[{}] #{}", pane.status.label(), pane.short_id());
+        items.push(popup::picker_row(
+            if is_linked { "●" } else { "○" },
+            &label,
+            &detail,
+            is_linked,
+            list_area.width,
+            t,
+            idx == clamped,
+        ));
     }
 
     frame.render_widget(List::new(items), list_area);
@@ -5063,6 +5075,7 @@ pub(super) fn keep_visible(
 mod reference;
 #[cfg(test)]
 mod tests {
+    use crate::rex::AgentActivity;
     use super::*;
     use crate::highlight::TokenKind;
     use crate::lsp::LspLocation;
@@ -5317,11 +5330,13 @@ mod tests {
             author: "author".into(),
             source: "feature".into(),
             target: "main".into(),
+            head_sha: Some("sha73".into()),
             state: "OPEN".into(),
             body: "## Summary\nVerify a token".into(),
             checks: vec![Check {
                 name: "tests".into(),
                 status: "SUCCESS".into(),
+                ..Default::default()
             }],
             discussion: vec![
                 comment("../outside", false),
@@ -5695,6 +5710,7 @@ mod tests {
             state: "OPEN".into(),
             source: "topic".into(),
             target: "main".into(),
+            head_sha: Some("sha12".into()),
             body: "Review this change carefully. ".repeat(16),
             checks: vec![],
             discussion: vec![Comment {
@@ -10986,7 +11002,7 @@ EOF\n",
         let (screen, pos) = assert_cursor_clean(&app, "PR lookup");
         let pr_modal = app.hit_map.borrow().overlay_modal_area.unwrap();
         assert_eq!(pr_modal.y, pr_y_before);
-        assert!(screen.contains("PR   123 "));
+        assert!(screen.contains("[ PR ]  123 "), "{screen}");
         assert!(crate::tui::rect_contains(pr_modal, pos.x, pos.y));
         app.overlay = Overlay::None;
 
@@ -11792,6 +11808,7 @@ EOF\n",
             author: "alice".into(),
             source: "ui".into(),
             target: "main".into(),
+            head_sha: Some("sha99".into()),
             state: "OPEN".into(),
             body: "![screenshot](https://user-images.example/shot.png)".into(),
             checks: vec![],
@@ -12547,6 +12564,7 @@ EOF\n",
             author: "dev".into(),
             source: "feat".into(),
             target: "main".into(),
+            head_sha: Some("sha42".into()),
             url: "https://github.com/org/repo/pull/42".into(),
             body: "Plain description line".into(),
             checks: Vec::new(),
@@ -12583,6 +12601,7 @@ EOF\n",
             author: "dev".into(),
             source: "feat".into(),
             target: "main".into(),
+            head_sha: Some("sha43".into()),
             url: "https://github.com/org/repo/pull/43".into(),
             body: "Summary".into(),
             checks: Vec::new(),
@@ -13404,5 +13423,265 @@ toggle_wrap = []
         let top2 = Cell::new(0);
         let s = keep_visible(&top2, 20, 40, 10, 99);
         assert!((15..=16).contains(&s), "expected centered scrolloff, got {s}");
+    }
+
+    #[test]
+    fn pull_request_interactive_job_log_and_confirmation_bars() {
+        use crate::forge::{Check, PullRequest};
+        use crate::tui::pr::Panel;
+
+        let (_tmp, mut app) = sample_app_with_source_file(120);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pr = Panel::receiving(Default::default(), rx);
+        app.overlay = Overlay::PullRequest;
+        tx.send(Ok(PullRequest {
+            number: 88,
+            title: "Actionable CI".into(),
+            state: "OPEN".into(),
+            author: "dev".into(),
+            source: "feat".into(),
+            target: "main".into(),
+            head_sha: Some("abcdef123456".into()),
+            url: "https://github.com/org/repo/pull/88".into(),
+            body: "Details".into(),
+            checks: vec![
+                Check {
+                    name: "unit-tests".into(),
+                    status: "FAILURE".into(),
+                    details_url: Some(
+                        "https://github.com/org/repo/actions/runs/100/job/200".into(),
+                    ),
+                    workflow_name: Some("CI".into()),
+                    run_id: Some(100),
+                    job_id: Some(200),
+                },
+                Check {
+                    name: "build".into(),
+                    status: "IN_PROGRESS".into(),
+                    details_url: Some(
+                        "https://github.com/org/repo/actions/runs/101/job/201".into(),
+                    ),
+                    workflow_name: Some("CI".into()),
+                    run_id: Some(101),
+                    job_id: Some(201),
+                },
+            ],
+            discussion: Vec::new(),
+            warnings: Vec::new(),
+            allow_local_jumps: true,
+        }))
+        .unwrap();
+        assert!(app.poll_pr());
+
+        let overview = render_to_string(&app, 120, 28);
+        assert!(overview.contains("Pull request") && !overview.contains("read-only"), "{overview}");
+
+        // Move cursor onto the first check row.
+        let check_row = app.pr.first_check_row_for_test().expect("check row");
+        while app.pr.cursor_for_test().unwrap() < check_row {
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        let on_check = render_to_string(&app, 120, 28);
+        assert!(on_check.contains("Enter log") && on_check.contains("R rerun"), "{on_check}");
+
+        // R opens rerun confirmation bar, Esc cancels without executing.
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
+        assert!(app.pr.has_action_bar_for_test());
+        let rerun_bar = render_to_string(&app, 120, 28);
+        assert!(rerun_bar.contains("Rerun check") && rerun_bar.contains("unit-tests"), "{rerun_bar}");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.pr.has_action_bar_for_test());
+
+        // Enter on check row opens inline CI Job Log sub-view.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.pr.job_log_open_for_test());
+        let (log_tx, log_rx) = std::sync::mpsc::channel();
+        app.pr.set_job_log_rx_for_test(log_rx);
+        let log_body = (1..=40).map(|i| format!("step line {i}")).collect::<Vec<_>>().join("\n");
+        log_tx.send(Ok(log_body)).unwrap();
+        assert!(app.poll_pr());
+        let log_tail = render_to_string(&app, 120, 20);
+        assert!(
+            log_tail.contains("Pull request · Job log: unit-tests")
+                && log_tail.contains("step line 40"),
+            "{log_tail}"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        let log_top = render_to_string(&app, 120, 20);
+        assert!(log_top.contains("step line 1"), "{log_top}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+        let log_back_tail = render_to_string(&app, 120, 20);
+        assert!(log_back_tail.contains("step line 40"), "{log_back_tail}");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.pr.job_log_open_for_test());
+
+        // Approve confirmation bar accepts optional note and places hardware cursor.
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+        assert!(app.has_active_text_input());
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+        let mut approve_term = Terminal::new(TestBackend::new(120, 28)).unwrap();
+        approve_term.draw(|f| draw(f, &app)).unwrap();
+        let approve_screen = buffer_to_string(approve_term.backend().buffer());
+        let pos = approve_term.get_cursor_position().unwrap();
+        assert!(approve_screen.contains("[ Approve ] L"), "{approve_screen}");
+        let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        assert!(crate::tui::rect_contains(modal, pos.x, pos.y));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.pr.has_action_bar_for_test());
+
+        // Review composer toggles Comment <-> Request changes and rejects empty body.
+        app.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE));
+        let comment_screen = render_to_string(&app, 120, 28);
+        assert!(comment_screen.contains("[ Comment ]"), "{comment_screen}");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let req_screen = render_to_string(&app, 120, 28);
+        assert!(req_screen.contains("[ Request changes ]"), "{req_screen}");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.pr.has_action_bar_for_test());
+        let err_screen = render_to_string(&app, 120, 28);
+        assert!(err_screen.contains("Enter a review comment"), "{err_screen}");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.pr.has_action_bar_for_test());
+
+        // Merge confirmation bar cycles Squash -> Merge -> Rebase and cancels on Esc.
+        app.handle_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE));
+        let m1 = render_to_string(&app, 120, 28);
+        assert!(m1.contains("[Squash]"), "{m1}");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let m2 = render_to_string(&app, 120, 28);
+        assert!(m2.contains("[Merge]"), "{m2}");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let m3 = render_to_string(&app, 120, 28);
+        assert!(m3.contains("[Rebase]"), "{m3}");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.pr.has_action_bar_for_test());
+    }
+
+    #[test]
+    fn send_preview_ctrl_g_requires_explicit_confirmation_before_publishing() {
+        let (_tmp, mut app) = sample_app(110);
+        app.state.threads[0].status = ThreadStatus::Draft;
+        app.store.as_ref().unwrap().save(&app.state).unwrap();
+        app.open_preview();
+
+        let default_screen = render_to_string(&app, 110, 28);
+        assert!(!default_screen.contains("Post 1 selected thread to GitHub PR?"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.batch.publish_confirm);
+        assert!(!app.batch_publishing());
+        let confirm_screen = render_to_string(&app, 110, 28);
+        assert!(
+            confirm_screen.contains("Post 1 selected thread to GitHub PR?")
+                && confirm_screen.contains("Post 1 to PR"),
+            "{confirm_screen}"
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.batch.publish_confirm);
+        assert!(!app.batch_publishing());
+        assert!(matches!(app.overlay, Overlay::Preview { .. }));
+    }
+
+    #[test]
+    fn render_query_with_chip_places_hardware_cursor_with_wide_chars_and_long_tail() {
+        let theme = Theme::ansi_fallback();
+        let area = Rect::new(2, 1, 30, 1);
+
+        // Empty query shows chip + placeholder and places cursor immediately after "[ Quick Open ] ".
+        let mut term = Terminal::new(TestBackend::new(40, 4)).unwrap();
+        let empty = TextInput::default();
+        term.draw(|f| {
+            popup::render_query_with_chip(f, area, &theme, "Quick Open", &empty, "Type to filter");
+        })
+        .unwrap();
+        let screen = buffer_to_string(term.backend().buffer());
+        assert!(screen.contains("[ Quick Open ] Type to filter"), "{screen}");
+        let pos = term.get_cursor_position().unwrap();
+        // area.x (2) + "[ Quick Open ] ".width() (15) = 17
+        assert_eq!(pos, (17, 1).into());
+
+        // Wide CJK chars + long tail stay windowed and keep hardware cursor inside `area`.
+        let wide_input: TextInput = ("界".repeat(25) + "end").into();
+        term.draw(|f| {
+            popup::render_query_with_chip(f, area, &theme, "Search", &wide_input, "Search");
+        })
+        .unwrap();
+        let screen_wide = buffer_to_string(term.backend().buffer());
+        assert!(
+            screen_wide.contains("[ Search ] ") && screen_wide.contains("end"),
+            "{screen_wide}"
+        );
+        let pos_wide = term.get_cursor_position().unwrap();
+        assert!(pos_wide.y == 1 && pos_wide.x >= area.x + 11 && pos_wide.x < area.right());
+
+        // NO_COLOR=1 emits zero colors on chip and row.
+        let no_color = Theme::no_color();
+        let mut nc_term = Terminal::new(TestBackend::new(40, 4)).unwrap();
+        nc_term
+            .draw(|f| {
+                popup::render_query_with_chip(f, area, &no_color, "PR", &"42".into(), "PR");
+            })
+            .unwrap();
+        for x in area.x..area.right() {
+            let cell = &nc_term.backend().buffer()[(x, area.y)];
+            assert_eq!(cell.fg, Color::Reset, "no fg color under NO_COLOR at x={x}");
+            assert_eq!(cell.bg, Color::Reset, "no bg color under NO_COLOR at x={x}");
+        }
+    }
+
+    #[test]
+    fn picker_row_aligns_detail_checkmark_and_respects_no_color() {
+        let width = 44u16;
+        let area = Rect::new(0, 0, width, 3);
+
+        // Normal theme: right-aligned detail + checkmark + full-width selected_bg fill.
+        let theme = Theme::ansi_fallback();
+        let items = vec![
+            popup::section_header("Local", &theme),
+            popup::picker_row("⎇", "main", "Initial commit", true, width, &theme, true),
+            popup::picker_row("⎇", "feature", "WIP", false, width, &theme, false),
+        ];
+        let mut term = Terminal::new(TestBackend::new(width, 3)).unwrap();
+        term.draw(|f| f.render_widget(List::new(items), area))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let screen = buffer_to_string(buf);
+        let row1 = screen.lines().nth(1).unwrap();
+        assert!(row1.contains("⎇ main"), "{row1}");
+        assert!(row1.contains("Initial commit"), "{row1}");
+        assert!(row1.trim_end().ends_with('✓'), "expected right-aligned checkmark: {row1}");
+        for x in 0..width {
+            assert_eq!(
+                buf[(x, 1)].bg, theme.selected_bg,
+                "expected full-width selection fill at x={x}"
+            );
+        }
+
+        // NO_COLOR=1: zero colors and REVERSED modifier on selected row.
+        let no_color = Theme::no_color();
+        let nc_items = vec![
+            popup::section_header("Local", &no_color),
+            popup::picker_row("⎇", "main", "Initial commit", true, width, &no_color, true),
+            popup::picker_row("⎇", "feature", "WIP", false, width, &no_color, false),
+        ];
+        let mut nc_term = Terminal::new(TestBackend::new(width, 3)).unwrap();
+        nc_term
+            .draw(|f| f.render_widget(List::new(nc_items), area))
+            .unwrap();
+        let nc_buf = nc_term.backend().buffer();
+        for y in 0..3 {
+            for x in 0..width {
+                let cell = &nc_buf[(x, y)];
+                assert_eq!(cell.fg, Color::Reset, "no fg color under NO_COLOR at ({x},{y})");
+                assert_eq!(cell.bg, Color::Reset, "no bg color under NO_COLOR at ({x},{y})");
+                if y == 1 {
+                    assert!(
+                        cell.modifier.contains(Modifier::REVERSED),
+                        "expected REVERSED on selected row at x={x}"
+                    );
+                }
+            }
+        }
     }
 }

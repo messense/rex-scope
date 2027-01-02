@@ -131,6 +131,11 @@ pub(super) fn draw(
     let header = if edit.is_some() { 0 } else { 1 + gap };
     let buttons: Vec<(KeyCode, String)> = if edit.is_some() {
         vec![(KeyCode::Enter, " Enter  Save note ".into()), (KeyCode::Esc, "Esc cancel".into())]
+    } else if app.batch.publish_confirm {
+        vec![
+            (KeyCode::Enter, format!(" Enter  Post {selected} to PR ")),
+            (KeyCode::Esc, "Esc cancel".into()),
+        ]
     } else {
         let mut buttons = Vec::new();
         if app.batch.offer.is_some() {
@@ -200,7 +205,15 @@ pub(super) fn draw(
     if edit.is_none() {
         let agent = Style::default().fg(t.accent);
         let warn = Style::default().fg(t.changed_fg);
-        let line = if let Some(offer) = &app.batch.offer {
+        let line = if app.batch.publish_confirm {
+            Line::styled(
+                format!(
+                    "!  Post {} to GitHub PR?  Enter confirm · Esc cancel",
+                    plural(selected, "selected thread")
+                ),
+                warn,
+            )
+        } else if let Some(offer) = &app.batch.offer {
             let how = if offer.submit { "sends" } else { "pastes" };
             let name = app.agent_name();
             Line::styled(format!("!  {name} is busy. Q {how} this when it is idle."), warn)
