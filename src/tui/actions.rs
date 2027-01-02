@@ -1,11 +1,22 @@
 use super::{App, Overlay};
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Clone, Debug, clap::Subcommand, Serialize, Deserialize)]
 pub enum Action {
+    /// Open the list of threads
     Threads,
+    /// Show or hide inline threads
     ToggleThreads,
+    /// Show or hide agent notes
     ToggleNotes,
+    /// Go to a file or symbol
+    Open {
+        #[arg(long)]
+        file: String,
+        #[arg(long)]
+        symbol: Option<String>,
+    },
 }
 
 impl App {
@@ -18,24 +29,31 @@ impl App {
 
     #[cfg(any(unix, test))]
     pub(super) fn apply_action(&mut self, action: Action) -> Result<&'static str> {
-        if self.should_quit
-            || self.composer.is_some()
-            || self.rounds.is_some()
-            || self.checkout.is_some()
-            || self.repo_search.is_some()
-            || self.preview.is_some()
-            || !matches!(self.overlay, Overlay::None)
-            || self.nav.draft.is_some()
-            || self.goto_line.is_some()
-            || self.pending_g
-            || self.gutter_dragging
-            || self.display.drag.is_some()
+        let leaving = self.should_quit
             || self.pending_editor_launch.is_some()
             || self.pending_checkout.is_some()
-        {
+            || matches!(self.overlay, Overlay::Preview { edit: Some(_), .. });
+        // Going somewhere else closes what is open, and keeps a comment that was being written.
+        let busy = !matches!(action, Action::Open { .. })
+            && (self.composer.is_some()
+                || self.rounds.is_some()
+                || self.checkout.is_some()
+                || self.repo_search.is_some()
+                || self.preview.is_some()
+                || !matches!(self.overlay, Overlay::None)
+                || self.nav.draft.is_some()
+                || self.goto_line.is_some()
+                || self.pending_g
+                || self.gutter_dragging
+                || self.display.drag.is_some());
+        if leaving || busy {
             bail!("Return to the main Scope review before using this action");
         }
         Ok(match action {
+            Action::Open { file, symbol } => {
+                self.open_target(&file, symbol.as_deref());
+                "Opened"
+            }
             Action::Threads => {
                 self.open_threads();
                 "Threads opened"
@@ -76,7 +94,6 @@ pub use local::request;
 mod local {
     use super::*;
     use anyhow::{Context, ensure};
-    use clap::ValueEnum;
     use sha2::{Digest, Sha256};
     use std::fs;
     use std::io::{ErrorKind, Read, Write};
@@ -148,15 +165,15 @@ mod local {
         }
     }
 
-    const READY: &[u8] = b"scope/1";
+    const READY: &[u8] = b"scope/2";
     fn receive(stream: &mut UnixStream) -> Result<Action> {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_millis(200)))?;
         stream.set_write_timeout(Some(Duration::from_millis(200)))?;
         stream.write_all(READY)?;
-        let mut name = String::new();
-        stream.take(32).read_to_string(&mut name)?;
-        Action::from_str(&name, false).map_err(anyhow::Error::msg)
+        let mut request = Vec::new();
+        stream.take(64 * 1024).read_to_end(&mut request)?;
+        Ok(serde_json::from_slice(&request)?)
     }
 
     fn connect(root: &Path, block: &str) -> Result<UnixStream> {
@@ -198,7 +215,7 @@ mod local {
             .read_exact(&mut ready)
             .context("Scope is busy or unavailable")?;
         ensure!(ready == READY, "Incompatible Scope version");
-        stream.write_all(action.to_possible_value().unwrap().get_name().as_bytes())?;
+        stream.write_all(&serde_json::to_vec(&action)?)?;
         stream.shutdown(Shutdown::Write)?;
         let mut reply = String::new();
         stream

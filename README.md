@@ -13,7 +13,7 @@ A symbol-first, agent-paired code review TUI and plugin for [Rex](https://www.su
 - **Walkthrough briefs and inline notes.** Render Markdown briefs with grouped review steps, `Focus` and `Low` salience signals, and anchored agent notes.
 - **Git, Jujutsu, and GitHub pull requests.** Review `uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff` scopes without modifying your index or working tree. Switch Git worktrees or submodules in place and inspect GitHub pull requests through `gh`.
 - **Search, LSP, and editor handoff.** Open any repository file with `Ctrl+P`, search changed files or the worktree, inspect LSP hover and definitions, sync Rex's read-only file viewer, or jump into `$EDITOR` and external diff tools.
-- **Native Rex integration.** Match Rex terminal colors automatically, expose Rex command palette actions, emit OSC 7501 status and OSC 7577 resume metadata, and use keyboard or mouse controls on macOS, Linux, and Windows.
+- **Native Rex integration.** Match Rex terminal colors, also when they switch between light and dark, and reopen the review where you left it after Rex restarts. Expose Rex command palette actions, emit OSC 7501 status and OSC 7577 resume metadata, and use keyboard or mouse controls on macOS, Linux, and Windows.
 
 ## Installation
 
@@ -59,7 +59,7 @@ rex config reload
 `rex-scope install` writes four files into your Rex config directory (`$XDG_CONFIG_HOME/rex`, `%APPDATA%\rex` on Windows, or `~/.config/rex`) and your home skill directory:
 
 - `rex_scope.lua` registers Rex actions, the `scope` key mode, and OS-aware default shortcuts.
-- `rex-scope-watch.lua` flushes queued feedback and harvests fallback replies when a linked agent becomes idle.
+- `rex-scope-watch.lua` notes when a linked agent starts a turn. When the agent becomes idle, it flushes queued feedback and harvests fallback replies.
 - `init.lua` receives an idempotent `-- BEGIN rex-scope` and `-- END rex-scope` setup block.
 - `~/.agents/skills/rex-scope/SKILL.md` provides the review protocol for coding agents.
 
@@ -89,7 +89,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 - **Turns.** The first row says whose turn it is, such as `Codex replied, 2 to check`, next to your review progress. Click it to open the threads or the send preview it names. 🧑 and 🤖 mark what you and the agent wrote.
 - **File rail and grouping.** With a Brief, files appear under `Start here`, `Then`, and `Skim`, in the order the agent suggests. Otherwise they appear in folders, and core source files appear ahead of tests and configuration. Lockfiles, snapshots, and generated assets stay under a muted group (`M` toggles them). Press `gt` to show or hide test files in Changes (saved per repository unless using `--no-persist`). Narrow panes (`< 96` columns) collapse the rail into a clickable `Files` tab.
 - **Languages and symbols.** With default features, `rex-scope` parses symbols and syntax for Bash, C, C++, C#, CUDA, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript, TSX, and Zig. Configuration navigation covers HCL (`.hcl`, `.tf`, `.tfvars`, `.tofu`, `.tofuvars`), TOML, YAML, and JSON. Markdown uses heading navigation, and other text files use fallback highlighting. Changed lines outside every symbol, such as imports, are listed as `lines` entries, so they can be reviewed too.
-- **Diff scopes.** Press `v` for the scope menu, `B` to compare against a branch, `C` to pick a commit, or `Shift+Tab` to cycle scopes (`uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff`). In the Git commit picker (`C`), press `Space` on one commit and `Enter` on another (`Ctrl+Space` while filtering) to compare two trees. The CLI also accepts `--commit A..B`.
+- **Diff scopes.** Press `v` for the scope menu, `B` to compare against a branch, `C` to pick a commit, or `Shift+Tab` to cycle scopes (`uncommitted`, `branch`, `last-commit`, `commit`, `last-turn`, and `interdiff`). `last-turn` shows what changed since the linked agent last started working, and `interdiff` what changed since you last sent comments. In the Git commit picker (`C`), press `Space` on one commit and `Enter` on another (`Ctrl+Space` while filtering) to compare two trees. The CLI also accepts `--commit A..B`.
 - **Folding and context.** Press `Z` or click the file header to fold or unfold all visible hunks or symbols. Press `Enter` on a hunk header or click it to toggle that hunk. Press `Left` or `Backspace` inside a hunk to fold it, and `Right` on its header to expand it. On an unchanged context gap, press `e` to reveal up to 10 lines, `Enter` to expand the full gap, or `E` to toggle all context.
 - **Reviewed marks and filtering.** Press `Space` to mark a symbol, file, or folder as reviewed, or `V` to mark the active file. Marks hash file content and invalidate automatically when the code changes. Use `g]` and `g[` to move between unreviewed items, `gA` to auto-advance after marking, and `gU` to hide reviewed files while keeping unresolved threads visible. Type `g/` to filter the Changes rail with space-separated fragments and `!` exclusions (for example, `src/ tests/ !generated`).
 - **Paging.** `PageUp` and `PageDown` scroll a page, and `Ctrl+U` and `Ctrl+D` half a page. Clicking a line never scrolls the view, and switching back to a file returns to where you left it.
@@ -111,7 +111,7 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 - **Read-only versus actionable intents.** `explain` and `question` threads instruct the agent to answer without editing code (`--status explained` or `--status needs_human`). `fix`, `suggestion`, and `nit` threads allow code changes (`--status addressed`). Only the human reviewer resolves threads (`a`) or applies suggestions locally (`A`).
 - **Editing text.** Comments, notes, search and filters share the same keys: arrows, `Home`, `End`, `Alt+Left` and `Alt+Right` by word, `Ctrl+W` to delete a word, and `Ctrl+U` and `Ctrl+K` to delete to the start or end of the line. `Esc` or `Ctrl+C` cancels a comment, and `U` recovers it.
 - **Suggestions.** `A` replaces the selected lines only while they still hold the code the suggestion was written for.
-- **Managing drafts and Preview.** Open the Threads drawer with `d`, then press `e` to edit or `D` to delete an unsent draft. Press `U` to recover the last deleted or cancelled draft in the session. Press `p`, `s`, or `S` to open Preview for pending drafts and reopened threads. Inside Preview, press `Space` to toggle inclusion, `A` to select all, `l` to show or hide details, `e` to attach an overall note, `@` to pick a target agent, or `y` to copy the selected batch without sending. `Enter` sends the batch, and without a linked agent it opens the agent picker first.
+- **Managing drafts and Preview.** Open the Threads drawer with `d`, then press `e` to edit or `D` to delete an unsent draft. Press `U` to recover the last deleted or cancelled draft. An unfinished comment also survives when Scope closes or Rex restarts. Press `p`, `s`, or `S` to open Preview for pending drafts and reopened threads. Inside Preview, press `Space` to toggle inclusion, `A` to select all, `l` to show or hide details, `e` to attach an overall note, `@` to pick a target agent, or `y` to copy the selected batch without sending. `Enter` sends the batch, and without a linked agent it opens the agent picker first.
 - **Safe delivery and queuing.** Inside Preview, press `Enter` or `S` to submit the batch to the linked agent pane, or `s` to only paste it. After pasting, press `S` from the review to submit the verified prompt. If the agent is busy or has unsent input in its composer, press `Q` to queue delivery. `rex-scope-watch.lua` flushes queued work once the agent becomes idle, or you can press `f` in the agent picker (`@`) to flush it manually. Large batches include `rex-scope agent list --review <id> --threads ...` so the agent reads only the selected threads.
 - **Inline threads and drawer.** Press `t` to hide or show all inline threads in the diff while keeping the drawer (`d`), thread counts, and agent notes available. Resolved threads fold to their header. Press `Enter` on a resolved thread to expand or collapse it, or `R` to reopen it.
 - **Re-review after a request.** Press `gR` to compare a request snapshot against the current checkout without changing your active diff scope. Press `[` and `]` to switch rounds and `r` to refresh. Select a thread and press `Enter` to inspect the request, latest reply, and matching diff hunks, then press `t` to jump to the thread in the review.
@@ -163,6 +163,8 @@ Press `P` to load the current branch's pull request, checks, reviews, and inline
 | Toggle Inline Threads | Command palette | Command palette | `rex_scope_toggle_inline_threads` |
 | Toggle Agent Notes | Command palette | Command palette | `rex_scope_toggle_agent_notes` |
 
+Toggle closes the focused review, or the one for the current checkout, and leaves reviews of other repositories open. Quick Open sends an open review to the file or symbol you pick and keeps a comment you were writing, which `U` recovers.
+
 The three live actions (`Open Threads`, `Toggle Inline Threads`, and `Toggle Agent Notes`) map to `d`, `t`, and `g a` in the focused local Scope review on macOS and Linux. Finish any open popup, input, or key sequence before invoking them. On remote sessions, use the TUI shortcuts directly.
 
 ### TUI shortcuts
@@ -198,7 +200,7 @@ rex-scope view [--cwd DIR] [--agent-block BLOCK] [--file PATH] [--symbol NAME] [
 rex-scope view --no-persist [--cwd DIR] [--scope SCOPE]
 ```
 
-`view` resumes the most recently updated active review for the current checkout and branch (matching `--scope` if passed), or creates one if none exists. Pass `--no-persist` for an in-memory review that discards marks and drafts on exit. That flag conflicts with `--review` and `--agent-block`.
+`view` resumes the most recently updated active review for the current checkout and branch (matching `--scope` if passed), or creates one if none exists. Pass `--no-persist` for an in-memory review that discards marks and drafts on exit. That flag conflicts with `--review` and `--agent-block`. With `--review` and no `--file` or `--symbol`, `view` returns to the line you left and reopens an unfinished comment. Rex runs this command when it restores a session.
 
 ### Manage reviews
 
@@ -254,6 +256,7 @@ rex_scope.setup({
   ratio = 0.5,
   -- key = "shift+cmd+r", -- string, list, per-OS table ({ macos = ..., linux = ..., windows = ... }), or false
   -- quick_open_key = "alt+cmd+o",
+  -- resume = false, -- do not reopen reviews when Rex restores a session
 })
 ```
 

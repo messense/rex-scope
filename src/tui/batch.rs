@@ -53,6 +53,9 @@ impl App {
 
     pub(super) fn preview_agent(&self) -> Option<String> {
         self.rex.as_ref()?;
+        if self.linked_agent_gone {
+            return None;
+        }
         let id = self.state.rex.agent_block_id.as_deref()?;
         let short = crate::rex::short_block_id(id);
         Some(match &self.linked_agent_label {
@@ -61,7 +64,21 @@ impl App {
         })
     }
 
+    /// Keeps the script running that follows the linked agent's turns.
+    pub(super) fn watch_agent(&self) {
+        if self.store.is_some()
+            && let (Some(rex), Some(review)) = (&self.rex, self.review_block_id())
+            && let Some(block) = &self.state.rex.agent_block_id
+        {
+            let id = self.state.id.as_str();
+            let _ = rex.ensure_watcher_running(block, review, id, &self.state.repo_root);
+        }
+    }
+
     pub(super) fn open_preview(&mut self) {
+        if self.linked_agent_gone {
+            self.refresh_linked_agent_label();
+        }
         let ids = self.pending_ids();
         self.batch.offer = None;
         if ids.is_empty() {
@@ -375,9 +392,12 @@ impl App {
         // A busy check or preview must never create a round or touch the index.
         let round = self.state.round;
         let snapshot_count = self.state.snapshots.len();
+        let turn = self.state.turn.clone();
         if !flushing {
             if let Ok(snapshot) = vcs::capture_snapshot(&self.repo) {
                 self.record_round(snapshot, &ids);
+                // The agent's turn starts with this request.
+                self.state.turn = None;
             }
             self.state.round += 1;
         }
@@ -390,6 +410,7 @@ impl App {
             );
             disk.round = self.state.round;
             disk.snapshots.clone_from(&self.state.snapshots);
+            disk.turn.clone_from(&self.state.turn);
             for t in &mut disk.threads {
                 if selected.contains(&t.id) {
                     t.status = if queue {
@@ -405,6 +426,7 @@ impl App {
         if let Err(e) = claim {
             self.state.round = round;
             self.state.snapshots.truncate(snapshot_count);
+            self.state.turn = turn;
             return Err(e);
         }
         let count = ids.len();
@@ -418,6 +440,7 @@ impl App {
                 let claimed_round = self.state.round;
                 self.state.round = round;
                 self.state.snapshots.truncate(snapshot_count);
+                self.state.turn.clone_from(&turn);
                 store.mutate(self.state.id.as_str(), |disk| {
                     ensure!(
                         disk.round == claimed_round,
@@ -436,6 +459,7 @@ impl App {
                     }
                     disk.round = round;
                     disk.snapshots.truncate(snapshot_count);
+                    disk.turn = turn;
                     Ok(())
                 })?;
                 return Err(error);
@@ -480,14 +504,7 @@ impl App {
                 self.agent_name()
             ));
         }
-        if let Some(review) = self.review_block_id() {
-            let _ = rex.ensure_watcher_running(
-                &block,
-                review,
-                self.state.id.as_str(),
-                &self.state.repo_root,
-            );
-        }
+        self.watch_agent();
         Ok(())
     }
 }

@@ -1,4 +1,5 @@
 use crate::model::VcsKind;
+use crate::rex::RexClient;
 use crate::vcs::RepoContext;
 use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
@@ -8,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) fn should_ignore_watch_path(path: &Path) -> bool {
     for comp in path.components() {
@@ -114,6 +117,30 @@ impl Changes {
         }
         Some(WatchKind::Repo)
     }
+}
+
+/// Reports when Rex gives this pane other colors, such as after a light or dark switch.
+///
+/// Terminals can announce that with mode 2031, but crossterm 0.29 swallows every key after the
+/// announcement (crossterm-rs/crossterm#1104), and Rex has no event for it. So compare palettes.
+pub(super) fn start_theme_watcher(rex: RexClient, block: String) -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut last = None;
+        loop {
+            // What follows the palette is the text on the screen.
+            if let Ok(reply) = rex.query_terminal_palette(&block)
+                && let Some((palette, _)) = reply.rsplit_once("\x1b]4;")
+                && last.as_deref() != Some(palette)
+                && last.replace(palette.to_owned()).is_some()
+                && tx.send(()).is_err()
+            {
+                break;
+            }
+            std::thread::sleep(THEME_CHECK_INTERVAL);
+        }
+    });
+    rx
 }
 
 pub(super) fn start_fs_watcher(

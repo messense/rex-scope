@@ -62,7 +62,7 @@ enum Commands {
     Action {
         #[arg(long)]
         block: String,
-        #[arg(value_enum)]
+        #[command(subcommand)]
         action: tui::actions::Action,
     },
     /// Create, inspect and manage saved reviews
@@ -284,6 +284,13 @@ enum AgentCommands {
     /// Mark a thread as in_progress
     Start {
         thread_id: String,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        review: Option<String>,
+    },
+    /// Remember the checkout as the start of the agent's turn, for the Last Turn scope
+    Turn {
         #[arg(long)]
         cwd: Option<PathBuf>,
         #[arg(long)]
@@ -893,6 +900,7 @@ fn cmd_view(args: ViewArgs) -> Result<()> {
         (repo, state)
     };
     let launch = LaunchOptions {
+        resume: args.review.is_some() && args.file.is_none() && args.symbol.is_none(),
         file: args.file,
         symbol: args.symbol,
         agent_block: args.agent_block,
@@ -911,7 +919,7 @@ fn cmd_pick(args: PickArgs) -> Result<()> {
         Some(st) => (
             st.scope,
             st.active_ref(),
-            st.latest_snapshot().map(|s| s.ref_id.as_str()),
+            st.snapshot_ref(st.scope),
         ),
         None => (DiffScope::Uncommitted, None, None),
     };
@@ -969,7 +977,7 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
             if json {
                 write_stdout_line(&agent::format_agent_list_json(&state, all)?)?;
             } else {
-                let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
+                let snap = state.snapshot_ref(state.scope);
                 let diffs = if state.threads.iter().any(|t| {
                     t.anchor.kind != rex_scope::model::AnchorKind::File
                         && t.anchor.snippet.trim().is_empty()
@@ -982,6 +990,14 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
                 write_stdout(&agent::format_agent_list_markdown(&state, &diffs, all))?;
             }
             Ok(())
+        }
+        AgentCommands::Turn { cwd, review } => {
+            let (repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
+            let turn = vcs::capture_snapshot(&repo)?;
+            store.mutate(state.id.as_str(), |st| {
+                st.turn = Some(turn);
+                Ok(())
+            })
         }
         AgentCommands::Start {
             thread_id,
@@ -1149,7 +1165,7 @@ fn cmd_agent(cmd: AgentCommands) -> Result<()> {
             };
 
             let captured = rex_client.capture_block(&block_id, 250)?;
-            let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
+            let snap = state.snapshot_ref(state.scope);
             let diffs =
                 vcs::load_diffs(&repo, state.scope, state.active_ref(), snap).unwrap_or_default();
 
@@ -1305,7 +1321,7 @@ fn cmd_brief(args: BriefArgs) -> Result<()> {
 fn cmd_status(args: StatusArgs) -> Result<()> {
     let store = Store::new()?;
     let (repo, state) = load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
-    let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
+    let snap = state.snapshot_ref(state.scope);
     let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)?;
 
     let files_changed = diffs.iter().filter(|d| !d.muted).count();

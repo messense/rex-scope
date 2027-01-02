@@ -68,7 +68,7 @@ pub struct NoteInput {
 
 fn review_diffs(store: &Store, review: &str) -> Result<(ReviewState, Vec<FileDiff>)> {
     let (repo, state) = load_review_context(store, None, Some(review))?;
-    let snap = state.latest_snapshot().map(|s| s.ref_id.as_str());
+    let snap = state.snapshot_ref(state.scope);
     let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)?;
     Ok((state, diffs))
 }
@@ -253,7 +253,7 @@ fn publish(store: &Store, review: &str, inputs: Vec<NoteInput>) -> Result<()> {
         ensure!(
             disk.scope == state.scope
                 && disk.active_ref() == state.active_ref()
-                && disk.latest_snapshot() == state.latest_snapshot(),
+                && disk.snapshot_ref(disk.scope) == state.snapshot_ref(state.scope),
             "review target changed while adding notes, refresh the outline"
         );
         let mut ids = Vec::new();

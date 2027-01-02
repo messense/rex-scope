@@ -246,6 +246,29 @@ fn git_range_pins_both_endpoints_and_omits_later_changes() {
 
 #[cfg(unix)]
 #[test]
+fn last_turn_starts_when_the_agent_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    ok(&repo, &["review", "create", "--scope", "last-turn"]);
+    let changed = |names: &[&str]| {
+        let items = json(&repo, &["pick", "--json"]);
+        let found: Vec<_> = items["items"].as_array().unwrap().iter()
+            .filter(|item| item["kind"] == "file" && item["detail"] != "[repo]")
+            .map(|item| item["file"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(found, names);
+    };
+
+    ok(&repo, &["agent", "turn"]);
+    fs::write(repo.join("one.rs"), "fn one() {}\n").unwrap();
+    changed(&["one.rs"]);
+    ok(&repo, &["agent", "turn"]);
+    fs::write(repo.join("two.rs"), "fn two() {}\n").unwrap();
+    changed(&["two.rs"]);
+}
+
+#[test]
 fn cli_exits_zero_without_panicking_on_broken_pipe() {
     use std::io::Read;
     use std::process::Stdio;

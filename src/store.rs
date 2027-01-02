@@ -4,6 +4,7 @@ use crate::model::{
     ThreadStatus, VcsKind,
 };
 use anyhow::{Context, Result, bail};
+use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -160,9 +161,29 @@ impl Store {
             }
             return Ok(());
         }
-        fs::create_dir_all(&dir)?;
-        let _ = set_dir_mode_0700(&dir);
-        let payload = serde_json::to_vec_pretty(prefs)?;
+        Self::write_private(&dir, ".display-prefs.json", &serde_json::to_vec_pretty(prefs)?)?;
+        if !prefs.hide_tests
+            && let Err(err) = fs::remove_file(&legacy_hide)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_resume<T: DeserializeOwned>(&self, root: &str, review_id: &str) -> Option<T> {
+        let path = self.repo_dir(root).join(format!(".resume-{review_id}.json"));
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    pub(crate) fn save_resume(&self, root: &str, review_id: &str, resume: &impl Serialize) -> Result<()> {
+        let name = format!(".resume-{review_id}.json");
+        Self::write_private(&self.repo_dir(root), &name, &serde_json::to_vec(resume)?)
+    }
+
+    fn write_private(dir: &Path, name: &str, payload: &[u8]) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let _ = set_dir_mode_0700(dir);
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let tmp_path = dir.join(format!(".tmp-prefs-{pid}-{seq}"));
@@ -172,21 +193,15 @@ impl Store {
                 .write(true)
                 .open(&tmp_path)?;
             set_mode_0600(&tmp_path)?;
-            file.write_all(&payload)?;
+            file.write_all(payload)?;
             Ok(())
         })();
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp_path, &prefs_path) {
+        if let Err(err) = fs::rename(&tmp_path, dir.join(name)) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-        if !prefs.hide_tests
-            && let Err(err) = fs::remove_file(&legacy_hide)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
             return Err(err.into());
         }
         Ok(())
@@ -330,6 +345,7 @@ impl Store {
             commit_ref: None,
             round: 1,
             snapshots: Vec::new(),
+            turn: None,
             rex: RexLink::default(),
             threads: Vec::new(),
             reviewed_hashes: BTreeMap::new(),
@@ -461,6 +477,7 @@ impl Store {
             // Agents publish between watcher events. A stale pane only owns its review edits.
             next.agent_notes = std::mem::take(&mut disk.agent_notes);
             next.brief = disk.brief.take();
+            next.turn = disk.turn.take();
             *disk = next;
             Ok(())
         })
@@ -470,6 +487,7 @@ impl Store {
         let path = self.find_review_path(review_id)?;
         let _lock = Self::open_exclusive_lock(&path)?;
         Self::read_review(&path)?;
+        let _ = fs::remove_file(path.with_file_name(format!(".resume-{review_id}.json")));
         fs::remove_file(&path).with_context(|| format!("failed to delete review {review_id}"))
     }
 

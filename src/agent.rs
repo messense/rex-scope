@@ -551,6 +551,7 @@ mod tests {
             commit_ref: None,
             round: 2,
             snapshots: vec![],
+            turn: None,
             rex: Default::default(),
             threads,
             reviewed_hashes: BTreeMap::new(),
