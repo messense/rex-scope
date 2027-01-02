@@ -3220,6 +3220,11 @@ fn build_binary_image_card(
                 Style::default().fg(t.text_muted),
             )));
         }
+    } else if visual_error.is_none() && meta.load_error.is_none() && app.graphics_loading() {
+        lines.push(Line::from(Span::styled(
+            " Rendering image…",
+            Style::default().fg(t.text_muted),
+        )));
     } else {
         if let Some(err) = meta.load_error.as_deref().or(visual_error.as_deref()) {
             for line in wrap_display_text(
@@ -13410,5 +13415,75 @@ EOF\n",
         assert!(full_footer.contains("n notes"), "{full_footer}");
         assert!(full_footer.contains("w walk"), "{full_footer}");
         assert!(full_footer.contains("R re-review"), "{full_footer}");
+    }
+
+    #[cfg(feature = "svg-preview")]
+    #[test]
+    fn lazy_markdown_preview_uploads_only_visible_graphics_and_async_worker_renders_svg() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+
+        let svg_v1 = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#224488"/></svg>"##;
+        let svg_v2 = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#228844"/></svg>"##;
+        fs::write(root.join("chart.svg"), svg_v1).unwrap();
+        fs::write(root.join("gallery.md"), "# Gallery\n").unwrap();
+        git_commit_all(root, "initial");
+
+        fs::write(root.join("chart.svg"), svg_v2).unwrap();
+        let mut md = String::from("# Gallery\n\n");
+        for i in 0..20 {
+            md.push_str(&format!("## Diagram {i}\n\n```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"60\"><rect width=\"120\" height=\"60\" fill=\"#{:02x}4488\"/></svg>\n```\n\n", (i * 11) % 255));
+        }
+        fs::write(root.join("gallery.md"), &md).unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 120, &LaunchOptions::default());
+        app.kitty = crate::kitty::KittySession::new(
+            true,
+            crate::kitty::CellPixelSize::new(8, 16).unwrap(),
+        );
+
+        // 1. Opening a 20-SVG Markdown preview only uploads the graphics visible on screen.
+        let md_idx = app.diffs.iter().position(|d| d.path == "gallery.md").unwrap();
+        app.select_file_by_idx(md_idx);
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let _ = render_to_string(&app, 120, 28);
+        let initial_slots = app.kitty.cached_slot_count();
+        assert!(
+            (1..=4).contains(&initial_slots),
+            "expected lazy viewport upload (1..=4 slots for 20-SVG doc), got {initial_slots}"
+        );
+        let wire = String::from_utf8(app.kitty.take_pending_writes()).unwrap();
+        assert!(
+            !wire.contains("a=d,d=I"),
+            "lazy upload must not thrash or evict slots on initial layout"
+        );
+
+        // 2. Async graphics worker renders a non-blocking loading card first, then finishes via poll_graphics.
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let svg_idx = app.diffs.iter().position(|d| d.path == "chart.svg").unwrap();
+        app.select_file_by_idx(svg_idx);
+        app.enable_async_graphics();
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let frame1 = render_to_string(&app, 120, 32);
+        assert!(
+            frame1.contains("Rendering image…"),
+            "first async frame should show loading placeholder without blocking:\n{frame1}"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.graphics_loading() && std::time::Instant::now() < deadline {
+            app.poll_graphics();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.graphics_loading(), "async graphics worker timed out");
+        let frame2 = render_to_string(&app, 120, 32);
+        assert!(
+            frame2.contains("Before (120×60)") && frame2.contains("After (120×60)"),
+            "second frame after poll_graphics should show rasterized SVG comparison:\n{frame2}"
+        );
     }
 }

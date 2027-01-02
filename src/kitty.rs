@@ -912,6 +912,33 @@ pub fn build_pixel_diff_png(
     bail!("kitty-images Cargo feature is disabled; cannot build pixel diff")
 }
 
+#[cfg(feature = "svg-preview")]
+fn svg_fontdb() -> &'static std::sync::Arc<resvg::usvg::fontdb::Database> {
+    use std::sync::{Arc, OnceLock};
+
+    static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    FONTDB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    })
+}
+
+/// Starts loading system fonts for `resvg` on a background thread once so the first SVG preview
+/// does not stall the TUI render thread.
+pub fn warm_svg_fonts_async() {
+    #[cfg(feature = "svg-preview")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WARMED: AtomicBool = AtomicBool::new(false);
+        if !WARMED.swap(true, Ordering::Relaxed) {
+            std::thread::spawn(|| {
+                let _ = svg_fontdb();
+            });
+        }
+    }
+}
+
 /// Rasterizes an SVG document into a PNG scaled uniformly to fit within `target_max_px`
 /// (clamped safely to `1..=2048` px per side) while preserving aspect ratio.
 #[cfg(feature = "svg-preview")]
@@ -919,17 +946,8 @@ pub fn rasterize_svg_to_png(
     svg_bytes: &[u8],
     target_max_px: (u32, u32),
 ) -> Result<PreparedPng> {
-    use std::sync::{Arc, OnceLock};
-
-    static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    let fontdb = FONTDB.get_or_init(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    });
-
     let options = resvg::usvg::Options {
-        fontdb: Arc::clone(fontdb),
+        fontdb: std::sync::Arc::clone(svg_fontdb()),
         ..resvg::usvg::Options::default()
     };
     let tree = resvg::usvg::Tree::from_data(svg_bytes, &options)
@@ -1259,6 +1277,24 @@ impl KittySession {
         {
             bail!("unable to determine image dimensions");
         }
+    }
+
+    pub fn lookup_cached_by_hash(
+        &self,
+        content_hash: [u8; 32],
+        cols: u16,
+        rows: u16,
+    ) -> Option<PreparedPlacement> {
+        let cols = cols.min(MAX_PLACEHOLDER_DIM);
+        let rows = rows.min(MAX_PLACEHOLDER_DIM);
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        self.lookup_cached_placement(PlacementKey {
+            content_hash,
+            cols,
+            rows,
+        })
     }
 
     fn lookup_cached_placement(&self, key: PlacementKey) -> Option<PreparedPlacement> {

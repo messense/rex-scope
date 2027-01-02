@@ -10,6 +10,7 @@ mod browse;
 mod checkout;
 mod folds;
 use folds::Fold;
+mod graphics_worker;
 mod guidance;
 mod history;
 mod inline_threads;
@@ -616,7 +617,7 @@ impl QuickSearchCache {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BinaryImageCacheKey {
     scope: DiffScope,
     active_ref: Option<String>,
@@ -1034,6 +1035,7 @@ pub struct App {
     pub svg_preview_active: bool,
     active_image_cache: RefCell<Option<BinaryImageCacheEntry>>,
     markdown_image_cache: RefCell<MarkdownImageCache>,
+    graphics: RefCell<graphics_worker::GraphicsWorker>,
     pub raw_mode_active: bool,
     lsp: code_intel::CodeIntel,
     pr: pr::Panel,
@@ -1170,6 +1172,7 @@ impl App {
             svg_preview_active: false,
             active_image_cache: RefCell::new(None),
             markdown_image_cache: RefCell::new(MarkdownImageCache::default()),
+            graphics: RefCell::new(graphics_worker::GraphicsWorker::disabled()),
             raw_mode_active: false,
             lsp: code_intel::CodeIntel::default(),
             pr: pr::Panel::default(),
@@ -1751,6 +1754,64 @@ impl App {
         }
     }
 
+    pub(crate) fn enable_async_graphics(&mut self) {
+        *self.graphics.borrow_mut() = graphics_worker::GraphicsWorker::start();
+    }
+
+    pub(crate) fn graphics_loading(&self) -> bool {
+        self.graphics.borrow().is_loading()
+    }
+
+    pub(crate) fn poll_graphics(&mut self) -> bool {
+        let responses = self.graphics.borrow_mut().drain_responses();
+        if responses.is_empty() {
+            return false;
+        }
+        let mut updated = false;
+        let mut guard = self.active_image_cache.borrow_mut();
+        for resp in responses {
+            let Some(entry) = guard.as_mut().filter(|e| e.key == resp.key) else {
+                continue;
+            };
+            let Some(img) = entry.image.as_mut() else {
+                continue;
+            };
+            match resp.payload {
+                graphics_worker::GraphicsPayload::SvgRaster { after, cached } => {
+                    if after {
+                        img.new_svg_png = Some(cached);
+                    } else {
+                        img.old_svg_png = Some(cached);
+                    }
+                    updated = true;
+                }
+                graphics_worker::GraphicsPayload::PixelDiff { cached } => {
+                    img.pixel_diff = Some(cached);
+                    updated = true;
+                }
+                graphics_worker::GraphicsPayload::RasterResize {
+                    hash,
+                    cols,
+                    rows,
+                    result,
+                } => {
+                    if let Ok(prepared) = result {
+                        let _ = self.kitty.prepare_preencoded_png_hashed(
+                            &prepared.png_bytes,
+                            hash,
+                            prepared.source_width,
+                            prepared.source_height,
+                            cols,
+                            rows,
+                        );
+                    }
+                    updated = true;
+                }
+            }
+        }
+        updated
+    }
+
     pub(crate) fn prepare_active_image_side(
         &self,
         after: bool,
@@ -1762,7 +1823,11 @@ impl App {
         }
         let cell_px = self.kitty.cell_pixel_size();
         let mut guard = self.active_image_cache.borrow_mut();
-        let Some(img) = guard.as_mut().and_then(|e| e.image.as_mut()) else {
+        let Some(entry) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let cache_key = entry.key.clone();
+        let Some(img) = entry.image.as_mut() else {
             return Ok(None);
         };
         if img.format == crate::kitty::ImageFormat::Svg {
@@ -1770,17 +1835,41 @@ impl App {
                 u32::from(max_cols.max(1)) * u32::from(cell_px.width_px.max(1)),
                 u32::from(max_rows.max(1)) * u32::from(cell_px.height_px.max(1)),
             );
-            let (prepared, hash) = if after {
-                let Some(bytes) = img.new_bytes.as_deref() else {
-                    return Ok(None);
-                };
-                Self::ensure_svg_side_rasterized(&mut img.new_svg_png, bytes, target_max_px)?
+            let slot = if after {
+                &mut img.new_svg_png
             } else {
-                let Some(bytes) = img.old_bytes.as_deref() else {
-                    return Ok(None);
-                };
-                Self::ensure_svg_side_rasterized(&mut img.old_svg_png, bytes, target_max_px)?
+                &mut img.old_svg_png
             };
+            let bytes = if after {
+                img.new_bytes.as_deref()
+            } else {
+                img.old_bytes.as_deref()
+            };
+            let Some(bytes) = bytes else {
+                return Ok(None);
+            };
+            let needs_raster = slot
+                .as_ref()
+                .is_none_or(|c| c.target_max_px != target_max_px);
+            if needs_raster && self.graphics.borrow().is_enabled() {
+                let id = graphics_worker::GraphicsJobId::SvgRaster {
+                    key: cache_key.clone(),
+                    after,
+                    target_max_px,
+                };
+                self.graphics.borrow_mut().enqueue(
+                    id.clone(),
+                    graphics_worker::GraphicsRequest::SvgRaster {
+                        id,
+                        key: cache_key,
+                        after,
+                        target_max_px,
+                        svg_bytes: bytes.to_vec(),
+                    },
+                );
+                return Ok(None);
+            }
+            let (prepared, hash) = Self::ensure_svg_side_rasterized(slot, bytes, target_max_px)?;
             let (cols, rows) = crate::kitty::fit_image_cells(
                 prepared.encoded_width,
                 prepared.encoded_height,
@@ -1806,6 +1895,38 @@ impl App {
         let (Some(bytes), Some(hash)) = (bytes, hash) else {
             return Ok(None);
         };
+        if self.graphics.borrow().is_enabled()
+            && self.kitty.is_supported()
+            && let Some((w, h)) = dims
+        {
+            let (cols, rows) =
+                crate::kitty::fit_image_cells(w, h, max_cols, max_rows, cell_px);
+            if cols == 0 || rows == 0 {
+                return Ok(None);
+            }
+            if let Some(hit) = self.kitty.lookup_cached_by_hash(hash, cols, rows) {
+                return Ok(Some(hit));
+            }
+            let id = graphics_worker::GraphicsJobId::RasterResize {
+                key: cache_key.clone(),
+                hash,
+                cols,
+                rows,
+            };
+            self.graphics.borrow_mut().enqueue(
+                id.clone(),
+                graphics_worker::GraphicsRequest::RasterResize {
+                    id,
+                    key: cache_key,
+                    hash,
+                    cols,
+                    rows,
+                    cell_px,
+                    source_bytes: bytes.to_vec(),
+                },
+            );
+            return Ok(None);
+        }
         self.kitty
             .prepare_image_hashed(bytes, hash, dims, max_cols, max_rows)
             .map_err(|e| e.to_string())
@@ -1826,7 +1947,11 @@ impl App {
         );
 
         let mut guard = self.active_image_cache.borrow_mut();
-        let Some(img) = guard.as_mut().and_then(|e| e.image.as_mut()) else {
+        let Some(entry) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let cache_key = entry.key.clone();
+        let Some(img) = entry.image.as_mut() else {
             return Ok(None);
         };
         if img.old_bytes.is_none() || img.new_bytes.is_none() {
@@ -1838,6 +1963,24 @@ impl App {
             .as_ref()
             .is_none_or(|c| c.target_max_px != target_max_px);
         if needs_compute {
+            if self.graphics.borrow().is_enabled() {
+                let id = graphics_worker::GraphicsJobId::PixelDiff {
+                    key: cache_key.clone(),
+                    target_max_px,
+                };
+                self.graphics.borrow_mut().enqueue(
+                    id.clone(),
+                    graphics_worker::GraphicsRequest::PixelDiff {
+                        id,
+                        key: cache_key,
+                        target_max_px,
+                        is_svg: img.format == crate::kitty::ImageFormat::Svg,
+                        old_bytes: img.old_bytes.as_ref().unwrap().clone(),
+                        new_bytes: img.new_bytes.as_ref().unwrap().clone(),
+                    },
+                );
+                return Ok(None);
+            }
             let result = if img.format == crate::kitty::ImageFormat::Svg {
                 let old_svg = img.old_bytes.as_deref().unwrap();
                 let new_svg = img.new_bytes.as_deref().unwrap();
@@ -9557,6 +9700,8 @@ pub fn run_tui(
     let panic_guard = TerminalPanicGuard::enter();
     app.raw_mode_active = true;
     app.refresh_theme(true);
+    crate::kitty::warm_svg_fonts_async();
+    app.enable_async_graphics();
 
     let mut stdout = io::stdout();
     if let Err(err) = enter_alt_terminal(&mut stdout) {
@@ -9680,7 +9825,7 @@ pub fn run_tui(
                 if app.rounds.as_mut().is_some_and(rounds::Panel::poll) {
                     break;
                 }
-                if app.poll_repo_search() || app.poll_pr() || app.poll_lsp() {
+                if app.poll_repo_search() || app.poll_pr() || app.poll_lsp() || app.poll_graphics() {
                     break;
                 }
                 #[cfg(unix)]
@@ -9692,7 +9837,8 @@ pub fn run_tui(
                     break;
                 }
                 let polling = listening || watcher_rx.is_some() || app.repo_search_running()
-                    || app.lsp.waiting() || app.pr.loading() || app.rounds.as_ref().is_some_and(rounds::Panel::loading);
+                    || app.lsp.waiting() || app.pr.loading() || app.graphics_loading()
+                    || app.rounds.as_ref().is_some_and(rounds::Panel::loading);
                 let timeout = app.status_deadline.map(|deadline| deadline.saturating_duration_since(now));
                 let wait = if polling {
                     let interval = Duration::from_millis(120);
