@@ -251,7 +251,7 @@ fn last_turn_starts_when_the_agent_does() {
     init(&repo);
     ok(&repo, &["review", "create", "--scope", "last-turn"]);
     let changed = |names: &[&str]| {
-        let items = json(&repo, &["pick", "--json"]);
+        let items = json(&repo, &["internal", "pick", "--json"]);
         let found: Vec<_> = items["items"].as_array().unwrap().iter()
             .filter(|item| item["kind"] == "file" && item["detail"] != "[repo]")
             .map(|item| item["file"].as_str().unwrap().to_owned())

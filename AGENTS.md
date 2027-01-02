@@ -16,6 +16,16 @@ Update the TUI mockup before editing Rust rendering code in `src/tui/`.
 
 See `design/tui/README.md` for interactive mockup preview commands and color role rules.
 
+## CLI command grouping
+
+Keep top-level `rex-scope` commands focused on human users in `src/main.rs`:
+
+- **Human top-level commands:** `view`, `pr`, `plan`, `review`, `status`, `agent`, `config`, `doctor`, `install`, `uninstall`, `skill`.
+- **Agent-invoked workflow commands (`rex-scope agent`):** `list`, `reply`, `brief`, `note`, `propose`, `start`, `turn`, `flush-queued`, `harvest`, `status`.
+- **Rex plugin and host plumbing (hidden `rex-scope internal`):** `action`, `pick`, `repos`, `rex-block`, `inbox`.
+
+Place any new agent-only subcommand under `rex-scope agent` and any new plugin/editor/host plumbing under `rex-scope internal` rather than adding top-level commands.
+
 ## Verification
 
 Run the checks that CI enforces in `.github/workflows/ci.yml`:

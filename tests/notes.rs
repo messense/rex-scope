@@ -65,6 +65,7 @@ fn outline_and_atomic_notes_follow_review_anchors_without_creating_threads() {
     assert_eq!(entry["hunks"][0]["hunk"], 1);
     let symbol = entry["symbols"][0]["id"].as_str().unwrap();
     ok(&[
+        "agent",
         "note",
         "add",
         "--review",
@@ -79,9 +80,9 @@ fn outline_and_atomic_notes_follow_review_anchors_without_creating_threads() {
         "Check imports",
     ]);
     let batch = tmp.path().join("notes.json");
-    let import = ["note", "import", "--review", id, batch.to_str().unwrap()];
+    let import = ["agent", "note", "import", "--review", id, batch.to_str().unwrap()];
     let list = || -> Value {
-        serde_json::from_slice(&ok(&["note", "list", "--review", id, "--json"])).unwrap()
+        serde_json::from_slice(&ok(&["agent", "note", "list", "--review", id, "--json"])).unwrap()
     };
     let line = json!({"file":"lib.rs","line":2,"message":"One output line"});
     fs::write(
@@ -102,7 +103,7 @@ fn outline_and_atomic_notes_follow_review_anchors_without_creating_threads() {
     .unwrap();
     ok(&import);
     ok(&import);
-    ok(&["note", "dismiss", "--review", id, "N2"]);
+    ok(&["agent", "note", "dismiss", "--review", id, "N2"]);
     let notes = list();
     assert_eq!(notes.as_array().unwrap().len(), 4);
     assert_eq!(notes[1]["dismissed"], true);
@@ -119,6 +120,7 @@ fn outline_and_atomic_notes_follow_review_anchors_without_creating_threads() {
     )
     .unwrap();
     let brief = [
+        "agent",
         "brief",
         "--review",
         id,

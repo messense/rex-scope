@@ -123,7 +123,7 @@ pub fn build_dispatch_prompt_with_verdict(
     );
     out.push_str("- Never mark a thread `resolved` (only the human reviewer resolves threads).\n");
     out.push_str(&format!(
-        "- Report each thread via CLI: `rex-scope reply <ID> --review {} --status addressed|needs_human|explained -m \"...\"`\n",
+        "- Report each thread via CLI: `rex-scope agent reply <ID> --review {} --status addressed|needs_human|explained -m \"...\"`\n",
         state.id
     ));
     out.push_str(
@@ -322,7 +322,7 @@ pub fn format_agent_list_markdown(
             "addressed"
         };
         out.push_str(&format!(
-            "Reply: `rex-scope reply {} --review {} --status {} -m \"...\"`\n\n",
+            "Reply: `rex-scope agent reply {} --review {} --status {} -m \"...\"`\n\n",
             thread.id, state.id, recommended_status
         ));
     }
@@ -598,7 +598,7 @@ mod tests {
         assert!(inline_prompt.contains("Why constant-time here?"));
         assert!(!inline_prompt.contains("rex-scope agent list --review rev-42"));
         assert!(inline_prompt.contains("DO NOT edit files for explain/question threads"));
-        assert!(inline_prompt.contains("rex-scope reply <ID>"));
+        assert!(inline_prompt.contains("rex-scope agent reply <ID>"));
         assert!(inline_prompt.contains("[T1 addressed] <summary>"));
 
         // 3 threads -> Pointer mode even if bodies are short.

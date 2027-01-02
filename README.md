@@ -128,9 +128,9 @@ Agents can inspect the patch-free review outline first, then publish a grouped w
 
 ```sh
 rex-scope review outline --review "$id" --json
-rex-scope brief --review "$id" --summary "Review the launch path" --walkthrough steps.json
-rex-scope note add --review "$id" --file src/main.rs --symbol main --kind rationale -m "Keep command routing in one place."
-rex-scope note import --review "$id" notes.json
+rex-scope agent brief --review "$id" --summary "Review the launch path" --walkthrough steps.json
+rex-scope agent note add --review "$id" --file src/main.rs --symbol main --kind rationale -m "Keep command routing in one place."
+rex-scope agent note import --review "$id" notes.json
 ```
 
 Each entry in `steps.json` requires a repo-relative `file` and a `note`, with optional `group` and `symbol` fields:
@@ -148,7 +148,7 @@ Each entry in `steps.json` requires a repo-relative `file` and a `note`, with op
 
 Install [GitHub CLI](https://cli.github.com/) and authenticate with `gh auth login` (or `gh auth login --hostname github.example.com` for GitHub Enterprise Server).
 
-- **Worktree-free PR review.** Run `rex-scope view --pr 42` or `rex-scope review create --pr 42` to fetch a pull request into `refs/rex-scope/pull/42/{head,base}` and open it in `pull-request` scope without touching `HEAD`, the index, or a dirty working tree. Working-tree mutations (`A`, `Shift+O`, commit staging) are guarded while in PR scope.
+- **Worktree-free PR review.** Run `rex-scope pr` (grouped PR list), `rex-scope pr 42` / `rex-scope pr https://github.com/owner/repo/pull/42`, `rex-scope pr list [--json]`, or `rex-scope review create --pr 42` to fetch a pull request into `refs/rex-scope/pull/42/{head,base}` and open it in `pull-request` scope without touching `HEAD`, the index, or a dirty working tree. Working-tree mutations (`A`, `Shift+O`, commit staging) are guarded while in PR scope.
 - **Grouped PR picker.** Press `P` to inspect the current branch's PR, or `L` inside `P` (or `v` → `Pull request…`) to browse PRs grouped into `This branch`, `Review requested`, and `Mine` with live filtering. When the current branch has no PR, `P` opens the picker automatically. Pressing `Enter` opens cached PR refs immediately and refreshes in the background.
 - **Multi-round PR re-review.** While reviewing a PR, press `gR` to open "Since your last review" showing fast-forward, force-push, or base-branch rebase detection, substantive changed lines (excluding muted and formatting-only files), open-comment trends, invalidated reviewed marks, and per-comment dispositions. Press `Enter` to jump to an item, or `b` to checkpoint the current PR head.
 - **Three-tier thread visibility and idempotent posting.** All new threads start **private** (agent-only) so local questions, explanations, and agent replies never leak to GitHub. In the Threads drawer (`d`) or Send Preview (`p`), press `G` to toggle a draft between `private` and `GH draft`. Inside Send Preview (`p`), press `Ctrl+G` and confirm to post selected `GH draft` threads idempotently to the pull request. Multi-line selections inside one hunk post as inline comments, selections spanning multiple hunks or outside diff hunks fall back cleanly to quoted PR comments, and retries skip already-posted comments.
@@ -203,6 +203,8 @@ Mouse controls support clicking header pills, tabs, file rail items, reviewed ma
 ```sh
 rex-scope view [--cwd DIR] [--agent-block BLOCK] [--file PATH] [--symbol NAME] [--scope SCOPE] [--pr NUMBER] [--review ID]
 rex-scope view --no-persist [--cwd DIR] [--scope SCOPE] [--pr NUMBER]
+rex-scope pr [NUMBER|#NUMBER|URL] [--cwd DIR] [--agent-block BLOCK] [--file PATH] [--symbol NAME] [--no-persist]
+rex-scope pr list [--cwd DIR] [--json]
 ```
 
 `view` resumes the most recently updated active review for the current checkout and branch (matching `--scope` if passed), or creates one if none exists. Pass `--no-persist` for an in-memory review that discards marks and drafts on exit. That flag conflicts with `--review` and `--agent-block`. With `--review` and no `--file` or `--symbol`, `view` returns to the line you left and reopens an unfinished comment. Rex runs this command when it restores a session.
@@ -223,33 +225,35 @@ rex-scope review delete ID
 
 `review create` starts a separate review even when an active one exists. It defaults to `uncommitted`. `--base REF` implies `branch` scope, and `--commit REF` (including Git ranges `A..B`) implies `commit` scope. Completed and archived reviews remain readable by ID and can be made active again with `review reopen`.
 
-### Inspect status and repositories
+### Inspect status and diagnostics
 
 ```sh
 rex-scope status [--cwd DIR] [--review ID] [--json]
-rex-scope pick [--cwd DIR] [--json]
-rex-scope repos [--cwd DIR] [--depth N] [--json]
+rex-scope doctor [--json]
+rex-scope config <path|keys|check>
+rex-scope plan [--wait | --print] [--reply-to PANE] [--result PATH] [--title NAME] FILE.md
+rex-scope skill <setup|show|status>
 ```
 
 ### Agent commands
 
-These commands are also documented in the installed `rex-scope` agent skill:
+All agent-invoked workflow commands live under `rex-scope agent` (documented in `rex-scope skill show`):
 
 ```sh
 rex-scope agent list [--review ID] [--threads T1,T3] [--all] [--json]
+rex-scope agent reply T1 --review ID --status <in_progress|addressed|explained|needs_human> -m "Summary"
+rex-scope agent brief --summary "Summary" [--walkthrough steps.json | --step ...] [--focus ...] [--low ...] [--risk ...] [--check ...]
+rex-scope agent note <add|import|list|dismiss> --review ID ...
+rex-scope agent propose [--review ID] [--file JSON]
+rex-scope agent propose <list|clear> [--review ID] [--json]
 rex-scope agent start T1 [--review ID]
 rex-scope agent turn [--cwd DIR] [--review ID]
 rex-scope agent flush-queued [--review ID] [--block BLOCK] [--submit]
 rex-scope agent harvest [--review ID] [--block BLOCK]
 rex-scope agent status [--review ID] [--json]
-rex-scope reply T1 --review ID --status <in_progress|addressed|explained|needs_human> -m "Summary"
-rex-scope brief --summary "Summary" [--walkthrough steps.json | --step ...] [--focus ...] [--low ...] [--risk ...] [--check ...]
-rex-scope note <add|import|list|dismiss> --review ID ...
-rex-scope plan [--wait | --print] [--reply-to PANE] [--result PATH] [--title NAME] FILE.md
-rex-scope propose [--review ID] [--file JSON]
-rex-scope propose <list|clear> [--review ID] [--json]
-rex-scope skill setup [--dir DIR]
 ```
+
+Rex plugin and block-host plumbing (`action`, `pick`, `repos`, `rex-block`, `inbox`) lives under the hidden `rex-scope internal` namespace.
 
 ## Configuration
 

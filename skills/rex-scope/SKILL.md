@@ -38,9 +38,9 @@ Each thread includes:
 Update each thread as you work and once finished:
 
 ```sh
-rex-scope reply T1 --status addressed -m "Added nil check in parse_header and covered it in unit tests."
-rex-scope reply T2 --status explained -m "Retry backoff is capped at 30s to keep shutdown within the grace window."
-rex-scope reply T3 --status needs_human -m "Should invalid tokens return 401 or redirect to /login?"
+rex-scope agent reply T1 --status addressed -m "Added nil check in parse_header and covered it in unit tests."
+rex-scope agent reply T2 --status explained -m "Retry backoff is capped at 30s to keep shutdown within the grace window."
+rex-scope agent reply T3 --status needs_human -m "Should invalid tokens return 401 or redirect to /login?"
 ```
 
 Allowed agent statuses:
@@ -66,7 +66,7 @@ If your environment cannot execute the `rex-scope` CLI, print one plain line per
 Before asking the human to review a large or multi-file change, attach a short walkthrough brief so they know what deserves deep human focus vs mechanical ripple edits (such as caller updates, import adjustments, or repetitive renames):
 
 ```sh
-rex-scope brief \
+rex-scope agent brief \
   --summary "Migrate token validation to constant-time comparison and split middleware." \
   --step "src/auth.rs:verify_token:Core constant-time comparison change" \
   --step "src/middleware.rs:require_auth:Updated error mapping and tests" \
@@ -88,7 +88,7 @@ For a saved review, get the exact symbol IDs and hunk numbers before writing not
 
 ```sh
 rex-scope review outline --review "$id" --json
-rex-scope note list --review "$id" --json
+rex-scope agent note list --review "$id" --json
 ```
 
 Use the Brief for the overall plan. To guide a reviewer across related files, pass `--walkthrough steps.json` in place of repeated `--step` flags. Each array entry contains `file`, optional `symbol`, optional `group`, and `note`. Order the steps by the path the reviewer should follow. Adjacent steps with the same group share a heading.
@@ -96,8 +96,8 @@ Use the Brief for the overall plan. To guide a reviewer across related files, pa
 Add inline notes sparingly for non-obvious decisions, risks, trade-offs or verification results. Cite the actual check and outcome when describing verification. Use a thread reply for feedback the reviewer already sent.
 
 ```sh
-rex-scope note add --review "$id" --file src/main.rs --symbol main --kind rationale -m "Explain the decision here."
-rex-scope note import --review "$id" notes.json
+rex-scope agent note add --review "$id" --file src/main.rs --symbol main --kind rationale -m "Explain the decision here."
+rex-scope agent note import --review "$id" notes.json
 ```
 
 Batch input is a JSON array of objects with `file`, `message`, optional `kind` (`rationale`, `trade-off`, `risk`, `verification`), and optional `evidence` (`ran`, `traced`, `suspected`). Target one `symbol`, a one-based `hunk`, or a `line` with optional `end_line` within one hunk. Use the new side except for deletion-only hunks. A symbol whose `change` is `removed` reports old-file line numbers, so target it by `symbol`. Omit the target for a whole-file note. Leave dismissals and review marks to the reviewer.
@@ -117,7 +117,7 @@ When run from an agent without a TTY inside Rex, Herdr, or tmux, `rex-scope plan
 When a change spans multiple logical commits, read deterministic hunk IDs (`<path>#h<N>`) from `rex-scope review outline --review "$id" --json` and attach a commit proposal:
 
 ```sh
-rex-scope propose --review "$id" <<'EOF'
+rex-scope agent propose --review "$id" <<'EOF'
 {
   "groups": [
     {"message": "feat(auth): validate token length", "hunks": ["src/auth.rs#h1"]},
@@ -125,8 +125,8 @@ rex-scope propose --review "$id" <<'EOF'
   ]
 }
 EOF
-rex-scope propose list --review "$id" --json
-rex-scope propose clear --review "$id"
+rex-scope agent propose list --review "$id" --json
+rex-scope agent propose clear --review "$id"
 ```
 
 The reviewer can inspect proposed groups on the Finish screen, stage a group's hunks non-destructively into the Git index (`Space`), and copy its commit message (`C`).

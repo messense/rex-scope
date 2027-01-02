@@ -414,7 +414,7 @@ local function resolve_local_repo_cwd(ctx, cfg, cwd)
     return cwd, false
   end
 
-  local exec_res = rex.exec({ cfg.binary, "repos", "--cwd", cwd, "--json" })
+  local exec_res = rex.exec({ cfg.binary, "internal", "repos", "--cwd", cwd, "--json" })
   if not exec_res or not exec_res.ok or type(exec_res.stdout) ~= "string" or exec_res.stdout == "" then
     return cwd, false
   end
@@ -522,7 +522,7 @@ local function open_or_focus_target(ctx, cfg, cwd, file, symbol)
   elseif existing then
     if file then
       -- The open review goes there itself, so nothing the reviewer was doing is lost.
-      local cmd = { cfg.binary, "action", "--block", existing.block_id, "open", "--file", file }
+      local cmd = { cfg.binary, "internal", "action", "--block", existing.block_id, "open", "--file", file }
       if symbol then
         table.insert(cmd, "--symbol")
         table.insert(cmd, symbol)
@@ -571,7 +571,7 @@ function M.setup(opts)
   end
 
   if type(rex.plugin) == "function" then
-    local plugin_cmd = { cfg.binary, "rex-block" }
+    local plugin_cmd = { cfg.binary, "internal", "rex-block" }
     if opts.resume == false then
       table.insert(plugin_cmd, "--no-resume")
     end
@@ -609,7 +609,7 @@ function M.setup(opts)
         if ctx.server ~= nil then
           error("Use " .. shortcut .. " inside the remote Scope review", 0)
         end
-        local status = run_action({ cfg.binary, "action", "--block", ctx.block_id, command })
+        local status = run_action({ cfg.binary, "internal", "action", "--block", ctx.block_id, command })
         return { block_id = ctx.block_id, status = status }
       end,
     })
@@ -689,7 +689,7 @@ function M.setup(opts)
         return nil
       end
 
-      local cmd = { cfg.binary, "pick", "--json" }
+      local cmd = { cfg.binary, "internal", "pick", "--json" }
       if cwd then
         table.insert(cmd, "--cwd")
         table.insert(cmd, cwd)

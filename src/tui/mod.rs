@@ -990,6 +990,8 @@ pub struct LaunchOptions {
     pub scope: Option<DiffScope>,
     /// Return to where the reviewer left off.
     pub resume: bool,
+    /// Open directly into the grouped GitHub PR picker overlay.
+    pub open_pr_picker: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1252,6 +1254,9 @@ impl App {
         app.ensure_active_file_cached();
         app.refresh_linked_agent_label();
         app.restore_resume(launch.resume);
+        if launch.open_pr_picker {
+            app.open_pr_picker();
+        }
         app
     }
 
@@ -5288,7 +5293,7 @@ impl App {
     fn toggle_focus_only(&mut self) {
         if !self.focus_only && !self.has_focus_items() {
             self.show_status(
-                "No focus annotations in brief (`rex-scope brief --focus file:reason`).".into(),
+                "No focus annotations in brief (`rex-scope agent brief --focus file:reason`).".into(),
             );
             return;
         }

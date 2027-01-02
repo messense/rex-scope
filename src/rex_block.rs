@@ -617,7 +617,7 @@ pub fn run_plugin_host(no_resume: bool) -> Result<()> {
 
 #[cfg(not(unix))]
 pub fn run_plugin_host(_no_resume: bool) -> Result<()> {
-    bail!("rex-scope rex-block requires Unix REX_PLUGIN_PIPES")
+    bail!("rex-scope internal rex-block requires Unix REX_PLUGIN_PIPES")
 }
 
 #[cfg(unix)]

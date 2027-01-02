@@ -59,54 +59,22 @@ struct Cli {
 enum Commands {
     /// Launch the interactive Ratatui review TUI (default when no subcommand is given)
     View(ViewArgs),
-    /// Run a local Rex action in the specified live Scope block
-    Action {
-        #[arg(long)]
-        block: String,
-        #[command(subcommand)]
-        action: tui::actions::Action,
-    },
+    /// Review a GitHub pull request or open the grouped PR list
+    Pr(PrArgs),
+    /// Review a Markdown plan in an interactive TUI with block annotations and verdicts
+    Plan(PlanArgs),
     /// Create, inspect and manage saved reviews
     Review {
         #[command(subcommand)]
         command: ReviewCommands,
     },
-    /// List changed files and changed symbols for Rex Quick Open
-    Pick(PickArgs),
-    /// Discover Git/jj repositories under a directory (dirty repos first)
-    Repos(ReposArgs),
-    /// Agent workflow helpers (list, start, flush-queued, harvest, status)
+    /// Print review progress, thread counts, and linked agent status
+    Status(StatusArgs),
+    /// Agent workflow commands (list, reply, brief, note, propose, ...)
     Agent {
         #[command(subcommand)]
         command: AgentCommands,
     },
-    /// Publish or inspect agent explanations without sending review threads
-    Note {
-        #[command(subcommand)]
-        command: notes::NoteCommand,
-    },
-    /// Post a structured agent reply to a review thread
-    Reply(ReplyArgs),
-    /// Attach or update the Agent Review Brief walkthrough banner
-    Brief(BriefArgs),
-    /// Print review progress, thread counts, and linked agent status
-    Status(StatusArgs),
-    /// Install Rex Lua plugin, watcher script, init.lua block, and agent skill
-    Install(InstallArgs),
-    /// Uninstall Rex Lua plugin, watcher script, init.lua block, and agent skill
-    Uninstall,
-    /// Manage the agent skill definition
-    Skill {
-        #[command(subcommand)]
-        command: SkillCommands,
-    },
-    /// Run the Rex 1.1 external block plugin host over REX_PLUGIN_PIPES
-    #[command(name = "rex-block")]
-    RexBlock(RexBlockArgs),
-    /// Review a Markdown plan in an interactive TUI with block annotations and verdicts
-    Plan(PlanArgs),
-    /// Propose, list, or clear hunk-to-commit groupings for a review
-    Propose(ProposeArgs),
     /// Inspect and validate user config.toml
     Config {
         #[command(subcommand)]
@@ -117,8 +85,72 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Install Rex Lua plugin, watcher script, init.lua block, and agent skill
+    Install(InstallArgs),
+    /// Uninstall Rex Lua plugin, watcher script, init.lua block, and agent skill
+    Uninstall,
+    /// Manage the agent skill definition
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommands,
+    },
+    /// Internal Rex plugin and host plumbing (not part of the human CLI)
+    #[command(hide = true)]
+    Internal {
+        #[command(subcommand)]
+        command: InternalCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum InternalCommands {
+    /// Run a local Rex action in the specified live Scope block
+    Action {
+        #[arg(long)]
+        block: String,
+        #[command(subcommand)]
+        action: tui::actions::Action,
+    },
+    /// List changed files and changed symbols for Rex Quick Open
+    Pick(PickArgs),
+    /// Discover Git/jj repositories under a directory (dirty repos first)
+    Repos(ReposArgs),
+    /// Run the Rex 1.1 external block plugin host over REX_PLUGIN_PIPES
+    #[command(name = "rex-block")]
+    RexBlock(RexBlockArgs),
     /// List waiting agent replies, drafts, and open PR reviews for the Rex Review Inbox block
     Inbox {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct PrArgs {
+    #[command(subcommand)]
+    command: Option<PrCommands>,
+    /// Pull request number (123 or #123) or GitHub HTTPS URL; omit to open the grouped PR list
+    target: Option<String>,
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long)]
+    agent_block: Option<String>,
+    #[arg(long)]
+    file: Option<String>,
+    #[arg(long)]
+    symbol: Option<String>,
+    /// Keep this review in memory only and disable agent integration
+    #[arg(long, conflicts_with = "agent_block")]
+    no_persist: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum PrCommands {
+    /// List open pull requests grouped by current branch, review requested, and authored
+    List {
         #[arg(long)]
         cwd: Option<PathBuf>,
         #[arg(long)]
@@ -383,6 +415,17 @@ enum AgentCommands {
         #[arg(long, value_delimiter = ',')]
         threads: Vec<String>,
     },
+    /// Post a structured agent reply to a review thread
+    Reply(ReplyArgs),
+    /// Attach or update the Agent Review Brief walkthrough banner
+    Brief(BriefArgs),
+    /// Publish or inspect agent explanations without sending review threads
+    Note {
+        #[command(subcommand)]
+        command: notes::NoteCommand,
+    },
+    /// Propose, list, or clear hunk-to-commit groupings for a review
+    Propose(ProposeArgs),
     /// Mark a thread as in_progress
     Start {
         thread_id: String,
@@ -863,11 +906,11 @@ fn set_review_status(store: &Store, id: &str, status: ReviewStatus) -> Result<()
     Ok(())
 }
 
-fn resolve_pr_scope(repo: &RepoContext, pr_number: u64) -> Result<PrScopeRef> {
-    if pr_number == 0 {
+fn resolve_pr_scope(repo: &RepoContext, target: &PullRequestTarget) -> Result<PrScopeRef> {
+    if let PullRequestTarget::Number(0) = target {
         bail!("--pr requires a positive pull request number");
     }
-    let pr = GitHub::default().pull_request(&repo.root, &PullRequestTarget::Number(pr_number))?;
+    let pr = GitHub::default().pull_request(&repo.root, target)?;
     let remote = vcs::default_git_remote(repo);
     let fetched = vcs::fetch_pr_refs(repo, pr.number, &pr.target, &remote)?;
     Ok(PrScopeRef {
@@ -925,7 +968,7 @@ fn cmd_review(command: ReviewCommands) -> Result<()> {
                 vcs::resolve_commit(&repo, reference)?;
             }
             let pr_scope = match pr {
-                Some(number) => Some(resolve_pr_scope(&repo, number)?),
+                Some(number) => Some(resolve_pr_scope(&repo, &PullRequestTarget::Number(number))?),
                 None => None,
             };
             let mut state = Store::fresh(
@@ -1061,7 +1104,7 @@ fn cmd_view(args: ViewArgs) -> Result<()> {
         (repo, state)
     };
     if let Some(pr_number) = args.pr {
-        let mut pr_scope = resolve_pr_scope(&repo, pr_number)?;
+        let mut pr_scope = resolve_pr_scope(&repo, &PullRequestTarget::Number(pr_number))?;
         if let Some(prev) = &state.pr_scope
             && prev.number == pr_scope.number
         {
@@ -1080,6 +1123,101 @@ fn cmd_view(args: ViewArgs) -> Result<()> {
         symbol: args.symbol,
         agent_block: args.agent_block,
         scope,
+        open_pr_picker: false,
+    };
+    tui::run_tui(repo, store, state, launch)
+}
+
+fn format_pr_summary_line(pr: &rex_scope::forge::PrSummary) -> String {
+    let draft = if pr.is_draft { " [draft]" } else { "" };
+    format!(
+        "  #{:<5} {}{}  (@{} · {} → {})",
+        pr.number, pr.title, draft, pr.author, pr.head_ref, pr.base_ref
+    )
+}
+
+fn cmd_pr(args: PrArgs) -> Result<()> {
+    if let Some(PrCommands::List { cwd, json }) = args.command {
+        let dir = resolve_cwd(cwd.as_deref())?;
+        let repo = vcs::detect_repo(&dir)?;
+        let list = GitHub::default().list_grouped_prs(&repo.root)?;
+        if json {
+            write_stdout_line(&serde_json::to_string_pretty(&list)?)?;
+            return Ok(());
+        }
+        let mut printed = false;
+        if let Some(pr) = &list.current_branch {
+            write_stdout_line("Current branch")?;
+            write_stdout_line(&format_pr_summary_line(pr))?;
+            printed = true;
+        }
+        if !list.review_requested.is_empty() {
+            if printed {
+                write_stdout_line("")?;
+            }
+            write_stdout_line("Review requested")?;
+            for pr in &list.review_requested {
+                write_stdout_line(&format_pr_summary_line(pr))?;
+            }
+            printed = true;
+        }
+        if !list.mine.is_empty() {
+            if printed {
+                write_stdout_line("")?;
+            }
+            write_stdout_line("Your open PRs")?;
+            for pr in &list.mine {
+                write_stdout_line(&format_pr_summary_line(pr))?;
+            }
+            printed = true;
+        }
+        if !printed {
+            write_stdout_line("No open pull requests found.")?;
+        }
+        for warn in &list.warnings {
+            write_stdout_line(&format!("Warning: {warn}"))?;
+        }
+        return Ok(());
+    }
+
+    let dir = resolve_cwd(args.cwd.as_deref())?;
+    let repo = vcs::detect_repo(&dir)?;
+    let store = (!args.no_persist).then(Store::new).transpose()?;
+    let root = repo.root.to_string_lossy();
+    let scope = args.target.as_ref().map(|_| DiffScope::PullRequest);
+    let mut state = match &store {
+        Some(store) => {
+            store.load_or_create(&root, repo.vcs, Some(vcs::checkout_branch(&repo)?), scope)?
+        }
+        None => Store::fresh(&root, repo.vcs, scope.unwrap_or_default(), None),
+    };
+
+    let open_pr_picker = if let Some(raw) = args.target.as_deref() {
+        let target: PullRequestTarget = raw.parse()?;
+        let mut pr_scope = resolve_pr_scope(&repo, &target)?;
+        if let Some(prev) = &state.pr_scope
+            && prev.number == pr_scope.number
+        {
+            pr_scope.last_reviewed_head_sha = prev.last_reviewed_head_sha.clone();
+            pr_scope.last_reviewed_base_sha = prev.last_reviewed_base_sha.clone();
+        }
+        state.scope = DiffScope::PullRequest;
+        state.pr_scope = Some(pr_scope);
+        if let Some(store) = &store {
+            store.save(&state)?;
+        }
+        false
+    } else {
+        true
+    };
+
+    let launch = LaunchOptions {
+        resume: false,
+        file: args.file,
+        symbol: args.symbol,
+        agent_block: args.agent_block,
+        scope,
+        open_pr_picker,
     };
     tui::run_tui(repo, store, state, launch)
 }
@@ -1131,8 +1269,19 @@ fn cmd_pick(args: PickArgs) -> Result<()> {
 }
 
 fn cmd_agent(cmd: AgentCommands) -> Result<()> {
+    match cmd {
+        AgentCommands::Reply(args) => return cmd_reply(args),
+        AgentCommands::Brief(args) => return cmd_brief(args),
+        AgentCommands::Note { command } => return notes::run(command),
+        AgentCommands::Propose(args) => return cmd_propose(args),
+        _ => {}
+    }
     let store = Store::new()?;
     match cmd {
+        AgentCommands::Reply(_)
+        | AgentCommands::Brief(_)
+        | AgentCommands::Note { .. }
+        | AgentCommands::Propose(_) => unreachable!(),
         AgentCommands::List {
             cwd,
             review,
@@ -1868,22 +2017,7 @@ fn run() -> Result<()> {
     match cli.command {
         None => cmd_view(ViewArgs::default()),
         Some(Commands::View(args)) => cmd_view(args),
-        Some(Commands::Action { block, action }) => {
-            write_stdout_line(&tui::actions::request(&block, action)?)?;
-            Ok(())
-        }
-        Some(Commands::Review { command }) => cmd_review(command),
-        Some(Commands::Pick(args)) => cmd_pick(args),
-        Some(Commands::Repos(args)) => cmd_repos(args),
-        Some(Commands::Agent { command }) => cmd_agent(command),
-        Some(Commands::Note { command }) => notes::run(command),
-        Some(Commands::Reply(args)) => cmd_reply(args),
-        Some(Commands::Brief(args)) => cmd_brief(args),
-        Some(Commands::Status(args)) => cmd_status(args),
-        Some(Commands::Install(args)) => cmd_install(args),
-        Some(Commands::Uninstall) => cmd_uninstall(),
-        Some(Commands::Skill { command }) => cmd_skill(command),
-        Some(Commands::RexBlock(args)) => rex_scope::rex_block::run_plugin_host(args.no_resume),
+        Some(Commands::Pr(args)) => cmd_pr(args),
         Some(Commands::Plan(args)) => tui::plan::run_plan_command(tui::plan::PlanLaunchOptions {
             file: args.file,
             title: args.title,
@@ -1892,10 +2026,24 @@ fn run() -> Result<()> {
             reply_to: args.reply_to,
             result: args.result,
         }),
-        Some(Commands::Propose(args)) => cmd_propose(args),
+        Some(Commands::Review { command }) => cmd_review(command),
+        Some(Commands::Status(args)) => cmd_status(args),
+        Some(Commands::Agent { command }) => cmd_agent(command),
         Some(Commands::Config { command }) => cmd_config(command),
         Some(Commands::Doctor { json }) => cmd_doctor(json),
-        Some(Commands::Inbox { cwd, json }) => cmd_inbox(cwd, json),
+        Some(Commands::Install(args)) => cmd_install(args),
+        Some(Commands::Uninstall) => cmd_uninstall(),
+        Some(Commands::Skill { command }) => cmd_skill(command),
+        Some(Commands::Internal { command }) => match command {
+            InternalCommands::Action { block, action } => {
+                write_stdout_line(&tui::actions::request(&block, action)?)?;
+                Ok(())
+            }
+            InternalCommands::Pick(args) => cmd_pick(args),
+            InternalCommands::Repos(args) => cmd_repos(args),
+            InternalCommands::RexBlock(args) => rex_scope::rex_block::run_plugin_host(args.no_resume),
+            InternalCommands::Inbox { cwd, json } => cmd_inbox(cwd, json),
+        },
     }
 }
 
@@ -1927,9 +2075,16 @@ mod tests {
             "Rollout"
         ])
         .is_ok());
-        assert!(Cli::try_parse_from(["rex-scope", "propose", "--review", "rev_1", "--file", "p.json"]).is_ok());
-        assert!(Cli::try_parse_from(["rex-scope", "propose", "list", "--review", "rev_1", "--json"]).is_ok());
-        assert!(Cli::try_parse_from(["rex-scope", "propose", "clear", "--review", "rev_1"]).is_ok());
+        assert!(Cli::try_parse_from(["rex-scope", "agent", "propose", "--review", "rev_1", "--file", "p.json"]).is_ok());
+        assert!(Cli::try_parse_from(["rex-scope", "agent", "propose", "list", "--review", "rev_1", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["rex-scope", "agent", "propose", "clear", "--review", "rev_1"]).is_ok());
+        assert!(Cli::try_parse_from(["rex-scope", "pr"]).is_ok());
+        assert!(Cli::try_parse_from(["rex-scope", "pr", "42"]).is_ok());
+        assert!(Cli::try_parse_from(["rex-scope", "pr", "#42"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["rex-scope", "pr", "https://github.com/o/r/pull/42"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["rex-scope", "pr", "list", "--json"]).is_ok());
     }
 
     #[test]
@@ -1953,8 +2108,13 @@ mod tests {
         .unwrap();
         assert!(matches!(view.command, Some(Commands::View(_))));
 
-        let pick = Cli::try_parse_from(["rex-scope", "pick", "--cwd", "/tmp", "--json"]).unwrap();
-        assert!(matches!(pick.command, Some(Commands::Pick(_))));
+        let pick = Cli::try_parse_from(["rex-scope", "internal", "pick", "--cwd", "/tmp", "--json"]).unwrap();
+        assert!(matches!(
+            pick.command,
+            Some(Commands::Internal {
+                command: InternalCommands::Pick(_)
+            })
+        ));
 
         let agent_flush = Cli::try_parse_from([
             "rex-scope",
@@ -1974,6 +2134,7 @@ mod tests {
 
         let reply = Cli::try_parse_from([
             "rex-scope",
+            "agent",
             "reply",
             "T1",
             "--status",
@@ -1982,12 +2143,18 @@ mod tests {
             "Fixed it",
         ])
         .unwrap();
-        assert!(matches!(reply.command, Some(Commands::Reply(_))));
+        assert!(matches!(
+            reply.command,
+            Some(Commands::Agent {
+                command: AgentCommands::Reply(_)
+            })
+        ));
 
         // Agent must not be able to pass `--status resolved`
         assert!(
             Cli::try_parse_from([
                 "rex-scope",
+                "agent",
                 "reply",
                 "T1",
                 "--status",
@@ -2000,6 +2167,7 @@ mod tests {
 
         let brief = Cli::try_parse_from([
             "rex-scope",
+            "agent",
             "brief",
             "--summary",
             "Refactored auth",
@@ -2017,7 +2185,9 @@ mod tests {
         .unwrap();
         assert!(matches!(
             brief.command,
-            Some(Commands::Brief(ref b)) if b.focus.len() == 1 && b.low.len() == 1
+            Some(Commands::Agent {
+                command: AgentCommands::Brief(ref b)
+            }) if b.focus.len() == 1 && b.low.len() == 1
         ));
 
         let install = Cli::try_parse_from([
@@ -2055,6 +2225,7 @@ mod tests {
 
         let open_hyphen = Cli::try_parse_from([
             "rex-scope",
+            "internal",
             "action",
             "--block",
             "block:1",
@@ -2067,9 +2238,11 @@ mod tests {
         .unwrap();
         assert!(matches!(
             open_hyphen.command,
-            Some(Commands::Action {
-                ref block,
-                action: rex_scope::tui::actions::Action::Open { ref file, ref symbol },
+            Some(Commands::Internal {
+                command: InternalCommands::Action {
+                    ref block,
+                    action: rex_scope::tui::actions::Action::Open { ref file, ref symbol },
+                }
             }) if block == "block:1" && file == "-weird.rs" && symbol.as_deref() == Some("-heading")
         ));
 
@@ -2115,17 +2288,29 @@ mod tests {
             doctor.command,
             Some(Commands::Doctor { json: true })
         ));
-        let inbox = Cli::try_parse_from(["rex-scope", "inbox", "--json"]).unwrap();
+        let inbox = Cli::try_parse_from(["rex-scope", "internal", "inbox", "--json"]).unwrap();
         assert!(matches!(
             inbox.command,
-            Some(Commands::Inbox { json: true, .. })
+            Some(Commands::Internal {
+                command: InternalCommands::Inbox { json: true, .. }
+            })
         ));
 
-        let rex_block = Cli::try_parse_from(["rex-scope", "rex-block", "--no-resume"]).unwrap();
+        let rex_block = Cli::try_parse_from(["rex-scope", "internal", "rex-block", "--no-resume"]).unwrap();
         assert!(matches!(
             rex_block.command,
-            Some(Commands::RexBlock(ref rb)) if rb.no_resume
+            Some(Commands::Internal {
+                command: InternalCommands::RexBlock(ref rb)
+            }) if rb.no_resume
         ));
+
+        // Legacy top-level plumbing & agent commands are removed.
+        for removed in ["action", "pick", "repos", "rex-block", "inbox", "reply", "brief", "note", "propose"] {
+            assert!(
+                Cli::try_parse_from(["rex-scope", removed]).is_err(),
+                "{removed} should not be a top-level command"
+            );
+        }
 
         let cfg_path = Cli::try_parse_from(["rex-scope", "config", "path"]).unwrap();
         assert!(matches!(

@@ -30,7 +30,7 @@ for name, command in pairs({
   assert(result.status == "done" and result.block_id == "block:focused")
   assert(#calls == count + 1)
   assert(table.concat(calls[#calls], "|") ==
-    "/custom path/scope|action|--block|block:focused|" .. command)
+    "/custom path/scope|internal|action|--block|block:focused|" .. command)
 end
 
 rex.exec = function() return { ok = false, stderr = "Error: busy\n" } end
@@ -115,7 +115,7 @@ expect("block:outer", nil, toggle("/work/outer/src", { server = "remote" }))
 picked = { { kind = "symbol", file = "src/a.rs", symbol = "run", title = "run" } }
 cwd, closed, opened = "/work/outer", nil, nil
 actions.rex_scope_quick_open.run({ block_id = "block:shell" }, {})
-assert(calls[#calls] == "rex-scope|action|--block|block:outer|open|--file|src/a.rs|--symbol|run", calls[#calls])
+assert(calls[#calls] == "rex-scope|internal|action|--block|block:outer|open|--file|src/a.rs|--symbol|run", calls[#calls])
 assert(focused == "block:outer" and not closed and not opened)
 
 -- Closing a focused review does not invoke rex-scope repos or the repo picker.
@@ -262,14 +262,14 @@ rex = {
 dofile("lua/rex_scope.lua").setup({ binary = "/bin/rex-scope" })
 assert(#ext_plugins == 2)
 assert(ext_plugins[1].name == "app.messense.rex-scope")
-assert(shell_words(ext_plugins[1].command) == "/bin/rex-scope|rex-block")
+assert(shell_words(ext_plugins[1].command) == "/bin/rex-scope|internal|rex-block")
 assert(ext_plugins[2].name == "rex_scope_inbox")
 assert(ext_plugins[2].module == "rex_scope_inbox")
 
 ext_actions = {}
 dofile("lua/rex_scope.lua").setup({ binary = "/bin/rex-scope", resume = false })
 assert(#ext_plugins == 4)
-assert(shell_words(ext_plugins[3].command) == "/bin/rex-scope|rex-block|--no-resume")
+assert(shell_words(ext_plugins[3].command) == "/bin/rex-scope|internal|rex-block|--no-resume")
 
 -- Spawns external block flavor when advertised.
 ext_actions.rex_scope_toggle.run({ block_id = "block:agent" }, {})
@@ -304,7 +304,7 @@ local before_shell_rpc = #ext_rpc_calls
 ext_actions.rex_scope_open_threads.run({ block_id = "block:shell-1" })
 assert(#ext_rpc_calls == before_shell_rpc)
 assert(#ext_exec_calls == before_shell_exec + 1)
-assert(ext_exec_calls[#ext_exec_calls] == "/bin/rex-scope|action|--block|block:shell-1|threads")
+assert(ext_exec_calls[#ext_exec_calls] == "/bin/rex-scope|internal|action|--block|block:shell-1|threads")
 
 -- Fallback to terminal shell block and local rex-scope action when block_creator.list is unavailable.
 ext_creators_enabled = false
@@ -316,7 +316,7 @@ assert(not pcall(ext_actions.rex_scope_open_threads.run, { block_id = "block:rem
 local before_exec = #ext_exec_calls
 ext_actions.rex_scope_open_threads.run({ block_id = "block:local" })
 assert(#ext_exec_calls == before_exec + 1)
-assert(ext_exec_calls[#ext_exec_calls] == "/bin/rex-scope|action|--block|block:local|threads")
+assert(ext_exec_calls[#ext_exec_calls] == "/bin/rex-scope|internal|action|--block|block:local|threads")
 
 -- Review Inbox block registration, row building, and selection navigation.
 local inbox_registered = nil

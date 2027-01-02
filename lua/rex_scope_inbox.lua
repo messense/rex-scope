@@ -118,7 +118,7 @@ end
 
 local function read_inbox(self)
   local cache = self.cache
-  local cmd = { binary_path(), "inbox", "--json" }
+  local cmd = { binary_path(), "internal", "inbox", "--json" }
   if type(self.options) == "table" and type(self.options.cwd) == "string" and self.options.cwd ~= "" then
     cmd[#cmd + 1] = "--cwd"
     cmd[#cmd + 1] = self.options.cwd
@@ -133,7 +133,7 @@ local function read_inbox(self)
       cache.problem = "could not decode inbox output"
     end
   else
-    cache.problem = why or (ran and ran.stderr) or "rex-scope inbox failed"
+    cache.problem = why or (ran and ran.stderr) or "rex-scope internal inbox failed"
   end
   cache.rows = build_rows(cache.data or {}, style_helpers())
   if not cache.at or cache.at < 1 or cache.at > #cache.rows then

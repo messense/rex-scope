@@ -348,7 +348,7 @@ pub trait Forge {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PrSummary {
     pub number: u64,
     pub title: String,
@@ -360,7 +360,7 @@ pub struct PrSummary {
     pub url: String,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct GroupedPrList {
     pub current_branch: Option<PrSummary>,
     pub review_requested: Vec<PrSummary>,

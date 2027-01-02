@@ -1665,6 +1665,7 @@ pub fn pane_matches_pasted_prompt(
         return false;
     };
     if (!review_id.is_empty() && input.contains(review_id))
+        || input.contains("rex-scope agent reply")
         || input.contains("rex-scope reply")
         || input.contains("Sandbox fallback")
         || input.contains("## Read-only threads")

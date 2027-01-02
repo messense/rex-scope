@@ -750,7 +750,7 @@ impl App {
                     }
                 } else {
                     self.show_status(
-                        "No agent brief attached yet (`rex-scope brief --summary ...`).".into(),
+                        "No agent brief attached yet (`rex-scope agent brief --summary ...`).".into(),
                     );
                 }
             }
