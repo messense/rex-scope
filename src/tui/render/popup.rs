@@ -96,7 +96,8 @@ impl Popup {
         }
         let inner = self.block.inner(modal);
         let budget = usize::from(modal.width.saturating_sub(4));
-        let title = truncate_ellipsis(title, budget);
+        let title_budget = if self.roomy { usize::from(inner.width) } else { budget };
+        let title = truncate_ellipsis(title, title_budget);
         let hint = truncate_ellipsis(hint, budget);
         let dim = Style::default().fg(t.text_dim);
         let rule = Style::default().fg(t.border_inactive);

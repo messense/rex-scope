@@ -2771,13 +2771,37 @@ fn hunk_name(app: &App, hunk: &crate::model::DiffHunk, text: &str) -> String {
     for line in hunk.lines.iter().take_while(|l| l.kind == DiffLineKind::Context) {
         at = line.new_line.map_or(at, |n| n + 1);
     }
+    let has_add = hunk.lines.iter().any(|l| l.kind == DiffLineKind::Add);
     let shown = (app.view_mode != ViewMode::FullFileDiff).then(|| app.active_symbol()).flatten();
     shown
         .or_else(|| {
-            let symbols = app.active_file()?.symbols.iter();
+            let symbols = &app.active_file()?.symbols;
+            if !has_add {
+                if let Some(removed) = hunk.lines.iter()
+                    .filter(|l| l.kind == DiffLineKind::Delete)
+                    .filter_map(|l| l.old_line)
+                    .find_map(|old_at| {
+                        symbols.iter()
+                            .filter(|s| s.change == SymbolChange::Removed && s.kind != LOOSE_KIND)
+                            .filter(|s| (s.start_line..=s.end_line).contains(&old_at))
+                            .min_by_key(|s| s.end_line - s.start_line)
+                    }) {
+                    return Some(removed);
+                }
+                if hunk.new_count == 0 {
+                    return None;
+                }
+            }
             symbols
+                .iter()
                 .filter(|s| s.change != SymbolChange::Removed && s.kind != LOOSE_KIND)
-                .filter(|s| (s.start_line..=s.end_line).contains(&at))
+                .filter(|s| {
+                    if has_add {
+                        (s.start_line..=s.end_line).contains(&at)
+                    } else {
+                        s.start_line < at && at <= s.end_line
+                    }
+                })
                 .min_by_key(|s| s.end_line - s.start_line)
         })
         .filter(|s| s.kind != LOOSE_KIND)
@@ -3433,15 +3457,22 @@ fn code_rows(
         let used = text.width();
         let indent = if skip + i > 0 { super::display::continuation_indent(width) } else { 0 };
         // Spaces that hang past the row would push the other side of a split over.
-        let mut over = (used + indent).saturating_sub(width);
+        let mut shown_w = used;
+        let mut over = (shown_w + indent).saturating_sub(width);
         while over > 0 && let Some(last) = row.last_mut() {
             match last.content.to_mut().pop() {
-                Some(space) => over = over.saturating_sub(space.width().unwrap_or(0)),
+                Some(space) => {
+                    let w = space.width().unwrap_or(0);
+                    shown_w = shown_w.saturating_sub(w);
+                    over = over.saturating_sub(w);
+                }
                 None => drop(row.pop()),
             }
         }
-        if indent > 0 {row.insert(0,Span::styled(" ".repeat(indent),fill));}
-        let padding = width.saturating_sub(used+indent);
+        if indent > 0 {
+            row.insert(0, Span::styled(" ".repeat(indent), fill));
+        }
+        let padding = width.saturating_sub(shown_w + indent);
         if padding > 0 {
             row.push(Span::styled(" ".repeat(padding), fill));
         }
@@ -7368,6 +7399,26 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_finish_summary_stops_above_the_buttons() {
+        let (_tmp, mut app) = sample_app(40);
+        app.linked_agent_label = Some("Antigravity · session".into());
+        app.state.threads[0].status = ThreadStatus::Resolved;
+        let mut second = app.state.threads[0].clone();
+        second.id = ThreadId::from_index(2);
+        app.state.threads.push(second);
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+
+        for height in [16, 22] {
+            let screen = render_to_string(&app, 40, height);
+            let buttons = screen.lines().find(|row| row.contains("Enter  Close review")).unwrap();
+            assert_eq!(buttons.trim(), "Enter  Close review    y copy summary", "{screen}");
+            if height == 22 {
+                assert!(screen.lines().take_while(|row| *row != buttons).any(|row| row.contains("yourself to be sure.")), "{screen}");
+            }
+        }
+    }
+
+    #[test]
     fn hunks_are_named_after_the_symbol_they_change() {
         let (_tmp, mut app) = sample_app(120);
         app.state.brief = None;
@@ -10939,7 +10990,8 @@ EOF\n",
         let _ = render_to_string(&app, 100, 30);
         let y_collapsed = app.hit_map.borrow().overlay_modal_area.unwrap().y;
         assert_eq!(y_collapsed, 30 / 6);
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert!(!app.batch.expanded.is_empty());
         let _ = render_to_string(&app, 100, 30);
         let y_expanded = app.hit_map.borrow().overlay_modal_area.unwrap().y;
         assert_eq!(y_expanded, y_collapsed);
@@ -12575,5 +12627,168 @@ EOF\n",
         assert_eq!(app.focus, Focus::Main);
         app.handle_key(key(KeyCode::Left));
         assert_eq!(app.focus, Focus::Main);
+    }
+
+    #[test]
+    fn finish_modifiers_fall_through_and_empty_progress_does_not_open_finish() {
+        let (_tmp, mut app) = sample_app_with_source_file(120);
+        app.overlay = Overlay::Finish;
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Overlay::QuickSearch(_)));
+
+        app.overlay = Overlay::Finish;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert!(!app.should_quit);
+        assert_eq!(app.overlay, Overlay::None);
+
+        // Marking a muted-only review (total == 0) must not open Finish.
+        for file in &mut app.diffs {
+            file.muted = true;
+        }
+        app.progress.take();
+        assert_eq!(app.review_progress(), (0, 0, 100));
+        app.after_mark(true);
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn action_open_closes_markdown_preview_and_preserves_missing_file_error() {
+        let (tmp, mut app) = sample_app_with_source_file(120);
+        std::fs::write(tmp.path().join("README.md"), "# Hello\n").unwrap();
+        app.open_repo_file("README.md", None);
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.preview.is_some());
+        app.batch.picking = true;
+
+        app.apply_action(crate::tui::actions::Action::Open {
+            file: "src/auth.rs".into(),
+            symbol: Some("verify_token".into()),
+        })
+        .unwrap();
+        assert!(app.preview.is_none());
+        assert!(!app.batch.picking);
+        assert_eq!(app.active_file().map(|f| f.path.as_str()), Some("src/auth.rs"));
+        assert_eq!(app.view_mode, ViewMode::SymbolDiff);
+        assert_eq!(app.active_symbol().map(|s| s.id.as_str()), Some("verify_token"));
+
+        // Missing file must not jump to a symbol in the previous file or overwrite the error.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.handle_paste("unfinished".into());
+        app.apply_action(crate::tui::actions::Action::Open {
+            file: "does/not/exist.rs".into(),
+            symbol: Some("verify_token".into()),
+        })
+        .unwrap();
+        assert!(
+            app.status_message.as_deref().is_some_and(|m| !m.contains("Kept your unfinished")),
+            "expected open error to remain visible, got: {:?}",
+            app.status_message
+        );
+        assert!(app.recoverable.is_some());
+    }
+
+    #[test]
+    fn header_layout_pill_and_progress_bar_stay_consistent_at_breakpoints() {
+        let (_tmp, mut app) = sample_app_with_source_file(100);
+        app.toggle_rail();
+        app.view_mode = ViewMode::FullFileDiff;
+        app.diff_layout = DiffLayout::Split;
+        assert_eq!(app.effective_diff_layout(100), DiffLayout::Split);
+        let screen = render_to_string(&app, 100, 26);
+        let tab_line = screen.lines().nth(1).unwrap();
+        assert!(tab_line.contains("split"), "expected split pill at width 100:\n{tab_line}");
+        assert!(tab_line.contains("Symbol diff"), "expected wide tabs at width 100:\n{tab_line}");
+
+        // Tight header must drop the whole progress bar instead of leaving only unfilled dashes.
+        let sym = app.diffs[0].symbols[0].clone();
+        let mut second = sym.clone();
+        second.id = "second_sym".into();
+        second.name = "second_sym".into();
+        app.diffs[0].symbols.push(second);
+        let key = crate::tui::review_key(&app.diffs[0].path, Some(&sym.id));
+        app.state.reviewed_hashes.insert(key, sym.span_hash);
+        app.progress.take();
+        assert_eq!(app.review_progress(), (1, 2, 50));
+
+        app.linked_agent_label = Some("Claude Code · session".into());
+        app.state.threads.push(ReviewThread {
+            id: ThreadId::from_index(1),
+            created_at: 1,
+            round: 1,
+            status: ThreadStatus::NeedsHuman,
+            intent: ThreadIntent::Fix,
+            anchor: ThreadAnchor {
+                file: "src/auth.rs".into(),
+                kind: crate::model::AnchorKind::Lines,
+                start_line: 10,
+                end_line: 10,
+                symbol_path: None,
+                hunk_hash: String::new(),
+                snippet: String::new(),
+                file_sha: None,
+            },
+            body: "check".into(),
+            suggestion: None,
+            review_note: None,
+            replies: Vec::new(),
+            auto_submit: false,
+            drift: None,
+        });
+        let tight = render_to_string(&app, 42, 26);
+        let state_line = tight.lines().next().unwrap();
+        assert!(state_line.contains("1 of 2"), "expected numeric progress:\n{state_line}");
+        assert!(
+            !(state_line.contains('─') && !state_line.contains('━')),
+            "progress bar left partial dashes:\n{state_line}"
+        );
+    }
+
+    #[test]
+    fn pure_deletion_hunk_names_removed_symbol_and_reconcile_clears_gone_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run = |args: &[&str]| {
+            assert!(
+                git_cmd(root)
+                    .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        run(&["init", "-b", "main"]);
+        let keep = "fn keep() {\n    0;\n}\n\n";
+        let next = "fn next_fn() {\n    2;\n}\n";
+        std::fs::write(root.join("lib.rs"), format!("{keep}/// Docs.\nfn gone() {{\n    1;\n}}\n\n{next}")).unwrap();
+        run(&["add", "lib.rs"]);
+        run(&["commit", "-m", "init"]);
+        std::fs::write(root.join("lib.rs"), format!("{keep}{next}")).unwrap();
+
+        let repo = crate::vcs::detect_repo(root).unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let store = Store::with_root(state_dir.path().to_path_buf());
+        let state = store
+            .load_or_create(
+                repo.root.to_str().unwrap(),
+                repo.vcs,
+                Some("main".into()),
+                Some(DiffScope::Uncommitted),
+            )
+            .unwrap();
+        let mut app = crate::tui::prepare_app(repo, Some(store), state, LaunchOptions::default()).unwrap();
+        app.view_mode = ViewMode::FullFileDiff;
+        let screen = render_to_string(&app, 120, 26);
+        assert!(
+            screen.contains("fn gone ─") && !screen.contains("fn next_fn ─"),
+            "expected deletion hunk named after removed fn gone:\n{screen}"
+        );
+
+        app.state.rex.agent_block_id = Some("block:old".into());
+        app.linked_agent_gone = true;
+        let mut disk = app.state.clone();
+        disk.rex.agent_block_id = Some("block:new".into());
+        app.reconcile_batch(&disk);
+        assert!(!app.linked_agent_gone);
     }
 }

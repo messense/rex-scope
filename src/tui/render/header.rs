@@ -79,7 +79,8 @@ fn turn(app: &App, wide: bool) -> Turn {
 }
 
 /// A bar that is empty only before the first mark and full only after the last one.
-fn progress(app: &App, width: u16) -> Vec<Span<'static>> {
+/// Returned in drop order: optional round label, whole bar, then numeric count.
+fn progress(app: &App, width: u16) -> Vec<Vec<Span<'static>>> {
     let t = &app.theme;
     let (reviewed, total, _) = app.review_progress();
     if total == 0 {
@@ -92,21 +93,21 @@ fn progress(app: &App, width: u16) -> Vec<Span<'static>> {
         n => n,
     };
     let dim = Style::default().fg(t.text_dim);
-    let mut spans = Vec::new();
+    let mut parts = Vec::new();
     if app.state.round > 1 && width >= TABS_WIDTH {
-        spans.push(Span::styled(format!("round {}   ", app.state.round), dim));
+        parts.push(vec![Span::styled(format!("round {}   ", app.state.round), dim)]);
     }
-    spans.extend([
+    parts.push(vec![
         Span::styled("━".repeat(filled), Style::default().fg(t.added_fg)),
         Span::styled("─".repeat(size - filled), Style::default().fg(t.border_inactive)),
-        Span::styled(format!("  {reviewed} of {total}"), Style::default().fg(t.text)),
     ]);
-    spans
+    parts.push(vec![Span::styled(format!("  {reviewed} of {total}"), Style::default().fg(t.text))]);
+    parts
 }
 
 type Part = (String, Style, Option<ClickTarget>);
 
-fn tabs(app: &App, area: Rect, rail: bool) -> Vec<Part> {
+fn tabs(app: &App, frame_width: u16, rail: bool) -> Vec<Part> {
     let t = &app.theme;
     let style = |active: bool| {
         if active {
@@ -121,7 +122,7 @@ fn tabs(app: &App, area: Rect, rail: bool) -> Vec<Part> {
         parts.push((label, style(false), Some(ClickTarget::ToggleRail)));
     }
     let symbols = app.active_file_has_symbols();
-    let short = area.width < TABS_WIDTH;
+    let short = frame_width < TABS_WIDTH;
     for mode in [ViewMode::SymbolTree, ViewMode::SymbolDiff, ViewMode::FullFileDiff] {
         if (!symbols && mode != ViewMode::FullFileDiff) || (short && mode == ViewMode::SymbolDiff) {
             continue;
@@ -136,7 +137,7 @@ fn tabs(app: &App, area: Rect, rail: bool) -> Vec<Part> {
 }
 
 /// Least important first, because the row drops them in this order when it is narrow.
-fn tools(app: &App, area: Rect) -> Vec<Part> {
+fn tools(app: &App, frame_width: u16) -> Vec<Part> {
     let t = &app.theme;
     let dim = Style::default().fg(t.text_dim);
     let mut parts = Vec::new();
@@ -152,7 +153,7 @@ fn tools(app: &App, area: Rect) -> Vec<Part> {
         parts.push(("← back".into(), dim, Some(ClickTarget::JumpBack)));
     }
     if app.view_mode != ViewMode::SymbolTree && app.active_binary_image_meta().is_none() {
-        let label = match app.effective_diff_layout(area.width) {
+        let label = match app.effective_diff_layout(frame_width) {
             DiffLayout::Split => "split",
             DiffLayout::Unified => "unified",
         };
@@ -193,20 +194,22 @@ pub(super) fn height(area: Rect) -> u16 {
 pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
     let t = &app.theme;
     let pad = if area.width >= 50 { 2 } else { 1 };
-    let row = |y: u16| Rect::new(area.x + pad, area.y + y, area.width - 2 * pad, 1);
+    let row = |y: u16| Rect::new(area.x + pad, area.y + y, area.width.saturating_sub(2 * pad), 1);
     let rail = app.is_rail_visible(frame_width);
 
     let state = row(0);
-    let mut done = progress(app, area.width);
+    let mut done = progress(app, frame_width);
     if area.height > 1 {
-        let turn = turn(app, area.width >= TABS_WIDTH);
+        let turn = turn(app, frame_width >= TABS_WIDTH);
         let style = Style::default().fg(turn.color);
         let left = Line::from(vec![
             Span::styled(format!("{} ", turn.icon), style),
             Span::styled(turn.who, style.add_modifier(Modifier::BOLD)),
             Span::styled(turn.what, Style::default().fg(t.text)),
         ]);
-        let size = |spans: &[Span<'_>]| spans.iter().map(Span::width).sum::<usize>();
+        let size = |parts: &[Vec<Span<'_>>]| {
+            parts.iter().flatten().map(Span::width).sum::<usize>()
+        };
         while !done.is_empty() && left.width() + 2 + size(&done) > usize::from(state.width) {
             done.remove(0);
         }
@@ -215,12 +218,13 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u1
             app.hit_map.borrow_mut().push(rect, target);
         }
         frame.render_widget(left, state);
-        frame.render_widget(Line::from(done).right_aligned(), state);
+        let spans: Vec<Span<'static>> = done.into_iter().flatten().collect();
+        frame.render_widget(Line::from(spans).right_aligned(), state);
     }
 
     let tab_row = row(u16::from(area.height > 1));
-    let tabs = tabs(app, tab_row, rail);
-    let mut tools = tools(app, tab_row);
+    let tabs = tabs(app, frame_width, rail);
+    let mut tools = tools(app, frame_width);
     if area.height == 1 && app.pending_send_count() > 0 {
         let label = plural(app.pending_send_count(), "draft");
         let style = Style::default().fg(t.you_fg);

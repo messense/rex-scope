@@ -1598,6 +1598,34 @@ mod tests {
                     && i.placement.as_str() == "tab_viewer"
         ));
 
+        let open_hyphen = Cli::try_parse_from([
+            "rex-scope",
+            "action",
+            "--block",
+            "block:1",
+            "open",
+            "--file",
+            "-weird.rs",
+            "--symbol",
+            "-heading",
+        ])
+        .unwrap();
+        assert!(matches!(
+            open_hyphen.command,
+            Some(Commands::Action {
+                ref block,
+                action: rex_scope::tui::actions::Action::Open { ref file, ref symbol },
+            }) if block == "block:1" && file == "-weird.rs" && symbol.as_deref() == Some("-heading")
+        ));
+
+        let turn = Cli::try_parse_from(["rex-scope", "agent", "turn", "--review", "rev_1"]).unwrap();
+        assert!(matches!(
+            turn.command,
+            Some(Commands::Agent {
+                command: AgentCommands::Turn { review: Some(ref id), .. }
+            }) if id == "rev_1"
+        ));
+
         let ann_focus = parse_brief_annotation(
             "src/auth.rs:verify:Security critical",
             ReviewSalience::Focus,

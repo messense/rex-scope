@@ -172,6 +172,10 @@ fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<S
                 || (replaced && s.start_line == next_new)
         })
     };
+    // Parsed names can contain punctuation too. Keep their IDs and skip any they already use.
+    let mut loose_ids = (1..)
+        .map(|n| if n == 1 { "(lines)".to_owned() } else { format!("(lines)#{n}") })
+        .filter(|id| !symbols.iter().any(|s| s.id == *id));
     let mut loose = Vec::new();
     for hunk in hunks {
         let (mut added, mut deleted) = (Vec::new(), Vec::new());
@@ -201,7 +205,11 @@ fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<S
             (false, false) => SymbolChange::Changed,
         };
         let shown = if added.is_empty() { &deleted } else { &added };
-        let Some((_, name)) = shown.iter().find(|(_, text)| !text.is_empty()) else {
+        let Some((_, name)) = shown
+            .iter()
+            .chain(deleted.iter())
+            .find(|(_, text)| !text.is_empty())
+        else {
             continue;
         };
         let mut hasher = Sha256::new();
@@ -209,13 +217,9 @@ fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<S
             hasher.update(text.as_bytes());
             hasher.update(b"\n");
         }
-        let id = match loose.len() {
-            0 => LOOSE_KIND.to_string(),
-            n => format!("{LOOSE_KIND}#{}", n + 1),
-        };
         let signature: String = name.chars().take(120).collect();
         let node = SymbolNode {
-            id,
+            id: loose_ids.next().unwrap(),
             kind: LOOSE_KIND.into(),
             name: signature.clone(),
             signature,
@@ -1220,6 +1224,61 @@ mod tests {
                 ("changed", 9, 11, 1, 1),
             ]
         );
+    }
+
+    #[test]
+    fn loose_changes_do_not_collide_with_lines_symbol_and_keep_blank_replacements() {
+        let patch = concat!(
+            "diff --git a/a.rs b/a.rs\n",
+            "--- a/a.rs\n",
+            "+++ b/a.rs\n",
+            "@@ -1,4 +1,4 @@\n",
+            "-use std::fs;\n",
+            "+\n",
+            " \n",
+            "-pub fn lines() -> usize { 1 }\n",
+            "+pub fn lines() -> usize { 2 }\n",
+        );
+        let hunks = crate::vcs::parse_unified_diff(patch).remove(0).hunks;
+        let src = "\n\npub fn lines() -> usize { 2 }\n";
+        let symbols = extract_symbols("a.rs", src, &hunks);
+        let loose = symbols.iter().find(|s| s.kind == LOOSE_KIND).unwrap();
+        let func = symbols.iter().find(|s| s.kind == "fn").unwrap();
+        assert_ne!(loose.id, func.id);
+        assert_eq!(loose.name, "use std::fs;");
+        assert_eq!((loose.added, loose.deleted), (1, 1));
+    }
+
+    #[test]
+    fn loose_changes_skip_ids_used_by_markdown_headings() {
+        let patch = concat!(
+            "diff --git a/README.md b/README.md\n",
+            "--- a/README.md\n",
+            "+++ b/README.md\n",
+            "@@ -1,5 +1,5 @@\n",
+            "-old preface\n",
+            "+new preface\n",
+            " # (lines)\n",
+            "-old body\n",
+            "+new body\n",
+            " # (lines)#2\n",
+            " tail\n",
+        );
+        let hunks = crate::vcs::parse_unified_diff(patch).remove(0).hunks;
+        let src = "new preface\n# (lines)\nnew body\n# (lines)#2\ntail\n";
+        let symbols = extract_symbols("README.md", src, &hunks);
+        let headings: Vec<_> = symbols.iter().filter(|s| s.kind == "h1").map(|s| s.id.as_str()).collect();
+        assert_eq!(headings, ["(lines)", "(lines)#2"]);
+        let loose = symbols.iter().find(|s| s.kind == LOOSE_KIND).unwrap();
+        assert!(!headings.contains(&loose.id.as_str()));
+    }
+
+    #[test]
+    fn rust_const_static_and_macro_are_extracted_as_symbols() {
+        let src = "const LIMIT: usize = 10;\nstatic NAME: &str = \"x\";\nmacro_rules! greet { () => {}; }\n";
+        let symbols = extract_symbols("a.rs", src, &[]);
+        let items: Vec<_> = symbols.iter().map(|s| (s.kind.as_str(), s.name.as_str())).collect();
+        assert_eq!(items, [("const", "LIMIT"), ("static", "NAME"), ("macro", "greet")]);
     }
 
     #[test]

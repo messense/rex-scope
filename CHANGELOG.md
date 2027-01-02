@@ -13,11 +13,11 @@
 - Show the keys for the current row with `?`, and all shortcuts with a second `?`.
 - Wrap code between words, and up to a width of 100 columns by default.
 - Follow Rex when it switches between light and dark.
-- Reopen the review at the same line after Rex restarts, with the comment you were writing. Run `rex-scope install` again to let Rex do this, or pass `resume = false` to `setup` to turn it off.
+- Reopen the review at the same line after Rex restarts, with the comment you were writing. Pass `resume = false` to `setup` to turn it off.
 - Close only the focused review or the one for the current checkout with Toggle, so reviews of other repositories stay open.
-- Go to the file or symbol picked in Rex Quick Open without restarting the open review.
+- Go to the file or symbol picked in Rex Quick Open without restarting the open review on macOS and Linux (Windows restarts the review).
 - Tell Rex when the agent replied or needs a decision, instead of showing the review as working until every thread is resolved.
-- Start the Last Turn scope when the linked agent starts working, so it no longer merges turns since the last send.
+- Start the Last Turn scope when the linked agent starts working, so it no longer merges turns since the last send. Run `rex-scope install` again to update the Rex plugin and watcher for resume, Toggle, Quick Open, and Last Turn.
 - Remove the `[c:Comment] [x:Explain]` buttons on the selected line. Click the line number to comment, or right-click for an explanation.
 
 ## 1.1.3

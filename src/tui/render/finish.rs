@@ -61,14 +61,19 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let replies = app.state.threads.iter().flat_map(|tr| &tr.replies);
     let replied = replies.filter(|r| r.author == ReplyAuthor::Agent).count();
-    let name_w = agent.width().max(3) + 2;
+    let width = usize::from(area.width);
+    let name_w = (agent.width().max(3) + 2).min(width.saturating_sub(11));
     let mut person = |icon: &str, name: &str, color, what: String| {
         let style = Style::default().fg(color);
+        let name = truncate_ellipsis(name, name_w.saturating_sub(2));
+        let padded = format!("{name}{}", " ".repeat(name_w.saturating_sub(name.width())));
+        let mut rows = wrap_display_text(&what, width.saturating_sub(icon.width() + 1 + name_w), width).into_iter();
         lines.push(Line::from(vec![
             Span::styled(format!("{icon} "), style),
-            Span::styled(format!("{name:<name_w$}"), style.add_modifier(Modifier::BOLD)),
-            Span::styled(what, Style::default().fg(t.text)),
+            Span::styled(padded, style.add_modifier(Modifier::BOLD)),
+            Span::styled(rows.next().unwrap_or_default(), Style::default().fg(t.text)),
         ]));
+        lines.extend(rows.map(|row| Line::styled(row, Style::default().fg(t.text))));
     };
     let asked = app.state.threads.len();
     let resolved = app.state.threads.iter().filter(|tr| tr.status == ThreadStatus::Resolved).count();
@@ -93,14 +98,22 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
             format!("{agent} reported it. Run it yourself to be sure."),
         ));
     }
+    let note_w = usize::from(area.width).saturating_sub(3).max(8);
     for (what, how) in notes {
-        lines.push(Line::from(vec![Span::styled("!  ", warn), Span::styled(what, warn)]));
-        lines.push(Line::styled(format!("   {how}"), dim));
+        for (i, part) in wrap_display_text(&what, note_w, note_w).into_iter().enumerate() {
+            let prefix = if i == 0 { "!  " } else { "   " };
+            lines.push(Line::from(vec![Span::styled(prefix, warn), Span::styled(part, warn)]));
+        }
+        for part in wrap_display_text(&how, note_w, note_w) {
+            lines.push(Line::styled(format!("   {part}"), dim));
+        }
         lines.push(Line::default());
     }
 
-    let y = area.y + (lines.len() as u16).min(area.height.saturating_sub(1));
-    frame.render_widget(Paragraph::new(lines), area);
+    let body_h = area.height.saturating_sub(1);
+    let body = Rect { height: body_h, ..area };
+    let y = area.y + lines.len().min(usize::from(body_h)) as u16;
+    frame.render_widget(Paragraph::new(lines), body);
     let row = Rect { y, height: 1, ..area }.intersection(area);
     let buttons = [
         (" Enter  Close review ", KeyCode::Enter, button_style(t, t.accent)),

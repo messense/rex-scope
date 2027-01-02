@@ -117,3 +117,62 @@ cwd, closed, opened = "/work/outer", nil, nil
 actions.rex_scope_quick_open.run({ block_id = "block:shell" }, {})
 assert(calls[#calls] == "rex-scope|action|--block|block:outer|open|--file|src/a.rs|--symbol|run", calls[#calls])
 assert(focused == "block:outer" and not closed and not opened)
+
+-- Closing a focused review does not invoke rex-scope repos or the repo picker.
+local before_calls = #calls
+local picker_called = false
+rex.ui.pick = function() picker_called = true; return nil end
+expect("block:inner", nil, toggle("/work/not-a-repo", { block_id = "block:inner" }))
+assert(#calls == before_calls and not picker_called)
+
+-- run_action tolerates ok = true with nil stdout.
+rex.exec = function() return { ok = true } end
+local res = actions.rex_scope_open_threads.run({ block_id = "block:focused" })
+assert(res.status == "")
+
+-- Process fallback recognizes rex-scope.exe when no OSC 7577 resume record exists.
+blocks[#blocks + 1] = { block_id = "block:win", label = "shell", flavor = "com.superlogical.terminal.shell" }
+local orig_block_call = rex.block.call
+rex.block.call = function(cap, method, args)
+  if method == "process" and args and args.block_id == "block:win" then
+    return { foreground = { name = "rex-scope.exe", cwd = "/work/win" } }
+  end
+  return orig_block_call(cap, method, args)
+end
+rex.exec = function(argv)
+  calls[#calls + 1] = shell_words(argv)
+  return { ok = true, stdout = "{}" }
+end
+expect("block:win", nil, toggle("/work/win"))
+
+-- Watch script seeds working state over trailing idle records and ignores blocked->working.
+local watch_calls, handlers = {}, {}
+rex = {
+  args = { agent_block = "block:agent", review_block = "block:review", review = "rev_1", cwd = "/work/outer" },
+  block = {
+    call = function(_, method)
+      if method == "program_status" then
+        return { records = { { state = "working" }, { state = "idle" } } }
+      end
+      return {}
+    end,
+  },
+  exec = function(argv)
+    watch_calls[#watch_calls + 1] = shell_words(argv)
+    return { ok = true, stdout = "" }
+  end,
+  on = function(name, fn) handlers[name] = fn end,
+  log = function() end,
+  stop = function() end,
+}
+dofile("scripts/rex-scope-watch.lua")
+local emit = handlers["terminal.program_status_changed"]
+emit({ block_id = "block:agent" }, { record = { state = "working" } })
+assert(#watch_calls == 0)
+emit({ block_id = "block:agent" }, { record = { state = "blocked" } })
+emit({ block_id = "block:agent" }, { record = { state = "working" } })
+assert(#watch_calls == 0)
+emit({ block_id = "block:agent" }, { record = { state = "idle" } })
+assert(#watch_calls == 2)
+emit({ block_id = "block:agent" }, { record = { state = "working" } })
+assert(#watch_calls == 3 and watch_calls[3] == "rex-scope|agent|turn|--review|rev_1|--cwd|/work/outer", watch_calls[3])

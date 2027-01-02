@@ -309,7 +309,7 @@ impl App {
         self.show_status("Markdown · m source · c comment · click link to open".into());
     }
 
-    fn close_markdown_preview(&mut self) {
+    pub(super) fn close_markdown_preview(&mut self) {
         if self.preview.take().is_some() {
             self.kitty.evict_all();
         }

@@ -296,6 +296,7 @@ impl App {
         let target_changed = self.state.rex.agent_block_id != disk.rex.agent_block_id;
         if target_changed {
             self.linked_agent_label = None;
+            self.linked_agent_gone = false;
             self.pending_paste_submit = None;
         }
         if !target_changed && same_threads(&disk.threads, &self.state.threads) {
@@ -396,8 +397,10 @@ impl App {
         if !flushing {
             if let Ok(snapshot) = vcs::capture_snapshot(&self.repo) {
                 self.record_round(snapshot, &ids);
-                // The agent's turn starts with this request.
-                self.state.turn = None;
+                // The agent's turn starts when this request is sent, not while queued mid-turn.
+                if !queue {
+                    self.state.turn = None;
+                }
             }
             self.state.round += 1;
         }

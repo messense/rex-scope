@@ -716,7 +716,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn executes_editor_with_spaces_args_exit_errors_and_fast_exit_detection() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -731,11 +731,14 @@ mod tests {
 
         // 1. Blocking editor with spaces in binary path + extra arg that modifies the file.
         let editor_path = bin_dir.join("vim");
+        // Execute the pre-existing shell. A child forked by another test can briefly inherit
+        // a writable descriptor for a freshly written executable and make exec fail with ETXTBSY.
+        symlink("/bin/sh", &editor_path).unwrap();
+        let script_path = tmp.path().join("editor script.sh");
         fs::write(
-            &editor_path,
+            &script_path,
             format!(
-                "#!/bin/sh\n\
-                 pwd > \"{}\"\n\
+                "pwd > \"{}\"\n\
                  printf '%s\\n' \"$@\" > \"{}\"\n\
                  sleep 0.05\n\
                  printf 'pub fn a() {{}}\npub fn b() {{}}\n' > \"$4\"\n",
@@ -744,12 +747,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut perms = fs::metadata(&editor_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&editor_path, perms).unwrap();
 
         let diff = sample_diff("src/mod.rs", FileStatus::Modified, false);
-        let editor_val = format!("\"{}\" -u NONE", editor_path.display());
+        let editor_val = format!("\"{}\" \"{}\" -u NONE", editor_path.display(), script_path.display());
         let req = prepare_editor_launch(
             &repo,
             &diff,
@@ -762,7 +762,7 @@ mod tests {
         assert_eq!(req.launch_mode, LaunchMode::BlockingTerminal);
         assert_eq!(
             req.args,
-            vec!["-u", "NONE", "+3", &target.to_string_lossy()]
+            vec![&*script_path.to_string_lossy(), "-u", "NONE", "+3", &target.to_string_lossy()]
         );
 
         let outcome = execute_editor_launch(&req);
@@ -784,19 +784,13 @@ mod tests {
         );
 
         // 2. Non-zero exit reports clear error status.
-        let fail_ed = bin_dir.join("fail-ed");
-        fs::write(&fail_ed, "#!/bin/sh\nexit 7\n").unwrap();
-        let mut p2 = fs::metadata(&fail_ed).unwrap().permissions();
-        p2.set_mode(0o755);
-        fs::set_permissions(&fail_ed, p2).unwrap();
-        let fail_val = format!("\"{}\"", fail_ed.display());
         let fail_req = prepare_editor_launch(
             &repo,
             &diff,
             Some(1),
             DiffScope::Uncommitted,
             "uncommitted",
-            Some(&fail_val),
+            Some("/bin/sh -c 'exit 7'"),
         )
         .unwrap();
         let fail_out = execute_editor_launch(&fail_req);
@@ -821,19 +815,13 @@ mod tests {
             "{miss_out:?}"
         );
 
-        let noop_ed = bin_dir.join("noop-wrapper");
-        fs::write(&noop_ed, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut p3 = fs::metadata(&noop_ed).unwrap().permissions();
-        p3.set_mode(0o755);
-        fs::set_permissions(&noop_ed, p3).unwrap();
-        let noop_val = format!("\"{}\"", noop_ed.display());
         let noop_req = prepare_editor_launch(
             &repo,
             &diff,
             Some(2),
             DiffScope::Uncommitted,
             "uncommitted",
-            Some(&noop_val),
+            Some("/bin/sh -c 'exit 0'"),
         )
         .unwrap();
         let noop_out = execute_editor_launch(&noop_req);

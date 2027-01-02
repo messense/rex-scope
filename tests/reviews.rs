@@ -244,7 +244,6 @@ fn git_range_pins_both_endpoints_and_omits_later_changes() {
     assert_eq!(status["files_changed"], 2);
 }
 
-#[cfg(unix)]
 #[test]
 fn last_turn_starts_when_the_agent_does() {
     let tmp = tempfile::tempdir().unwrap();
@@ -268,6 +267,7 @@ fn last_turn_starts_when_the_agent_does() {
     changed(&["two.rs"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_exits_zero_without_panicking_on_broken_pipe() {
     use std::io::Read;
