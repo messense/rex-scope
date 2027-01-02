@@ -1,11 +1,172 @@
+use crate::model::{AnchorKind, FileDiff, ThreadAnchor};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 const MAX_JOB_LOG_BYTES: usize = 256 * 1024;
 const MAX_JOB_LOG_LINES: usize = 4_000;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitState {
+    pub remaining: Option<u32>,
+    pub reset_at: Option<u64>,
+    pub retry_after_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionalCacheEntry {
+    pub etag: Option<String>,
+    pub body: Vec<u8>,
+}
+
+static RATE_LIMIT_STATE: LazyLock<Mutex<RateLimitState>> =
+    LazyLock::new(|| Mutex::new(RateLimitState::default()));
+static ETAG_CACHE: LazyLock<Mutex<HashMap<(String, String), ConditionalCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn current_rate_limit() -> RateLimitState {
+    *RATE_LIMIT_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn is_rate_limited(rate: &RateLimitState) -> bool {
+    rate.retry_after_secs.is_some_and(|s| s > 0) || rate.remaining.is_some_and(|r| r < 100)
+}
+
+fn record_rate_limit(rate: RateLimitState) {
+    if rate.remaining.is_none() && rate.reset_at.is_none() && rate.retry_after_secs.is_none() {
+        return;
+    }
+    let mut guard = RATE_LIMIT_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if rate.remaining.is_some() {
+        guard.remaining = rate.remaining;
+    }
+    if rate.reset_at.is_some() {
+        guard.reset_at = rate.reset_at;
+    }
+    guard.retry_after_secs = rate.retry_after_secs;
+}
+
+/// Parses an HTTP response produced by `gh api -i`, extracting status code, `ETag`,
+/// GitHub rate-limit headers (`X-RateLimit-Remaining`, `X-RateLimit-Reset`, `Retry-After`),
+/// and the body slice. Returns `None` if `raw` does not start with an `HTTP/` status line.
+pub fn parse_http_response_with_headers(
+    raw: &[u8],
+) -> Option<(u16, Option<String>, RateLimitState, &[u8])> {
+    if !raw.starts_with(b"HTTP/") {
+        return None;
+    }
+    let (header_bytes, body) = if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (&raw[..pos], &raw[pos + 4..])
+    } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        (&raw[..pos], &raw[pos + 2..])
+    } else {
+        (raw, &raw[raw.len()..])
+    };
+    let header_str = std::str::from_utf8(header_bytes).ok()?;
+    let mut lines = header_str.lines();
+    let status_line = lines.next()?.trim();
+    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    let mut etag = None;
+    let mut rate = RateLimitState::default();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("etag") && !value.is_empty() {
+            etag = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
+            rate.remaining = value.parse::<u32>().ok();
+        } else if name.eq_ignore_ascii_case("x-ratelimit-reset") {
+            rate.reset_at = value.parse::<u64>().ok();
+        } else if name.eq_ignore_ascii_case("retry-after") {
+            rate.retry_after_secs = value.parse::<u64>().ok();
+        }
+    }
+    Some((status, etag, rate, body))
+}
+
+/// Computes an adaptive polling interval respecting GitHub `Retry-After` and rate-limit headers.
+pub fn recommended_poll_interval(base: Duration, rate: &RateLimitState, now_unix: u64) -> Duration {
+    const MAX_BACKOFF_SECS: u64 = 600;
+    if let Some(retry) = rate.retry_after_secs
+        && retry > 0
+    {
+        return Duration::from_secs(retry.min(MAX_BACKOFF_SECS)).max(base);
+    }
+    if rate.remaining == Some(0) {
+        if let Some(reset_at) = rate.reset_at {
+            if reset_at > now_unix {
+                let wait = reset_at.saturating_sub(now_unix).min(MAX_BACKOFF_SECS);
+                return Duration::from_secs(wait).max(base);
+            }
+            return base;
+        }
+        return Duration::from_secs(120).max(base);
+    }
+    if rate.remaining.is_some_and(|r| r < 25) {
+        return Duration::from_secs(120).max(base);
+    }
+    if rate.remaining.is_some_and(|r| r < 100) {
+        return Duration::from_secs(60).max(base);
+    }
+    base
+}
+
+/// Splits concatenated HTTP responses produced by `gh api -i --paginate` into
+/// `(status, first_etag, latest_rate, combined_body)`.
+fn parse_paginated_http_responses(
+    raw: &[u8],
+) -> Option<(u16, Option<String>, RateLimitState, Vec<u8>)> {
+    let (status, first_etag, mut rate, mut rest) = parse_http_response_with_headers(raw)?;
+    if status == 304 {
+        return Some((status, first_etag, rate, Vec::new()));
+    }
+    let mut combined = Vec::new();
+    loop {
+        // Look for a subsequent HTTP response block emitted by `--paginate`.
+        let next_http = rest
+            .windows(6)
+            .position(|w| w == b"\nHTTP/")
+            .map(|p| p + 1)
+            .or_else(|| {
+                rest.windows(7)
+                    .position(|w| w == b"\r\nHTTP/")
+                    .map(|p| p + 2)
+            });
+        let Some(pos) = next_http else {
+            combined.extend_from_slice(rest);
+            break;
+        };
+        combined.extend_from_slice(&rest[..pos]);
+        combined.push(b'\n');
+        let Some((_, _, next_rate, next_body)) = parse_http_response_with_headers(&rest[pos..])
+        else {
+            combined.extend_from_slice(&rest[pos..]);
+            break;
+        };
+        if next_rate.remaining.is_some() {
+            rate.remaining = next_rate.remaining;
+        }
+        if next_rate.reset_at.is_some() {
+            rate.reset_at = next_rate.reset_at;
+        }
+        if next_rate.retry_after_secs.is_some() {
+            rate.retry_after_secs = next_rate.retry_after_secs;
+        }
+        rest = next_body;
+    }
+    Some((status, first_etag, rate, combined))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrReviewEvent {
@@ -39,6 +200,87 @@ impl MergeMethod {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishCheck {
+    InlineSingleLine { line: u32, old_side: bool },
+    InlineMultiLine { start_line: u32, line: u32, old_side: bool },
+    FileFallback { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostedCommentRef {
+    pub comment_id: String,
+    pub thread_node_id: Option<String>,
+}
+
+/// Validates whether `anchor` can be posted as a GitHub inline review comment within a single
+/// diff hunk, or must fall back to a file/issue comment quoting the anchored lines.
+pub fn validate_pr_anchor(anchor: &ThreadAnchor, diffs: &[FileDiff]) -> PublishCheck {
+    if anchor.kind == AnchorKind::File {
+        return PublishCheck::FileFallback {
+            reason: "File-level comment".into(),
+        };
+    }
+    if anchor.start_line == 0 || anchor.end_line == 0 || anchor.end_line < anchor.start_line {
+        return PublishCheck::FileFallback {
+            reason: "Invalid line range; will quote lines in file comment".into(),
+        };
+    }
+    let Some(diff) = diffs.iter().find(|d| d.path == anchor.file) else {
+        return PublishCheck::FileFallback {
+            reason: "File is outside the current diff; will quote lines in file comment".into(),
+        };
+    };
+
+    let expected_len = (anchor.end_line - anchor.start_line + 1) as usize;
+    let range = anchor.start_line..=anchor.end_line;
+
+    let hunk_covers = |hunk: &crate::model::DiffHunk, old_side: bool| -> bool {
+        let covered: HashSet<u32> = hunk
+            .lines
+            .iter()
+            .filter_map(|l| if old_side { l.old_line } else { l.new_line })
+            .filter(|ln| range.contains(ln))
+            .collect();
+        covered.len() == expected_len
+    };
+
+    for old_side in [false, true] {
+        if diff.hunks.iter().any(|h| hunk_covers(h, old_side)) {
+            return if anchor.start_line == anchor.end_line {
+                PublishCheck::InlineSingleLine {
+                    line: anchor.start_line,
+                    old_side,
+                }
+            } else {
+                PublishCheck::InlineMultiLine {
+                    start_line: anchor.start_line,
+                    line: anchor.end_line,
+                    old_side,
+                }
+            };
+        }
+    }
+
+    let touched_hunks = diff
+        .hunks
+        .iter()
+        .filter(|h| {
+            h.lines.iter().any(|l| {
+                l.new_line.is_some_and(|n| range.contains(&n))
+                    || l.old_line.is_some_and(|o| range.contains(&o))
+            })
+        })
+        .count();
+
+    let reason = if touched_hunks >= 2 {
+        "Selection spans multiple hunks; will quote lines in file comment".into()
+    } else {
+        "Selection lies outside diff hunk; will quote lines in file comment".into()
+    };
+    PublishCheck::FileFallback { reason }
+}
+
 pub trait Forge {
     fn pull_request(&self, root: &Path, target: &PullRequestTarget) -> Result<PullRequest>;
 
@@ -68,20 +310,37 @@ pub trait Forge {
         bail!("Merging pull requests is not supported by this forge")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn post_inline_comment(
         &self,
         _root: &Path,
         _pr: &PullRequest,
         _path: &str,
+        _start_line: Option<u32>,
         _line: u32,
         _old_side: bool,
         _body: &str,
-    ) -> Result<()> {
+    ) -> Result<PostedCommentRef> {
         bail!("Posting inline comments is not supported by this forge")
     }
 
-    fn post_issue_comment(&self, _root: &Path, _pr: &PullRequest, _body: &str) -> Result<()> {
+    fn post_issue_comment(
+        &self,
+        _root: &Path,
+        _pr: &PullRequest,
+        _body: &str,
+    ) -> Result<PostedCommentRef> {
         bail!("Posting pull request comments is not supported by this forge")
+    }
+
+    fn resolve_review_thread(
+        &self,
+        _root: &Path,
+        _pr: &PullRequest,
+        _thread_node_id: &str,
+        _resolve: bool,
+    ) -> Result<()> {
+        bail!("Resolving review threads is not supported by this forge")
     }
 }
 
@@ -149,6 +408,9 @@ pub struct Comment {
     pub body: String,
     pub review_state: Option<String>,
     pub location: Option<Location>,
+    pub comment_id: Option<String>,
+    pub thread_node_id: Option<String>,
+    pub resolved: Option<bool>,
 }
 
 /// Extracts GitHub Actions `(run_id, job_id)` from URLs matching
@@ -493,10 +755,80 @@ impl GitHub<'_> {
             "Invalid GitHub hostname"
         );
         let endpoint = format!("repos/{repo}/pulls/{}/comments?per_page=100", pr.number);
-        let bytes = self.run(root, &["api", "--hostname", host, "--paginate", &endpoint])?;
+        let cache_key = (host.to_ascii_lowercase(), endpoint.clone());
+        let cached = ETAG_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned();
+        let if_none_match = cached
+            .as_ref()
+            .and_then(|entry| entry.etag.as_deref())
+            .map(|etag| format!("If-None-Match: {etag}"));
+
+        let mut args: Vec<&str> = vec!["api", "-i", "--hostname", host, "--paginate"];
+        if let Some(header) = if_none_match.as_deref() {
+            args.push("-H");
+            args.push(header);
+        }
+        args.push(&endpoint);
+
+        let mut command = self.prepare_command(root, &args);
+        let output = command
+            .output()
+            .context("Could not start GitHub CLI. Install gh and run gh auth login")?;
+        let raw = if output.status.success() {
+            output.stdout
+        } else if let Some((304, _, rate, _)) = parse_http_response_with_headers(&output.stdout) {
+            record_rate_limit(rate);
+            output.stdout
+        } else {
+            if let Some((_, _, rate, _)) = parse_http_response_with_headers(&output.stdout) {
+                record_rate_limit(rate);
+            }
+            let error = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "gh api failed ({}): {}",
+                output.status,
+                error.trim()
+            );
+        };
+
+        let body_bytes: Vec<u8> = if let Some((status, etag, rate, body)) =
+            parse_paginated_http_responses(&raw)
+        {
+            record_rate_limit(rate);
+            if status == 304 {
+                cached.map(|c| c.body).unwrap_or_default()
+            } else {
+                if etag.is_some() {
+                    ETAG_CACHE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            cache_key,
+                            ConditionalCacheEntry {
+                                etag,
+                                body: body.clone(),
+                            },
+                        );
+                }
+                body
+            }
+        } else {
+            // Plain JSON response from a shim or CLI without HTTP headers.
+            raw
+        };
+
         let mut comments = Vec::new();
-        for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<Vec<InlineComment>>() {
+        for page in
+            serde_json::Deserializer::from_slice(&body_bytes).into_iter::<Vec<InlineComment>>()
+        {
             for item in page? {
+                let comment_id = item.id.map(|v| match v {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                });
                 comments.push(Comment {
                     author: login(item.user),
                     body: item.body,
@@ -507,6 +839,9 @@ impl GitHub<'_> {
                         old_side: item.side.as_deref() == Some("LEFT"),
                         outdated: item.line.is_none() && item.original_line.is_some(),
                     }),
+                    comment_id,
+                    thread_node_id: item.node_id,
+                    resolved: None,
                 });
             }
         }
@@ -525,6 +860,10 @@ fn login(user: Option<User>) -> String {
 
 #[derive(Deserialize)]
 struct InlineComment {
+    #[serde(default)]
+    id: Option<serde_json::Value>,
+    #[serde(default)]
+    node_id: Option<String>,
     user: Option<User>,
     body: String,
     path: String,
@@ -662,6 +1001,9 @@ impl Forge for GitHub<'_> {
                 review_state: message.state,
                 body: message.body,
                 location: None,
+                comment_id: None,
+                thread_node_id: None,
+                resolved: None,
             })
             .collect();
         let mut pr = PullRequest {
@@ -827,10 +1169,11 @@ impl Forge for GitHub<'_> {
         root: &Path,
         pr: &PullRequest,
         path: &str,
+        start_line: Option<u32>,
         line: u32,
         old_side: bool,
         body: &str,
-    ) -> Result<()> {
+    ) -> Result<PostedCommentRef> {
         let (host, repo) = self.verified_pr_repo(root, pr)?;
         let commit_id = pr
             .head_sha
@@ -841,17 +1184,27 @@ impl Forge for GitHub<'_> {
         ensure!(!body.is_empty(), "Comment body cannot be empty");
         ensure!(!path.is_empty(), "Comment path cannot be empty");
         ensure!(line > 0, "Inline comment line must be positive");
+        if let Some(start) = start_line {
+            ensure!(
+                start > 0 && start <= line,
+                "Inline comment start line must be between 1 and {line}"
+            );
+        }
         let side = if old_side { "LEFT" } else { "RIGHT" };
         let endpoint = format!("repos/{repo}/pulls/{}/comments", pr.number);
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "commit_id": commit_id,
             "path": path,
             "line": line,
             "side": side,
             "body": body,
         });
+        if let Some(start) = start_line.filter(|&s| s != line) {
+            payload["start_line"] = serde_json::json!(start);
+            payload["start_side"] = serde_json::json!(side);
+        }
         let bytes = serde_json::to_vec(&payload)?;
-        self.run_with_stdin(
+        let out = self.run_with_stdin(
             root,
             &[
                 "api",
@@ -865,15 +1218,91 @@ impl Forge for GitHub<'_> {
             ],
             &bytes,
         )?;
-        Ok(())
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out).context("Invalid GitHub inline comment response")?;
+        let comment_id = parsed
+            .get("id")
+            .and_then(|v| match v {
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            })
+            .context("GitHub inline comment response missing id")?;
+        let thread_node_id = parsed
+            .get("node_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(PostedCommentRef {
+            comment_id,
+            thread_node_id,
+        })
     }
 
-    fn post_issue_comment(&self, root: &Path, pr: &PullRequest, body: &str) -> Result<()> {
+    fn post_issue_comment(
+        &self,
+        root: &Path,
+        pr: &PullRequest,
+        body: &str,
+    ) -> Result<PostedCommentRef> {
         let (host, repo) = self.verified_pr_repo(root, pr)?;
         let body = body.trim();
         ensure!(!body.is_empty(), "Comment body cannot be empty");
         let selector = format!("https://{host}/{repo}/pull/{}", pr.number);
-        self.run(root, &["pr", "comment", &selector, "--body", body])?;
+        let out = self.run(root, &["pr", "comment", &selector, "--body", body])?;
+        let text = String::from_utf8_lossy(&out);
+        let trimmed = text.trim();
+        let comment_id = trimmed
+            .rsplit_once("issuecomment-")
+            .map(|(_, id)| {
+                id.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!trimmed.is_empty()).then(|| trimmed.to_owned()))
+            .unwrap_or_else(|| format!("pr-{}-issue-comment", pr.number));
+        Ok(PostedCommentRef {
+            comment_id,
+            thread_node_id: None,
+        })
+    }
+
+    fn resolve_review_thread(
+        &self,
+        root: &Path,
+        pr: &PullRequest,
+        thread_node_id: &str,
+        resolve: bool,
+    ) -> Result<()> {
+        let (host, _repo) = self.verified_pr_repo(root, pr)?;
+        let thread_node_id = thread_node_id.trim();
+        ensure!(!thread_node_id.is_empty(), "Review thread node ID cannot be empty");
+        let query = if resolve {
+            "mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }"
+        } else {
+            "mutation($id: ID!) { unresolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }"
+        };
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": { "id": thread_node_id },
+        });
+        let bytes = serde_json::to_vec(&payload)?;
+        let out = self.run_with_stdin(
+            root,
+            &["api", "--hostname", &host, "graphql", "--input", "-"],
+            &bytes,
+        )?;
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out)
+            && let Some(errors) = val.get("errors").and_then(|e| e.as_array())
+            && !errors.is_empty()
+        {
+            let msg = errors[0]
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("GraphQL error");
+            bail!("GitHub GraphQL error: {msg}");
+        }
         Ok(())
     }
 }
@@ -918,7 +1347,7 @@ pr)
 JSON
     ;;
 api)
-    test "$*" = "api --hostname $host --paginate repos/base/repo/pulls/42/comments?per_page=100"
+    test "$*" = "api -i --hostname $host --paginate repos/base/repo/pulls/42/comments?per_page=100"
     if [ -f denied ]; then echo 'forbidden' >&2; exit 1; fi
     echo '[{"path":"a.rs","line":4,"body":"why","user":{"login":"alice"}}]'
     echo '[{"path":"b.rs","side":"LEFT","original_line":5,"body":"old","user":null}]'
@@ -1063,9 +1492,14 @@ repo)
     echo "https://git.corp.example/org/repo"
     ;;
 api)
+    if [ "$2" = "--hostname" ] && [ "$4" = "graphql" ]; then
+        cat > "{stdin}"
+        echo '{{"data":{{"resolveReviewThread":{{"thread":{{"id":"PRRT_1","isResolved":true}}}}}}}}'
+        exit 0
+    fi
     if [ "$2" = "--hostname" ] && [ "$4" = "-X" ] && [ "$5" = "POST" ]; then
         cat > "{stdin}"
-        echo '{{"id": 1}}'
+        echo '{{"id": 101, "node_id": "PRRC_kwDO101"}}'
         exit 0
     fi
     if [ -f api_fail ]; then
@@ -1085,6 +1519,9 @@ run)
     exit 2
     ;;
 pr)
+    if [ "$2" = "comment" ]; then
+        echo "https://github.com/org/repo/pull/42#issuecomment-777888"
+    fi
     exit 0
     ;;
 *)
@@ -1177,14 +1614,19 @@ esac
         forge.merge_pr(root, &pr, MergeMethod::Merge).unwrap();
         forge.merge_pr(root, &pr, MergeMethod::Rebase).unwrap();
 
-        // 6. Inline comment writes JSON payload over stdin (handles @-prefixed body safely).
-        forge
-            .post_inline_comment(root, &pr, "src/lib.rs", 19, true, "@alice check null")
+        // 6. Inline comment writes JSON payload over stdin (handles @-prefixed body safely)
+        // and supports multi-line start_line/start_side.
+        let posted_ref = forge
+            .post_inline_comment(root, &pr, "src/lib.rs", Some(15), 19, true, "@alice check null")
             .unwrap();
+        assert_eq!(posted_ref.comment_id, "101");
+        assert_eq!(posted_ref.thread_node_id.as_deref(), Some("PRRC_kwDO101"));
         let posted: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&stdin_file).unwrap()).unwrap();
         assert_eq!(posted["commit_id"], "deadbeef");
         assert_eq!(posted["path"], "src/lib.rs");
+        assert_eq!(posted["start_line"], 15);
+        assert_eq!(posted["start_side"], "LEFT");
         assert_eq!(posted["line"], 19);
         assert_eq!(posted["side"], "LEFT");
         assert_eq!(posted["body"], "@alice check null");
@@ -1193,15 +1635,36 @@ esac
         no_sha.head_sha = None;
         assert!(
             forge
-                .post_inline_comment(root, &no_sha, "src/lib.rs", 19, false, "hi")
+                .post_inline_comment(root, &no_sha, "src/lib.rs", None, 19, false, "hi")
                 .is_err()
         );
 
-        // 7. Issue comment fallback.
-        forge
+        // 7. Issue comment fallback parses issuecomment ID from URL.
+        let issue_ref = forge
             .post_issue_comment(root, &pr, "File-level note")
             .unwrap();
+        assert_eq!(issue_ref.comment_id, "777888");
         assert!(forge.post_issue_comment(root, &pr, "   ").is_err());
+
+        // 7b. GraphQL resolve_review_thread sends mutation payload over stdin.
+        forge
+            .resolve_review_thread(root, &pr, "PRRT_1", true)
+            .unwrap();
+        let gql: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stdin_file).unwrap()).unwrap();
+        assert!(gql["query"].as_str().unwrap().contains("resolveReviewThread"));
+        assert_eq!(gql["variables"]["id"], "PRRT_1");
+        forge
+            .resolve_review_thread(root, &pr, "PRRT_1", false)
+            .unwrap();
+        let gql_unresolve: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stdin_file).unwrap()).unwrap();
+        assert!(
+            gql_unresolve["query"]
+                .as_str()
+                .unwrap()
+                .contains("unresolveReviewThread")
+        );
 
         // 8. Enterprise host verification blocks unverified foreign hosts.
         let mut foreign = pr.clone();
@@ -1238,6 +1701,246 @@ esac
         assert!(invocations.contains(
             "pr comment https://github.com/org/repo/pull/42 --body File-level note"
         ));
+        assert!(invocations.contains("api --hostname github.com graphql --input -"));
         assert!(!invocations.contains("evil.example"));
+    }
+
+    #[test]
+    fn validate_pr_anchor_checks_single_hunk_multiline_old_side_and_fallback() {
+        use crate::model::{DiffHunk, DiffLine, DiffLineKind, FileImportance, FileStatus};
+
+        let diffs = vec![FileDiff {
+            path: "src/lib.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            importance: FileImportance::Core,
+            muted: false,
+            binary: false,
+            added: 3,
+            deleted: 2,
+            file_sha: "sha1".into(),
+            hunks: vec![
+                DiffHunk {
+                    header: "@@ -10,3 +10,3 @@".into(),
+                    old_start: 10,
+                    old_count: 3,
+                    new_start: 10,
+                    new_count: 3,
+                    hash: "h1".into(),
+                    lines: vec![
+                        DiffLine { kind: DiffLineKind::Context, old_line: Some(10), new_line: Some(10), text: "a".into() },
+                        DiffLine { kind: DiffLineKind::Delete, old_line: Some(11), new_line: None, text: "old1".into() },
+                        DiffLine { kind: DiffLineKind::Delete, old_line: Some(12), new_line: None, text: "old2".into() },
+                        DiffLine { kind: DiffLineKind::Add, old_line: None, new_line: Some(11), text: "new1".into() },
+                        DiffLine { kind: DiffLineKind::Add, old_line: None, new_line: Some(12), text: "new2".into() },
+                    ],
+                },
+                DiffHunk {
+                    header: "@@ -50,2 +50,2 @@".into(),
+                    old_start: 50,
+                    old_count: 2,
+                    new_start: 50,
+                    new_count: 2,
+                    hash: "h2".into(),
+                    lines: vec![
+                        DiffLine { kind: DiffLineKind::Context, old_line: Some(50), new_line: Some(50), text: "b".into() },
+                        DiffLine { kind: DiffLineKind::Add, old_line: None, new_line: Some(51), text: "c".into() },
+                    ],
+                },
+            ],
+            symbols: Vec::new(),
+        }];
+
+        let make = |kind, start, end| ThreadAnchor {
+            kind,
+            file: "src/lib.rs".into(),
+            symbol_path: None,
+            start_line: start,
+            end_line: end,
+            hunk_hash: "h1".into(),
+            snippet: String::new(),
+            context_before: Vec::new(),
+            context_after: Vec::new(),
+            file_sha: None,
+        };
+
+        assert_eq!(
+            validate_pr_anchor(&make(AnchorKind::File, 0, 0), &diffs),
+            PublishCheck::FileFallback { reason: "File-level comment".into() }
+        );
+        assert_eq!(
+            validate_pr_anchor(&make(AnchorKind::Lines, 11, 11), &diffs),
+            PublishCheck::InlineSingleLine { line: 11, old_side: false }
+        );
+        assert_eq!(
+            validate_pr_anchor(&make(AnchorKind::Lines, 10, 12), &diffs),
+            PublishCheck::InlineMultiLine { start_line: 10, line: 12, old_side: false }
+        );
+        // Spanning across h1 and h2 falls back cleanly.
+        match validate_pr_anchor(&make(AnchorKind::Lines, 12, 50), &diffs) {
+            PublishCheck::FileFallback { reason } => assert!(reason.contains("multiple hunks")),
+            other => panic!("expected FileFallback, got {other:?}"),
+        }
+        // Outside all hunks falls back cleanly.
+        match validate_pr_anchor(&make(AnchorKind::Lines, 30, 32), &diffs) {
+            PublishCheck::FileFallback { reason } => assert!(reason.contains("outside diff hunk")),
+            other => panic!("expected FileFallback, got {other:?}"),
+        }
+        // Old-side only lines when hunk has only deletions.
+        let del_diffs = vec![FileDiff {
+            path: "src/del.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            importance: FileImportance::Core,
+            muted: false,
+            binary: false,
+            added: 0,
+            deleted: 2,
+            file_sha: "sha2".into(),
+            hunks: vec![DiffHunk {
+                header: "@@ -20,2 +20,0 @@".into(),
+                old_start: 20,
+                old_count: 2,
+                new_start: 20,
+                new_count: 0,
+                hash: "hd".into(),
+                lines: vec![
+                    DiffLine { kind: DiffLineKind::Delete, old_line: Some(20), new_line: None, text: "d1".into() },
+                    DiffLine { kind: DiffLineKind::Delete, old_line: Some(21), new_line: None, text: "d2".into() },
+                ],
+            }],
+            symbols: Vec::new(),
+        }];
+        let mut del_anchor = make(AnchorKind::Lines, 20, 21);
+        del_anchor.file = "src/del.rs".into();
+        assert_eq!(
+            validate_pr_anchor(&del_anchor, &del_diffs),
+            PublishCheck::InlineMultiLine { start_line: 20, line: 21, old_side: true }
+        );
+    }
+
+    #[test]
+    fn parse_http_headers_and_recommended_poll_interval_handle_rate_limits() {
+        let raw = b"HTTP/2 200\r\nETag: W/\"abc123\"\r\nX-RateLimit-Remaining: 42\r\nX-RateLimit-Reset: 1700000300\r\n\r\n[{\"id\":1}]";
+        let (status, etag, rate, body) = parse_http_response_with_headers(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(etag.as_deref(), Some("W/\"abc123\""));
+        assert_eq!(rate.remaining, Some(42));
+        assert_eq!(rate.reset_at, Some(1_700_000_300));
+        assert_eq!(rate.retry_after_secs, None);
+        assert_eq!(body, b"[{\"id\":1}]");
+
+        let lf_304 = b"HTTP/1.1 304 Not Modified\nETag: \"v1\"\nRetry-After: 45\n\n";
+        let (status, etag, rate, body) = parse_http_response_with_headers(lf_304).unwrap();
+        assert_eq!(status, 304);
+        assert_eq!(etag.as_deref(), Some("\"v1\""));
+        assert_eq!(rate.retry_after_secs, Some(45));
+        assert!(body.is_empty());
+
+        // Plain JSON from shims returns None.
+        assert!(parse_http_response_with_headers(b"[{\"id\":1}]").is_none());
+
+        let base = Duration::from_secs(10);
+        assert_eq!(
+            recommended_poll_interval(
+                base,
+                &RateLimitState { remaining: Some(500), reset_at: None, retry_after_secs: None },
+                1_700_000_000
+            ),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            recommended_poll_interval(
+                base,
+                &RateLimitState { remaining: Some(80), reset_at: None, retry_after_secs: None },
+                1_700_000_000
+            ),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            recommended_poll_interval(
+                base,
+                &RateLimitState { remaining: Some(10), reset_at: None, retry_after_secs: None },
+                1_700_000_000
+            ),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            recommended_poll_interval(
+                base,
+                &RateLimitState {
+                    remaining: Some(0),
+                    reset_at: Some(1_700_000_180),
+                    retry_after_secs: None
+                },
+                1_700_000_000
+            ),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            recommended_poll_interval(
+                base,
+                &RateLimitState { remaining: Some(500), reset_at: None, retry_after_secs: Some(75) },
+                1_700_000_000
+            ),
+            Duration::from_secs(75)
+        );
+    }
+
+    #[test]
+    fn inline_comments_caches_etag_and_reuses_body_on_304() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let exe = root.join("gh");
+        let log_file = root.join("etag.log");
+        std::fs::write(
+            &exe,
+            format!(
+                r#"#!/bin/sh
+set -eu
+echo "$*" >> "{log}"
+case "$*" in
+*"If-None-Match: \"etag-pr-909\""*)
+    printf 'HTTP/2 304\r\nETag: "etag-pr-909"\r\nX-RateLimit-Remaining: 4999\r\n\r\n'
+    ;;
+*)
+    printf 'HTTP/2 200\r\nETag: "etag-pr-909"\r\nX-RateLimit-Remaining: 4998\r\n\r\n[{{"id":9,"node_id":"PRRC_9","path":"src/lib.rs","line":7,"body":"cached comment","user":{{"login":"alice"}}}}]'
+    ;;
+esac
+"#,
+                log = log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let forge = GitHub { executable: &exe };
+        let pr = PullRequest {
+            number: 909,
+            title: "ETag PR".into(),
+            url: "https://github.com/org/etag-repo/pull/909".into(),
+            author: "dev".into(),
+            state: "OPEN".into(),
+            source: "feat".into(),
+            target: "main".into(),
+            head_sha: Some("abc".into()),
+            body: String::new(),
+            checks: Vec::new(),
+            discussion: Vec::new(),
+            warnings: Vec::new(),
+            allow_local_jumps: true,
+        };
+
+        let first = forge.inline_comments(root, &pr).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].body, "cached comment");
+        assert_eq!(first[0].comment_id.as_deref(), Some("9"));
+        assert_eq!(first[0].thread_node_id.as_deref(), Some("PRRC_9"));
+
+        let second = forge.inline_comments(root, &pr).unwrap();
+        assert_eq!(second, first);
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        assert!(log.contains("If-None-Match: \"etag-pr-909\""));
     }
 }

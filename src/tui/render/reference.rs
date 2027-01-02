@@ -191,6 +191,8 @@ fn scenario_app(screen: &str, width: u16) -> (TempDir, App) {
                 end_line: line,
                 hunk_hash: String::new(),
                 snippet: String::new(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
                 file_sha: Some("sha".into()),
             },
             intent,
@@ -203,6 +205,8 @@ fn scenario_app(screen: &str, width: u16) -> (TempDir, App) {
             suggestion: None,
             drift: None,
             auto_submit: false,
+            visibility: crate::model::ThreadVisibility::Private,
+            host_ref: None,
             round: 1,
             created_at: now,
             replies: Vec::from_iter((!draft).then(|| ThreadReply {

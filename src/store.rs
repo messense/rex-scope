@@ -1,12 +1,12 @@
 use crate::model::{
     DiffLineKind, DiffScope, FileDiff, LineDrift, ReplyAuthor, ReviewId, ReviewState, ReviewStatus,
     ReviewThread, RexLink, SymbolChange, ThreadAnchor, ThreadId, ThreadIntent, ThreadReply,
-    ThreadStatus, VcsKind,
+    ThreadStatus, ThreadVisibility, VcsKind,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -526,6 +526,8 @@ pub fn add_thread(
         suggestion,
         drift: None,
         auto_submit: false,
+        visibility: ThreadVisibility::Private,
+        host_ref: None,
         round: state.round,
         created_at: now,
         replies: Vec::new(),
@@ -680,7 +682,118 @@ pub fn restore_claimed_threads_to_queued(state: &mut ReviewState, claimed: &[Rev
     }
 }
 
+/// Summary of reconciling local `HostPosted` threads with remote host comments.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HostSyncSummary {
+    pub matched: usize,
+    pub host_resolved_updated: usize,
+    pub tombstoned: usize,
+}
+
+/// Reconciles `HostPosted` threads for `pr_number` against freshly fetched `host_comments`.
+///
+/// Updates `host_ref.host_resolved` from remote state without overwriting local `ThreadStatus`,
+/// and marks previously synced threads missing on the host as `deleted_on_host = true` while
+/// preserving them (including any unsent local replies or drafts).
+pub fn sync_host_threads(
+    state: &mut ReviewState,
+    pr_number: u64,
+    host_comments: &[crate::forge::Comment],
+) -> HostSyncSummary {
+    let mut summary = HostSyncSummary::default();
+    let mut changed = false;
+
+    for thread in &mut state.threads {
+        if !thread.is_host_posted() {
+            continue;
+        }
+        let Some(host_ref) = thread.host_ref.as_mut() else {
+            continue;
+        };
+        if host_ref.pr_number != pr_number {
+            continue;
+        }
+        if host_ref.comment_id.is_none() && host_ref.thread_node_id.is_none() {
+            continue;
+        }
+
+        let matched = host_comments.iter().find(|comment| {
+            (host_ref.comment_id.is_some() && comment.comment_id == host_ref.comment_id)
+                || (host_ref.thread_node_id.is_some()
+                    && comment.thread_node_id == host_ref.thread_node_id)
+        });
+
+        if let Some(comment) = matched {
+            summary.matched += 1;
+            if host_ref.deleted_on_host {
+                host_ref.deleted_on_host = false;
+                changed = true;
+            }
+            if let Some(remote_resolved) = comment.resolved
+                && host_ref.host_resolved != remote_resolved
+            {
+                host_ref.host_resolved = remote_resolved;
+                summary.host_resolved_updated += 1;
+                changed = true;
+            }
+        } else {
+            if !host_ref.deleted_on_host {
+                host_ref.deleted_on_host = true;
+                summary.tombstoned += 1;
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        state.updated_at = unix_now();
+    }
+    summary
+}
+
 const NEARBY_LINE_DISTANCE: u32 = 10;
+
+/// Counts unique alphanumeric/underscore tokens of length >= 1 across `lines`,
+/// ignoring pure punctuation such as `{`, `}`, `);`, and blank lines.
+pub fn distinct_word_count(lines: &[&str]) -> usize {
+    let mut words = HashSet::new();
+    for line in lines {
+        for token in line.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            if !token.is_empty() {
+                words.insert(token);
+            }
+        }
+    }
+    words.len()
+}
+
+fn find_snippet_in_lines(
+    lines: &[String],
+    needle: &[&str],
+    preferred_start: u32,
+    bounds: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if needle.is_empty() || needle.iter().all(|l| l.is_empty()) || lines.len() < needle.len() {
+        return None;
+    }
+    let mut best: Option<(u32, u32, u32)> = None;
+    for (idx, window) in lines.windows(needle.len()).enumerate() {
+        let start_ln = (idx + 1) as u32;
+        let end_ln = (idx + needle.len()) as u32;
+        if let Some((lo, hi)) = bounds
+            && (start_ln < lo || end_ln > hi)
+        {
+            continue;
+        }
+        if window.iter().zip(needle.iter()).all(|(t, n)| t.trim() == *n) {
+            let dist = start_ln.abs_diff(preferred_start);
+            if best.is_none_or(|(best_dist, _, _)| dist < best_dist) {
+                best = Some((dist, start_ln, end_ln));
+            }
+        }
+    }
+    best.map(|(_, s, e)| (s, e))
+}
 
 fn find_snippet_in_diff(
     diff: &FileDiff,
@@ -723,6 +836,250 @@ fn find_snippet_in_diff(
     best.map(|(_, s, e)| (s, e))
 }
 
+fn exact_lines_at<'a>(
+    diff: &'a FileDiff,
+    file_lines: Option<&'a [String]>,
+    start_line: u32,
+    end_line: u32,
+) -> Option<Vec<&'a str>> {
+    if start_line == 0 || end_line < start_line {
+        return None;
+    }
+    if let Some(lines) = file_lines {
+        let start_idx = (start_line - 1) as usize;
+        let end_idx = end_line as usize;
+        if end_idx <= lines.len() {
+            return Some(lines[start_idx..end_idx].iter().map(|l| l.trim()).collect());
+        }
+        return None;
+    }
+    let expected_len = (end_line - start_line + 1) as usize;
+    for hunk in &diff.hunks {
+        let mut collected = Vec::with_capacity(expected_len);
+        for line in &hunk.lines {
+            if let Some(nl) = line.new_line
+                && nl >= start_line
+                && nl <= end_line
+            {
+                collected.push((nl, line.text.trim()));
+            }
+        }
+        if collected.len() == expected_len
+            && collected
+                .iter()
+                .enumerate()
+                .all(|(i, (nl, _))| *nl == start_line + i as u32)
+        {
+            return Some(collected.into_iter().map(|(_, t)| t).collect());
+        }
+    }
+    None
+}
+
+enum ContextMatch {
+    /// Matched between intact context; lines between context are present at `start..=end`.
+    Found {
+        start: u32,
+        end: u32,
+        snippet_matches: bool,
+    },
+    /// Context before and after are now directly adjacent (the anchored lines were removed).
+    DeletedBetween { at_line: u32 },
+}
+
+fn find_context_in_sequence(
+    seq: &[(u32, &str)],
+    before: &[&str],
+    after: &[&str],
+    needle: &[&str],
+    preferred_start: u32,
+    orig_span: u32,
+) -> Option<ContextMatch> {
+    let mut best: Option<(u32, ContextMatch)> = None;
+    let max_gap = (orig_span as usize).saturating_add(8).max(1);
+
+    let mut consider = |dist: u32, m: ContextMatch| {
+        if best.as_ref().is_none_or(|(d, _)| dist < *d) {
+            best = Some((dist, m));
+        }
+    };
+
+    if !before.is_empty() && !after.is_empty() {
+        if seq.len() < before.len() + after.len() {
+            return None;
+        }
+        for i in 0..=seq.len().saturating_sub(before.len()) {
+            let b_slice = &seq[i..i + before.len()];
+            if !b_slice.iter().zip(before.iter()).all(|((_, t), b)| t == b) {
+                continue;
+            }
+            let content_start = i + before.len();
+            let max_after_start = (content_start + max_gap).min(seq.len().saturating_sub(after.len()));
+            for j in content_start..=max_after_start {
+                let a_slice = &seq[j..j + after.len()];
+                if !a_slice.iter().zip(after.iter()).all(|((_, t), a)| t == a) {
+                    continue;
+                }
+                if j == content_start {
+                    let at_line = seq[j].0;
+                    consider(at_line.abs_diff(preferred_start), ContextMatch::DeletedBetween { at_line });
+                } else {
+                    let between = &seq[content_start..j];
+                    let start = between[0].0;
+                    let end = between[between.len() - 1].0;
+                    let snippet_matches = !needle.is_empty()
+                        && between.len() == needle.len()
+                        && between.iter().zip(needle.iter()).all(|((_, t), n)| t == n);
+                    consider(
+                        start.abs_diff(preferred_start),
+                        ContextMatch::Found {
+                            start,
+                            end,
+                            snippet_matches,
+                        },
+                    );
+                }
+                break;
+            }
+        }
+    } else if !before.is_empty() {
+        if seq.len() <= before.len() {
+            return None;
+        }
+        for i in 0..seq.len().saturating_sub(before.len()) {
+            let b_slice = &seq[i..i + before.len()];
+            if !b_slice.iter().zip(before.iter()).all(|((_, t), b)| t == b) {
+                continue;
+            }
+            let content_start = i + before.len();
+            let span_len = (orig_span as usize + 1).min(seq.len() - content_start);
+            if span_len == 0 {
+                continue;
+            }
+            let between = &seq[content_start..content_start + span_len];
+            let start = between[0].0;
+            let end = between[between.len() - 1].0;
+            let snippet_matches = !needle.is_empty()
+                && between.len() == needle.len()
+                && between.iter().zip(needle.iter()).all(|((_, t), n)| t == n);
+            consider(
+                start.abs_diff(preferred_start),
+                ContextMatch::Found {
+                    start,
+                    end,
+                    snippet_matches,
+                },
+            );
+        }
+    } else if !after.is_empty() {
+        if seq.len() <= after.len() {
+            return None;
+        }
+        for j in 1..=seq.len().saturating_sub(after.len()) {
+            let a_slice = &seq[j..j + after.len()];
+            if !a_slice.iter().zip(after.iter()).all(|((_, t), a)| t == a) {
+                continue;
+            }
+            let span_len = (orig_span as usize + 1).min(j);
+            let content_start = j - span_len;
+            let between = &seq[content_start..j];
+            let start = between[0].0;
+            let end = between[between.len() - 1].0;
+            let snippet_matches = !needle.is_empty()
+                && between.len() == needle.len()
+                && between.iter().zip(needle.iter()).all(|((_, t), n)| t == n);
+            consider(
+                start.abs_diff(preferred_start),
+                ContextMatch::Found {
+                    start,
+                    end,
+                    snippet_matches,
+                },
+            );
+        }
+    }
+
+    best.map(|(_, m)| m)
+}
+
+fn find_context_match(
+    anchor: &ThreadAnchor,
+    diff: &FileDiff,
+    file_lines: Option<&[String]>,
+    needle: &[&str],
+) -> Option<ContextMatch> {
+    let before: Vec<&str> = anchor.context_before.iter().map(|s| s.trim()).collect();
+    let after: Vec<&str> = anchor.context_after.iter().map(|s| s.trim()).collect();
+    if before.is_empty() && after.is_empty() {
+        return None;
+    }
+    let mut ctx_lines = Vec::with_capacity(before.len() + after.len());
+    ctx_lines.extend_from_slice(&before);
+    ctx_lines.extend_from_slice(&after);
+    if distinct_word_count(&ctx_lines) < 2 {
+        return None;
+    }
+    let orig_span = anchor.end_line.saturating_sub(anchor.start_line);
+
+    if let Some(lines) = file_lines {
+        let seq: Vec<(u32, &str)> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ((i + 1) as u32, s.trim()))
+            .collect();
+        return find_context_in_sequence(&seq, &before, &after, needle, anchor.start_line, orig_span);
+    }
+
+    for hunk in &diff.hunks {
+        let seq: Vec<(u32, &str)> = hunk
+            .lines
+            .iter()
+            .filter_map(|l| l.new_line.map(|n| (n, l.text.trim())))
+            .collect();
+        if let Some(m) =
+            find_context_in_sequence(&seq, &before, &after, needle, anchor.start_line, orig_span)
+        {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn anchor_explicitly_deleted_in_hunk(
+    anchor: &ThreadAnchor,
+    diff: &FileDiff,
+    needle: &[&str],
+) -> bool {
+    for hunk in &diff.hunks {
+        let has_adds = hunk.lines.iter().any(|l| l.kind == DiffLineKind::Add);
+        if has_adds {
+            continue;
+        }
+        let deleted_overlaps = hunk.lines.iter().any(|l| {
+            l.kind == DiffLineKind::Delete
+                && l.old_line
+                    .is_some_and(|o| o >= anchor.start_line && o <= anchor.end_line)
+        });
+        if deleted_overlaps {
+            return true;
+        }
+        if !needle.is_empty() && needle.iter().any(|l| !l.is_empty()) {
+            let deleted_texts: Vec<&str> = hunk
+                .lines
+                .iter()
+                .filter(|l| l.kind == DiffLineKind::Delete)
+                .map(|l| l.text.trim())
+                .collect();
+            if deleted_texts.len() >= needle.len()
+                && deleted_texts.windows(needle.len()).any(|w| w == needle)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn collect_changed_positions(diff: &FileDiff) -> Vec<u32> {
     let mut positions = Vec::new();
     for hunk in &diff.hunks {
@@ -749,22 +1106,235 @@ fn collect_changed_positions(diff: &FileDiff) -> Vec<u32> {
     positions
 }
 
-/// Updates each thread's `drift` against `diffs` and re-anchors `start_line`/`end_line`
-/// when `anchor.symbol_path` matches a moved symbol or `anchor.snippet` is found nearby.
-pub fn recompute_drift(state: &mut ReviewState, diffs: &[FileDiff]) {
+/// 6-tier anchor relocation against `diff` and optional full `file_lines`.
+///
+/// 1. Exact `file_sha` unchanged -> `NoChange`.
+/// 2. Exact original `start_line..=end_line` still matches trimmed `snippet` -> `NoChange`.
+/// 3. Surviving Tree-sitter `symbol_path` + trimmed snippet match inside symbol bounds.
+/// 4. Context match (`context_before` + `context_after`) guarded by `distinct_word_count >= 2`.
+/// 5. Full-file or diff-hunk snippet search guarded by `distinct_word_count >= 2` (nearest to `start_line`).
+/// 6. Explicit terminal classification (`Removed`, `LinesChanged`, `ChangedNearby`, `NotFound`, `FileChanged`).
+pub fn relocate_anchor(
+    anchor: &mut ThreadAnchor,
+    diff: &FileDiff,
+    file_lines: Option<&[String]>,
+    changed_positions: &[u32],
+) -> LineDrift {
+    if diff.status == crate::model::FileStatus::Deleted {
+        return LineDrift::Removed;
+    }
+
+    // Tier 1: Exact file_sha unchanged.
+    if let Some(ref anchor_sha) = anchor.file_sha
+        && !diff.file_sha.is_empty()
+        && anchor_sha == &diff.file_sha
+    {
+        return LineDrift::NoChange;
+    }
+
+    match anchor.kind {
+        crate::model::AnchorKind::File => {
+            anchor.file.clone_from(&diff.path);
+            return LineDrift::FileChanged;
+        }
+        crate::model::AnchorKind::Hunk => {
+            anchor.file.clone_from(&diff.path);
+            return if diff.hunks.iter().any(|h| h.hash == anchor.hunk_hash) {
+                LineDrift::NoChange
+            } else {
+                LineDrift::LinesChanged
+            };
+        }
+        crate::model::AnchorKind::Lines => {}
+    }
+
+    anchor.file.clone_from(&diff.path);
+    let needle: Vec<&str> = anchor.snippet.lines().map(str::trim).collect();
+    let has_snippet = !needle.is_empty() && needle.iter().any(|l| !l.is_empty());
+    let orig_span = anchor.end_line.saturating_sub(anchor.start_line);
+
+    // Tier 2: Exact original start_line..=end_line still matches trimmed snippet.
+    if has_snippet
+        && let Some(current) = exact_lines_at(diff, file_lines, anchor.start_line, anchor.end_line)
+        && current == needle
+    {
+        return LineDrift::NoChange;
+    }
+
+    // Tier 3: Same surviving Tree-sitter symbol_path + trimmed snippet match inside symbol bounds.
+    let matched_symbol = anchor.symbol_path.as_deref().and_then(|sym_path| {
+        diff.symbols
+            .iter()
+            .find(|s| s.id == sym_path && !s.is_removed())
+    });
+
+    if let Some(sym) = matched_symbol {
+        let found = if has_snippet {
+            file_lines
+                .and_then(|lines| {
+                    find_snippet_in_lines(
+                        lines,
+                        &needle,
+                        anchor.start_line,
+                        Some((sym.start_line, sym.end_line)),
+                    )
+                })
+                .or_else(|| {
+                    find_snippet_in_diff(
+                        diff,
+                        &anchor.snippet,
+                        anchor.start_line,
+                        Some((sym.start_line, sym.end_line)),
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some((s, e)) = found {
+            anchor.start_line = s;
+            anchor.end_line = e;
+            return classify_proximity_drift(
+                s,
+                e,
+                changed_positions,
+                Some(sym),
+                anchor,
+                diff,
+            );
+        }
+    }
+
+    // Tier 4: Context match (context_before + context_after) guarded by distinct_word_count >= 2.
+    if let Some(ctx_match) = find_context_match(anchor, diff, file_lines, &needle) {
+        return match ctx_match {
+            ContextMatch::DeletedBetween { at_line } => {
+                anchor.start_line = at_line;
+                anchor.end_line = at_line;
+                LineDrift::Removed
+            }
+            ContextMatch::Found {
+                start,
+                end,
+                snippet_matches,
+            } => {
+                anchor.start_line = start;
+                anchor.end_line = end;
+                if has_snippet && !snippet_matches {
+                    LineDrift::ChangedSince
+                } else {
+                    let nearby = changed_positions.iter().any(|&p| {
+                        p >= start.saturating_sub(NEARBY_LINE_DISTANCE)
+                            && p <= end.saturating_add(NEARBY_LINE_DISTANCE)
+                    });
+                    if nearby {
+                        LineDrift::ChangedNearby
+                    } else {
+                        LineDrift::NoChange
+                    }
+                }
+            }
+        };
+    }
+
+    // Tier 5: Full-file or diff-hunk snippet search guarded by distinct_word_count >= 2.
+    if has_snippet && distinct_word_count(&needle) >= 2 {
+        let found = file_lines
+            .and_then(|lines| find_snippet_in_lines(lines, &needle, anchor.start_line, None))
+            .or_else(|| find_snippet_in_diff(diff, &anchor.snippet, anchor.start_line, None));
+        if let Some((s, e)) = found {
+            anchor.start_line = s;
+            anchor.end_line = e;
+            return classify_proximity_drift(
+                s,
+                e,
+                changed_positions,
+                matched_symbol,
+                anchor,
+                diff,
+            );
+        }
+    }
+
+    // Tier 6: Explicit terminal classification.
+    if anchor
+        .symbol_path
+        .as_deref()
+        .is_some_and(|id| diff.symbols.iter().any(|s| s.id == id && s.is_removed()))
+    {
+        return LineDrift::Removed;
+    }
+
+    if anchor_explicitly_deleted_in_hunk(anchor, diff, &needle) {
+        return LineDrift::Removed;
+    }
+
+    if let Some(sym) = matched_symbol
+        && (anchor.start_line < sym.start_line || anchor.end_line > sym.end_line)
+    {
+        anchor.start_line = sym.start_line;
+        anchor.end_line = sym.start_line.saturating_add(orig_span).min(sym.end_line);
+    }
+
+    let start = anchor.start_line;
+    let end = anchor.end_line;
+    let lines_overlap = changed_positions.iter().any(|&p| p >= start && p <= end);
+    if lines_overlap {
+        return LineDrift::LinesChanged;
+    }
+
+    if file_lines.is_some() && has_snippet {
+        return LineDrift::NotFound;
+    }
+
+    classify_proximity_drift(start, end, changed_positions, matched_symbol, anchor, diff)
+}
+
+fn classify_proximity_drift(
+    start: u32,
+    end: u32,
+    changed_positions: &[u32],
+    matched_symbol: Option<&crate::model::SymbolNode>,
+    anchor: &ThreadAnchor,
+    diff: &FileDiff,
+) -> LineDrift {
+    let lines_overlap = changed_positions.iter().any(|&p| p >= start && p <= end);
+    let changed_nearby = changed_positions.iter().any(|&p| {
+        p >= start.saturating_sub(NEARBY_LINE_DISTANCE)
+            && p <= end.saturating_add(NEARBY_LINE_DISTANCE)
+    }) || matched_symbol.is_some_and(|s| s.change != SymbolChange::Unchanged);
+
+    let hunk_unchanged = !anchor.hunk_hash.is_empty()
+        && diff.hunks.iter().any(|h| h.hash == anchor.hunk_hash);
+
+    if lines_overlap {
+        LineDrift::LinesChanged
+    } else if changed_nearby {
+        LineDrift::ChangedNearby
+    } else if hunk_unchanged && anchor.file_sha.is_none() {
+        LineDrift::NoChange
+    } else {
+        LineDrift::FileChanged
+    }
+}
+
+/// Updates each thread's `drift` against `diffs` and optional full `file_contents` using
+/// the 6-tier relocation pipeline.
+pub fn recompute_drift_with_files(
+    state: &mut ReviewState,
+    diffs: &[FileDiff],
+    file_contents: Option<&HashMap<String, Vec<String>>>,
+) {
     if state.threads.is_empty() {
         return;
     }
-    let mut diff_by_path: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::with_capacity(diffs.len());
+    let mut diff_by_path: HashMap<&str, usize> = HashMap::with_capacity(diffs.len());
     for (idx, d) in diffs.iter().enumerate() {
         diff_by_path.insert(d.path.as_str(), idx);
         if let Some(old) = d.old_path.as_deref() {
             diff_by_path.entry(old).or_insert(idx);
         }
     }
-    let mut changed_positions_cache: std::collections::HashMap<usize, Vec<u32>> =
-        std::collections::HashMap::new();
+    let mut changed_positions_cache: HashMap<usize, Vec<u32>> = HashMap::new();
 
     for thread in &mut state.threads {
         let Some(&diff_idx) = diff_by_path.get(thread.anchor.file.as_str()) else {
@@ -774,106 +1344,25 @@ pub fn recompute_drift(state: &mut ReviewState, diffs: &[FileDiff]) {
             continue;
         };
         let diff = &diffs[diff_idx];
-
-        if let Some(ref anchor_sha) = thread.anchor.file_sha
-            && !diff.file_sha.is_empty()
-            && anchor_sha == &diff.file_sha
-        {
-            if thread.drift != Some(LineDrift::AppliedLocally) {
-                thread.drift = Some(LineDrift::NoChange);
-            }
-            continue;
-        }
-
-        match thread.anchor.kind {
-            crate::model::AnchorKind::File => {
-                thread.anchor.file.clone_from(&diff.path);
-                thread.drift = Some(LineDrift::FileChanged);
-                continue;
-            }
-            crate::model::AnchorKind::Hunk => {
-                thread.anchor.file.clone_from(&diff.path);
-                thread.drift = Some(if diff.hunks.iter().any(|h| h.hash == thread.anchor.hunk_hash) {
-                    LineDrift::NoChange
-                } else {
-                    LineDrift::LinesChanged
-                });
-                continue;
-            }
-            crate::model::AnchorKind::Lines => {}
-        }
-
-        let orig_span = thread
-            .anchor
-            .end_line
-            .saturating_sub(thread.anchor.start_line);
-
-        // 1. Re-anchor via moved symbol (and snippet inside that symbol if available). A symbol
-        // removed from a surviving file has old line numbers, which cannot place the thread.
-        let matched_symbol = thread.anchor.symbol_path.as_deref().and_then(|sym_path| {
-            diff.symbols
-                .iter()
-                .find(|s| s.id == sym_path && (diff.status == crate::model::FileStatus::Deleted || !s.is_removed()))
-        });
-
-        let mut reanchored = false;
-        if let Some(sym) = matched_symbol {
-            if let Some((s, e)) = find_snippet_in_diff(
-                diff,
-                &thread.anchor.snippet,
-                thread.anchor.start_line,
-                Some((sym.start_line, sym.end_line)),
-            ) {
-                thread.anchor.start_line = s;
-                thread.anchor.end_line = e;
-                reanchored = true;
-            } else if thread.anchor.start_line < sym.start_line
-                || thread.anchor.end_line > sym.end_line
-            {
-                thread.anchor.start_line = sym.start_line;
-                thread.anchor.end_line = sym
-                    .start_line
-                    .saturating_add(orig_span)
-                    .min(sym.end_line);
-                reanchored = true;
-            }
-        }
-
-        // 2. Fallback: re-anchor by locating snippet in diff hunks.
-        if !reanchored
-            && let Some((s, e)) =
-                find_snippet_in_diff(diff, &thread.anchor.snippet, thread.anchor.start_line, None)
-        {
-            thread.anchor.start_line = s;
-            thread.anchor.end_line = e;
-        }
-
-        // 3. Classify drift based on proximity of changed lines to the (possibly re-anchored) range.
-        let start = thread.anchor.start_line;
-        let end = thread.anchor.end_line;
+        let file_lines = file_contents
+            .and_then(|map| map.get(&diff.path).or_else(|| map.get(&thread.anchor.file)))
+            .map(Vec::as_slice);
         let changed_positions = changed_positions_cache
             .entry(diff_idx)
             .or_insert_with(|| collect_changed_positions(diff));
 
-        let lines_overlap = changed_positions.iter().any(|&p| p >= start && p <= end);
-        let changed_nearby = changed_positions.iter().any(|&p| {
-            p >= start.saturating_sub(NEARBY_LINE_DISTANCE)
-                && p <= end.saturating_add(NEARBY_LINE_DISTANCE)
-        }) || matched_symbol.is_some_and(|s| s.change != SymbolChange::Unchanged);
-
-        let hunk_unchanged = !thread.anchor.hunk_hash.is_empty()
-            && diff.hunks.iter().any(|h| h.hash == thread.anchor.hunk_hash);
-
-        thread.drift = if lines_overlap {
-            Some(LineDrift::LinesChanged)
-        } else if changed_nearby {
-            Some(LineDrift::ChangedNearby)
-        } else if hunk_unchanged && thread.anchor.file_sha.is_none() {
-            Some(LineDrift::NoChange)
-        } else {
-            Some(LineDrift::FileChanged)
-        };
+        let next_drift = relocate_anchor(&mut thread.anchor, diff, file_lines, changed_positions);
+        if next_drift == LineDrift::NoChange && thread.drift == Some(LineDrift::AppliedLocally) {
+            continue;
+        }
+        thread.drift = Some(next_drift);
     }
+}
+
+/// Updates each thread's `drift` against `diffs` and re-anchors `start_line`/`end_line`
+/// using the 6-tier relocation pipeline.
+pub fn recompute_drift(state: &mut ReviewState, diffs: &[FileDiff]) {
+    recompute_drift_with_files(state, diffs, None);
 }
 
 /// Whether `current`, the lines now at the anchored range, are the code the reviewer selected.
@@ -1007,6 +1496,8 @@ mod tests {
             end_line: end,
             hunk_hash: "hunk-abc".to_string(),
             snippet: "let x = compute();".to_string(),
+            context_before: Vec::new(),
+            context_after: Vec::new(),
             file_sha: Some("sha-old".to_string()),
         }
     }
@@ -1204,6 +1695,8 @@ mod tests {
                 end_line: 6,
                 hunk_hash: "old-h".into(),
                 snippet: "old_code();".into(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
                 file_sha: Some("sha-old".into()),
             },
             ThreadIntent::Fix,
@@ -1328,6 +1821,8 @@ mod tests {
                 end_line: 3,
                 hunk_hash: "h".into(),
                 snippet: "old2\nold3".into(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
                 file_sha: None,
             },
             intent: ThreadIntent::Suggestion,
@@ -1336,6 +1831,8 @@ mod tests {
             suggestion: Some("new2\nnew3a\nnew3b".into()),
             drift: None,
             auto_submit: false,
+            visibility: ThreadVisibility::Private,
+            host_ref: None,
             round: 1,
             created_at: 0,
             replies: Vec::new(),
@@ -1512,6 +2009,8 @@ mod tests {
             end_line: 12,
             hunk_hash: "h1".into(),
             snippet: "fn foo() {}".into(),
+            context_before: Vec::new(),
+            context_after: Vec::new(),
             file_sha: Some("sha1".into()),
         };
         let t_explain = add_thread(
@@ -1563,5 +2062,314 @@ mod tests {
         let restored = reloaded.threads.iter().find(|t| t.id == t_explain).unwrap();
         assert_eq!(restored.status, ThreadStatus::Queued);
         assert!(restored.auto_submit);
+    }
+
+    #[test]
+    fn sync_host_threads_tracks_host_resolved_separately_and_tombstones_missing() {
+        use crate::forge::Comment;
+        use crate::model::HostThreadRef;
+
+        let mut state = Store::fresh("/tmp/repo-sync", VcsKind::Git, DiffScope::Uncommitted, None);
+
+        // Thread 1: HostPosted, locally Resolved, remotely still unresolved -> keeps local Resolved,
+        // updates host_resolved = true once remote resolves.
+        let t1 = add_thread(
+            &mut state,
+            sample_anchor("src/lib.rs", None, 10, 10),
+            ThreadIntent::Fix,
+            "Fix panic".into(),
+            None,
+        );
+        state.threads[0].visibility = ThreadVisibility::HostPosted;
+        state.threads[0].status = ThreadStatus::Resolved;
+        state.threads[0].host_ref = Some(HostThreadRef {
+            pr_number: 42,
+            comment_id: Some("1001".into()),
+            thread_node_id: Some("PRRT_1".into()),
+            host_resolved: false,
+            deleted_on_host: false,
+            posted_at: Some(10),
+        });
+
+        // Thread 2: HostPosted with unsent local reply, deleted on GitHub -> tombstoned & preserved.
+        let t2 = add_thread(
+            &mut state,
+            sample_anchor("src/lib.rs", None, 20, 20),
+            ThreadIntent::Suggestion,
+            "Refactor loop".into(),
+            None,
+        );
+        state.threads[1].visibility = ThreadVisibility::HostPosted;
+        state.threads[1].status = ThreadStatus::Reopened;
+        state.threads[1].replies.push(ThreadReply {
+            author: ReplyAuthor::Human,
+            body: "Unsent follow-up".into(),
+            round: 1,
+            created_at: 20,
+            file_sha: None,
+        });
+        state.threads[1].host_ref = Some(HostThreadRef {
+            pr_number: 42,
+            comment_id: Some("1002".into()),
+            thread_node_id: Some("PRRT_2".into()),
+            host_resolved: false,
+            deleted_on_host: false,
+            posted_at: Some(11),
+        });
+
+        let host_comments = vec![Comment {
+            author: "reviewer".into(),
+            body: "Fix panic".into(),
+            review_state: None,
+            location: None,
+            comment_id: Some("1001".into()),
+            thread_node_id: Some("PRRT_1".into()),
+            resolved: Some(true),
+        }];
+
+        let summary = sync_host_threads(&mut state, 42, &host_comments);
+        assert_eq!(
+            summary,
+            HostSyncSummary {
+                matched: 1,
+                host_resolved_updated: 1,
+                tombstoned: 1,
+            }
+        );
+
+        let th1 = state.threads.iter().find(|t| t.id == t1).unwrap();
+        assert_eq!(th1.status, ThreadStatus::Resolved);
+        assert!(th1.host_ref.as_ref().unwrap().host_resolved);
+        assert!(!th1.host_ref.as_ref().unwrap().deleted_on_host);
+
+        let th2 = state.threads.iter().find(|t| t.id == t2).unwrap();
+        assert_eq!(th2.status, ThreadStatus::Reopened);
+        assert_eq!(th2.replies.len(), 1);
+        assert!(th2.host_ref.as_ref().unwrap().deleted_on_host);
+
+        // Pulling remote unresolved does NOT overwrite local Resolved status on t1.
+        let host_unresolved = vec![Comment {
+            author: "reviewer".into(),
+            body: "Fix panic".into(),
+            review_state: None,
+            location: None,
+            comment_id: Some("1001".into()),
+            thread_node_id: Some("PRRT_1".into()),
+            resolved: Some(false),
+        }];
+        let summary2 = sync_host_threads(&mut state, 42, &host_unresolved);
+        assert_eq!(summary2.host_resolved_updated, 1);
+        assert_eq!(summary2.tombstoned, 0);
+        let th1_after = state.threads.iter().find(|t| t.id == t1).unwrap();
+        assert_eq!(th1_after.status, ThreadStatus::Resolved);
+        assert!(!th1_after.host_ref.as_ref().unwrap().host_resolved);
+    }
+
+    #[test]
+    fn distinct_word_count_ignores_punctuation_and_blank_lines() {
+        assert_eq!(distinct_word_count(&["", "   ", "{", "}", ");", "// ---"]), 0);
+        assert_eq!(distinct_word_count(&["return;", "  return;  "]), 1);
+        assert_eq!(distinct_word_count(&["let x = compute();"]), 3);
+        assert_eq!(distinct_word_count(&["fn foo()", "let bar = 1;"]), 5);
+    }
+
+    #[test]
+    fn six_tier_anchor_relocation_covers_all_tiers_and_guards_weak_context() {
+        let make_diff = |sha: &str, status: FileStatus, hunks: Vec<DiffHunk>, symbols: Vec<SymbolNode>| {
+            FileDiff {
+                path: "src/app.rs".into(),
+                old_path: None,
+                status,
+                importance: FileImportance::Core,
+                muted: false,
+                binary: false,
+                added: 1,
+                deleted: 1,
+                file_sha: sha.into(),
+                hunks,
+                symbols,
+            }
+        };
+
+        // Tier 1: Exact file_sha unchanged -> NoChange.
+        let mut a1 = sample_anchor("src/app.rs", None, 5, 5);
+        a1.file_sha = Some("same-sha".into());
+        let d1 = make_diff("same-sha", FileStatus::Modified, vec![], vec![]);
+        assert_eq!(relocate_anchor(&mut a1, &d1, None, &[]), LineDrift::NoChange);
+
+        // Tier 2: Exact original start_line..=end_line still matches trimmed snippet -> NoChange.
+        let lines_t2: Vec<String> = vec![
+            "fn init() {".into(),
+            "    let a = 1;".into(),
+            "    let x = compute();".into(),
+            "}".into(),
+        ];
+        let mut a2 = sample_anchor("src/app.rs", None, 3, 3);
+        a2.file_sha = Some("old-sha".into());
+        let d2 = make_diff("new-sha", FileStatus::Modified, vec![], vec![]);
+        assert_eq!(
+            relocate_anchor(&mut a2, &d2, Some(&lines_t2), &[1]),
+            LineDrift::NoChange
+        );
+        assert_eq!((a2.start_line, a2.end_line), (3, 3));
+
+        // Tier 3: Surviving symbol_path + trimmed snippet match inside moved symbol bounds.
+        let lines_t3: Vec<String> = vec![
+            "fn filler_a() {}".into(),
+            "fn filler_b() {}".into(),
+            "fn target() {".into(),
+            "    let x = compute();".into(),
+            "}".into(),
+        ];
+        let mut a3 = sample_anchor("src/app.rs", Some("target"), 1, 1);
+        a3.file_sha = Some("old-sha".into());
+        let sym_target = SymbolNode {
+            id: "target".into(),
+            kind: "fn".into(),
+            name: "target".into(),
+            signature: "fn target()".into(),
+            start_line: 3,
+            end_line: 5,
+            depth: 0,
+            change: SymbolChange::Unchanged,
+            added: 0,
+            deleted: 0,
+            span_hash: "s1".into(),
+        };
+        let d3 = make_diff("new-sha", FileStatus::Modified, vec![], vec![sym_target]);
+        assert_eq!(
+            relocate_anchor(&mut a3, &d3, Some(&lines_t3), &[100]),
+            LineDrift::FileChanged
+        );
+        assert_eq!((a3.start_line, a3.end_line), (4, 4));
+
+        // Tier 4: Context match (distinct_word_count >= 2) re-anchors edited line -> ChangedSince.
+        let lines_t4: Vec<String> = vec![
+            "// header".into(),
+            "// extra line".into(),
+            "let token = parse_header(req);".into(),
+            "verify_signature(&token);".into(),
+            "let ok = validate_strict_v2(&token);".into(),
+            "record_audit_event(&token);".into(),
+            "return ok;".into(),
+        ];
+        let mut a4 = sample_anchor("src/app.rs", None, 3, 3);
+        a4.snippet = "let ok = validate_v1(&token);".into();
+        a4.context_before = vec![
+            "let token = parse_header(req);".into(),
+            "verify_signature(&token);".into(),
+        ];
+        a4.context_after = vec![
+            "record_audit_event(&token);".into(),
+            "return ok;".into(),
+        ];
+        let d4 = make_diff("new-sha", FileStatus::Modified, vec![], vec![]);
+        assert_eq!(
+            relocate_anchor(&mut a4, &d4, Some(&lines_t4), &[5]),
+            LineDrift::ChangedSince
+        );
+        assert_eq!((a4.start_line, a4.end_line), (5, 5));
+
+        // Tier 4 guard: `{` / `}` / blank-line context MUST NEVER false-match (distinct_word_count < 2).
+        let lines_weak: Vec<String> = vec![
+            "{".into(),
+            "    unrelated_replacement();".into(),
+            "}".into(),
+            "".into(),
+            "{".into(),
+            "    another_fn();".into(),
+            "}".into(),
+        ];
+        let mut a_weak = sample_anchor("src/app.rs", None, 10, 10);
+        a_weak.snippet = "old_unique_call(alpha, beta);".into();
+        a_weak.context_before = vec!["{".into(), "".into()];
+        a_weak.context_after = vec!["}".into()];
+        let d_weak = make_diff("new-sha", FileStatus::Modified, vec![], vec![]);
+        assert_eq!(
+            relocate_anchor(&mut a_weak, &d_weak, Some(&lines_weak), &[]),
+            LineDrift::NotFound
+        );
+        assert_eq!((a_weak.start_line, a_weak.end_line), (10, 10));
+
+        // Tier 5: Full-file snippet search guarded by distinct_word_count >= 2 (nearest to start_line).
+        let lines_t5: Vec<String> = vec![
+            "let x = compute();".into(), // line 1 (dist 19 from 20)
+            "fn a() {}".into(),
+            "fn b() {}".into(),
+            "fn c() {}".into(),
+            "fn d() {}".into(),
+            "fn e() {}".into(),
+            "fn f() {}".into(),
+            "fn g() {}".into(),
+            "fn h() {}".into(),
+            "fn i() {}".into(),
+            "fn j() {}".into(),
+            "fn k() {}".into(),
+            "fn l() {}".into(),
+            "fn m() {}".into(),
+            "fn n() {}".into(),
+            "fn o() {}".into(),
+            "fn p() {}".into(),
+            "let x = compute();".into(), // line 18 (dist 2 from 20 -> nearest!)
+        ];
+        let mut a5 = sample_anchor("src/app.rs", None, 20, 20);
+        let d5 = make_diff("new-sha", FileStatus::Modified, vec![], vec![]);
+        assert_eq!(
+            relocate_anchor(&mut a5, &d5, Some(&lines_t5), &[100]),
+            LineDrift::FileChanged
+        );
+        assert_eq!((a5.start_line, a5.end_line), (18, 18));
+
+        // Tier 5 guard: punctuation-only snippet `}` must NOT match elsewhere -> NotFound.
+        let mut a5_punct = sample_anchor("src/app.rs", None, 50, 50);
+        a5_punct.snippet = "}".into();
+        assert_eq!(
+            relocate_anchor(&mut a5_punct, &d_weak, Some(&lines_weak), &[]),
+            LineDrift::NotFound
+        );
+
+        // Tier 6a: Deleted file -> Removed.
+        let mut a6_file = sample_anchor("src/app.rs", None, 5, 5);
+        let d6_del = make_diff("new-sha", FileStatus::Deleted, vec![], vec![]);
+        assert_eq!(
+            relocate_anchor(&mut a6_file, &d6_del, None, &[]),
+            LineDrift::Removed
+        );
+
+        // Tier 6b: Pure deletion hunk of anchored lines -> Removed.
+        let mut a6_hunk = sample_anchor("src/app.rs", None, 8, 8);
+        a6_hunk.snippet = "let dead_code = remove_me();".into();
+        let d6_hunk = make_diff(
+            "new-sha",
+            FileStatus::Modified,
+            vec![DiffHunk {
+                header: "@@ -8,1 +8,0 @@".into(),
+                old_start: 8,
+                old_count: 1,
+                new_start: 8,
+                new_count: 0,
+                hash: "hd".into(),
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Delete,
+                    old_line: Some(8),
+                    new_line: None,
+                    text: "let dead_code = remove_me();".into(),
+                }],
+            }],
+            vec![],
+        );
+        assert_eq!(
+            relocate_anchor(&mut a6_hunk, &d6_hunk, Some(&lines_t2), &[8]),
+            LineDrift::Removed
+        );
+
+        // Tier 6c: File changed and neither snippet nor context matched anywhere -> NotFound.
+        let mut a6_nf = sample_anchor("src/app.rs", None, 2, 2);
+        a6_nf.snippet = "let vanished = nowhere_in_file();".into();
+        let d6_nf = make_diff("new-sha", FileStatus::Modified, vec![], vec![]);
+        assert_eq!(
+            relocate_anchor(&mut a6_nf, &d6_nf, Some(&lines_t2), &[]),
+            LineDrift::NotFound
+        );
     }
 }

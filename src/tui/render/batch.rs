@@ -12,6 +12,7 @@ pub(super) fn draw(
     let popup = Popup::picker(area, if edit.is_some() { 80 } else { 96 });
     let width = popup.capacity().width as usize;
     let selected = app.selected_drafts().count();
+    let host_selected = app.selected_host_drafts().count();
     let count = app.pending_send_count();
     let linked = app.preview_agent().is_some();
     let title = if edit.is_some() {
@@ -71,18 +72,46 @@ pub(super) fn draw(
                 crate::model::AnchorKind::File => name.to_owned(),
                 _ => format!("{name}:{}", tr.anchor.start_line),
             };
-            let place_w = if width >= 64 && place.width() + 2 + 15 + 12 <= width {
+            let badge = tr.host_badge();
+            let badge_w = badge.map_or(0, |b| b.width() + 2);
+            let place_w = if width >= 64 && place.width() + badge_w + 2 + 15 + 12 <= width {
                 place.width() + 2
             } else {
                 0
             };
             let first = body.lines().next().unwrap_or_default();
             left.push(Span::styled(
-                truncate_ellipsis(first, width.saturating_sub(15 + place_w)),
+                truncate_ellipsis(first, width.saturating_sub(15 + place_w + badge_w)),
                 if included { text } else { dim },
             ));
-            let right = if place_w > 0 { vec![(place, dim)] } else { Vec::new() };
+            let mut right = Vec::new();
+            if let Some(badge) = badge {
+                let badge_color = match tr.visibility {
+                    crate::model::ThreadVisibility::HostDraft => t.accent,
+                    crate::model::ThreadVisibility::HostPosted => {
+                        if tr.host_ref.as_ref().is_some_and(|r| r.deleted_on_host) {
+                            t.deleted_fg
+                        } else {
+                            t.added_fg
+                        }
+                    }
+                    crate::model::ThreadVisibility::Private => t.text_dim,
+                };
+                right.push((badge.to_owned(), Style::default().fg(badge_color)));
+            }
+            if place_w > 0 {
+                right.push((place, dim));
+            }
             lines.push(spread(left, right, width).style(list_selection_style(t, active, true)));
+            if tr.is_host_draft()
+                && let crate::forge::PublishCheck::FileFallback { reason } =
+                    crate::forge::validate_pr_anchor(&tr.anchor, &app.diffs)
+            {
+                lines.extend(detail(
+                    &format!("⚠ GH fallback: {reason}"),
+                    Style::default().fg(t.changed_fg),
+                ));
+            }
             if app.batch.expanded.contains(&tr.id) {
                 lines.extend(detail(&format!("{}  {}", tr.id, tr.anchor.location()), dim));
                 lines.extend(detail(&tr.body, text));
@@ -133,7 +162,7 @@ pub(super) fn draw(
         vec![(KeyCode::Enter, " Enter  Save note ".into()), (KeyCode::Esc, "Esc cancel".into())]
     } else if app.batch.publish_confirm {
         vec![
-            (KeyCode::Enter, format!(" Enter  Post {selected} to PR ")),
+            (KeyCode::Enter, format!(" Enter  Post {host_selected} to PR ")),
             (KeyCode::Esc, "Esc cancel".into()),
         ]
     } else {
@@ -209,7 +238,7 @@ pub(super) fn draw(
             Line::styled(
                 format!(
                     "!  Post {} to GitHub PR?  Enter confirm · Esc cancel",
-                    plural(selected, "selected thread")
+                    plural(host_selected, "GH draft")
                 ),
                 warn,
             )

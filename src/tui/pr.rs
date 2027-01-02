@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 const CI_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const JOB_LOG_POLL_INTERVAL: Duration = Duration::from_secs(5);
+pub(super) const PR_IDLE_PAUSE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CiState {
@@ -77,6 +78,7 @@ pub(super) struct Panel {
     response: Response,
     refreshing: Option<Receiver<Result<PullRequest>>>,
     next_poll: Option<Instant>,
+    idle_paused: bool,
 }
 
 #[derive(Default)]
@@ -354,6 +356,7 @@ impl Panel {
             response: Response::Loading(rx),
             refreshing: None,
             next_poll: None,
+            idle_paused: false,
         }
     }
 
@@ -423,6 +426,9 @@ impl Panel {
     }
 
     pub(super) fn poll_deadline(&self) -> Option<Instant> {
+        if self.idle_paused {
+            return None;
+        }
         let pr_poll = if self.refreshing.is_some() || matches!(self.response, Response::Loading(_))
         {
             None
@@ -437,6 +443,22 @@ impl Panel {
             }
         });
         [pr_poll, log_poll].into_iter().flatten().min()
+    }
+
+    pub(super) fn resume_from_idle(&mut self, now: Instant) {
+        if !self.idle_paused {
+            return;
+        }
+        self.idle_paused = false;
+        if matches!(self.ci_state(), Some(CiState::Pending { .. })) && self.refreshing.is_none() {
+            self.next_poll = Some(now);
+        }
+        if let Some(log) = &mut self.job_log
+            && log.pending
+            && log.loading.is_none()
+        {
+            log.next_poll = Some(now);
+        }
     }
 
     pub(super) fn ci_state(&self) -> Option<CiState> {
@@ -462,6 +484,7 @@ impl Panel {
     pub(super) fn cancel_polling(&mut self) {
         self.refreshing = None;
         self.next_poll = None;
+        self.idle_paused = false;
         if let Some(log) = &mut self.job_log {
             log.loading = None;
             log.next_poll = None;
@@ -470,10 +493,20 @@ impl Panel {
 
     fn schedule_ci_poll(&mut self, now: Instant) {
         if matches!(self.ci_state(), Some(CiState::Pending { .. })) {
-            self.next_poll = Some(now + CI_POLL_INTERVAL);
+            let interval = crate::forge::recommended_poll_interval(
+                CI_POLL_INTERVAL,
+                &crate::forge::current_rate_limit(),
+                super::unix_now(),
+            );
+            self.next_poll = Some(now + interval);
         } else {
             self.next_poll = None;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_idle_paused_for_test(&self) -> bool {
+        self.idle_paused
     }
 
     #[cfg(test)]
@@ -617,6 +650,22 @@ impl App {
         });
     }
 
+    fn sync_pr_host_threads(&mut self, pr: &PullRequest) {
+        if pr
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Inline comments unavailable"))
+        {
+            return;
+        }
+        let summary = crate::store::sync_host_threads(&mut self.state, pr.number, &pr.discussion);
+        if (summary.host_resolved_updated > 0 || summary.tombstoned > 0)
+            && let Some(store) = &self.store
+        {
+            let _ = store.save(&self.state);
+        }
+    }
+
     pub(super) fn resize_pr(&mut self, width: u16) {
         let mut pr = std::mem::take(&mut self.pr);
         pr.resize(width, self);
@@ -627,7 +676,7 @@ impl App {
         self.poll_pr_at(Instant::now())
     }
 
-    fn poll_pr_at(&mut self, now: Instant) -> bool {
+    pub(super) fn poll_pr_at(&mut self, now: Instant) -> bool {
         let mut changed = false;
 
         if let Response::Loading(rx) = &self.pr.response {
@@ -641,6 +690,9 @@ impl App {
             if self.overlay != Overlay::PullRequest {
                 self.pr = Panel::default();
                 return false;
+            }
+            if let Ok(pr) = &data {
+                self.sync_pr_host_threads(pr);
             }
             self.pr.response = Response::Ready(Box::new(Page {
                 data,
@@ -659,6 +711,17 @@ impl App {
         if self.overlay != Overlay::PullRequest {
             self.pr.cancel_polling();
             return false;
+        }
+
+        let is_idle = now.saturating_duration_since(self.last_activity) >= PR_IDLE_PAUSE;
+        if is_idle {
+            if !self.pr.idle_paused {
+                self.pr.idle_paused = true;
+                changed = true;
+            }
+        } else if self.pr.idle_paused {
+            self.pr.resume_from_idle(now);
+            changed = true;
         }
 
         if let Some(job) = &self.pr.action_job {
@@ -719,7 +782,12 @@ impl App {
                             log.scroll = log.scroll.min(max);
                         }
                         log.next_poll = if log.pending {
-                            Some(now + JOB_LOG_POLL_INTERVAL)
+                            let interval = crate::forge::recommended_poll_interval(
+                                JOB_LOG_POLL_INTERVAL,
+                                &crate::forge::current_rate_limit(),
+                                super::unix_now(),
+                            );
+                            Some(now + interval)
                         } else {
                             None
                         };
@@ -729,14 +797,19 @@ impl App {
                         log.loading = None;
                         log.error = Some(format!("{e}"));
                         log.next_poll = if log.pending {
-                            Some(now + JOB_LOG_POLL_INTERVAL)
+                            let interval = crate::forge::recommended_poll_interval(
+                                JOB_LOG_POLL_INTERVAL,
+                                &crate::forge::current_rate_limit(),
+                                super::unix_now(),
+                            );
+                            Some(now + interval)
                         } else {
                             None
                         };
                         changed = true;
                     }
                 }
-            } else if log.next_poll.is_some_and(|deadline| now >= deadline) {
+            } else if !is_idle && log.next_poll.is_some_and(|deadline| now >= deadline) {
                 log.next_poll = None;
                 let check_idx = log.check_index;
                 if log.pending {
@@ -755,6 +828,7 @@ impl App {
                 }
                 Ok(Ok(pr)) => {
                     self.pr.refreshing = None;
+                    self.sync_pr_host_threads(&pr);
                     if let Some(log) = &mut self.pr.job_log
                         && let Some(check) = pr.checks.get(log.check_index)
                     {
@@ -788,10 +862,11 @@ impl App {
             }
         }
 
-        if self
-            .pr
-            .next_poll
-            .is_some_and(|deadline| now >= deadline)
+        if !is_idle
+            && self
+                .pr
+                .next_poll
+                .is_some_and(|deadline| now >= deadline)
         {
             self.pr.next_poll = None;
             if matches!(self.pr.ci_state(), Some(CiState::Pending { .. }))
@@ -1187,7 +1262,9 @@ impl App {
 fn draw_job_log(frame: &mut Frame<'_>, area: Rect, app: &App, log: &JobLogView) {
     let popup = Popup::picker(area, 112);
     let t = &app.theme;
-    let state = if log.loading.is_some() {
+    let state = if app.pr.idle_paused {
+        " · PR sync paused (idle)"
+    } else if log.loading.is_some() {
         " · loading…"
     } else if log.pending {
         " · live"
@@ -1326,6 +1403,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         if let Some(note) = &page.notice {
             hint = note.clone();
+        } else if app.pr.idle_paused {
+            hint = format!("PR sync paused (idle) · {hint}");
+        } else if crate::forge::is_rate_limited(&crate::forge::current_rate_limit()) {
+            hint = format!("rate limit low · {hint}");
         }
     }
     if let Some(lookup) = &app.pr.lookup {

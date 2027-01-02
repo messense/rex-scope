@@ -263,6 +263,9 @@ pub enum LineDrift {
     ChangedNearby,
     FileChanged,
     AppliedLocally,
+    ChangedSince,
+    Removed,
+    NotFound,
 }
 
 impl LineDrift {
@@ -273,6 +276,9 @@ impl LineDrift {
             Self::ChangedNearby => "changed nearby",
             Self::FileChanged => "file changed",
             Self::AppliedLocally => "applied locally",
+            Self::ChangedSince => "changed since",
+            Self::Removed => "removed",
+            Self::NotFound => "not found",
         }
     }
 }
@@ -297,6 +303,10 @@ pub struct ThreadAnchor {
     pub end_line: u32,
     pub hunk_hash: String,
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_before: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_after: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_sha: Option<String>,
 }
@@ -320,6 +330,8 @@ impl ThreadAnchor {
             end_line: 0,
             hunk_hash: String::new(),
             snippet: String::new(),
+            context_before: Vec::new(),
+            context_after: Vec::new(),
             file_sha: Some(file.file_sha.clone()),
         }
     }
@@ -407,6 +419,40 @@ impl AgentNote {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadVisibility {
+    #[default]
+    Private,
+    HostDraft,
+    HostPosted,
+}
+
+impl ThreadVisibility {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::HostDraft => "GH draft",
+            Self::HostPosted => "GH posted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostThreadRef {
+    pub pr_number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_node_id: Option<String>,
+    #[serde(default)]
+    pub host_resolved: bool,
+    #[serde(default)]
+    pub deleted_on_host: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posted_at: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,6 +468,10 @@ pub struct ReviewThread {
     pub drift: Option<LineDrift>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_submit: bool,
+    #[serde(default)]
+    pub visibility: ThreadVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ref: Option<HostThreadRef>,
     pub round: u32,
     pub created_at: u64,
     #[serde(default)]
@@ -433,6 +483,54 @@ impl ReviewThread {
     /// from the queue once the target agent becomes idle.
     pub fn wants_auto_submit(&self) -> bool {
         self.auto_submit
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.visibility == ThreadVisibility::Private
+    }
+
+    pub fn is_host_draft(&self) -> bool {
+        self.visibility == ThreadVisibility::HostDraft
+    }
+
+    pub fn is_host_posted(&self) -> bool {
+        self.visibility == ThreadVisibility::HostPosted
+    }
+
+    /// Promotes a `Private` thread to `HostDraft`. `Question` and `Explain` threads always
+    /// start `Private` and can only become `HostDraft` via this explicit user action.
+    pub fn promote_to_host_draft(&mut self) -> bool {
+        if self.visibility == ThreadVisibility::Private {
+            self.visibility = ThreadVisibility::HostDraft;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Demotes a `HostDraft` thread back to `Private`. Cannot demote `HostPosted` threads.
+    pub fn demote_to_private(&mut self) -> bool {
+        if self.visibility == ThreadVisibility::HostDraft {
+            self.visibility = ThreadVisibility::Private;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Concise badge for non-private threads; `None` for `Private` threads.
+    pub fn host_badge(&self) -> Option<&'static str> {
+        match self.visibility {
+            ThreadVisibility::Private => None,
+            ThreadVisibility::HostDraft => Some("GH draft"),
+            ThreadVisibility::HostPosted => {
+                if self.host_ref.as_ref().is_some_and(|r| r.deleted_on_host) {
+                    Some("deleted on GH")
+                } else {
+                    Some("GH posted")
+                }
+            }
+        }
     }
 }
 
@@ -861,5 +959,62 @@ pub fn review_key(file: &str, symbol_path: Option<&str>) -> String {
     match symbol_path {
         Some(sym) => format!("{file}::{sym}"),
         None => format!("{file}::__file__"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_visibility_defaults_private_and_deserializes_legacy_json() {
+        let legacy = serde_json::json!({
+            "id": "T1",
+            "anchor": {
+                "file": "src/lib.rs",
+                "start_line": 10,
+                "end_line": 10,
+                "hunk_hash": "abc",
+                "snippet": "let x = 1;"
+            },
+            "intent": "question",
+            "status": "draft",
+            "body": "Why?",
+            "round": 1,
+            "created_at": 100
+        });
+        let mut thread: ReviewThread = serde_json::from_value(legacy).unwrap();
+        assert!(thread.is_private());
+        assert!(!thread.is_host_draft());
+        assert!(!thread.is_host_posted());
+        assert_eq!(thread.host_badge(), None);
+        assert!(thread.host_ref.is_none());
+        assert_eq!(ThreadVisibility::Private.label(), "private");
+        assert_eq!(ThreadVisibility::HostDraft.label(), "GH draft");
+        assert_eq!(ThreadVisibility::HostPosted.label(), "GH posted");
+
+        assert!(!thread.demote_to_private());
+        assert!(thread.promote_to_host_draft());
+        assert!(thread.is_host_draft());
+        assert_eq!(thread.host_badge(), Some("GH draft"));
+        assert!(!thread.promote_to_host_draft());
+
+        assert!(thread.demote_to_private());
+        assert!(thread.is_private());
+
+        // HostPosted cannot be demoted or promoted.
+        thread.visibility = ThreadVisibility::HostPosted;
+        thread.host_ref = Some(HostThreadRef {
+            pr_number: 42,
+            comment_id: Some("999".into()),
+            ..Default::default()
+        });
+        assert!(thread.is_host_posted());
+        assert_eq!(thread.host_badge(), Some("GH posted"));
+        assert!(!thread.demote_to_private());
+        assert!(!thread.promote_to_host_draft());
+
+        thread.host_ref.as_mut().unwrap().deleted_on_host = true;
+        assert_eq!(thread.host_badge(), Some("deleted on GH"));
     }
 }

@@ -95,6 +95,24 @@ impl InlineComposer {
                 ));
             }
             lines.push(heading);
+            if let ComposerMode::NewThread { anchor, .. } = &comp.mode {
+                let editing_host_draft = comp
+                    .editing
+                    .as_ref()
+                    .and_then(|id| app.state.threads.iter().find(|t| &t.id == id))
+                    .is_some_and(ReviewThread::is_host_draft);
+                let multi_line = anchor.kind == AnchorKind::Lines && anchor.end_line > anchor.start_line;
+                if (editing_host_draft || multi_line)
+                    && let crate::forge::PublishCheck::FileFallback { reason } =
+                        crate::forge::validate_pr_anchor(anchor, &app.diffs)
+                {
+                    let note = truncate_ellipsis(
+                        &format!("⚠ PR fallback: {reason}"),
+                        width,
+                    );
+                    lines.push(Line::styled(note, Style::default().fg(theme.changed_fg)));
+                }
+            }
             if roomy {
                 lines.push(Line::default());
             }

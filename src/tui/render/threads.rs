@@ -5,6 +5,23 @@ fn summary(thread: &ReviewThread, theme: &Theme, width: usize, selected: bool) -
     let color = |s| if selected { style } else { s };
     let (status, status_style) = cards::status_label(theme, thread)
         .unwrap_or_else(|| ("replied".into(), Style::default().fg(theme.accent)));
+    let (status, status_style) = match thread.host_badge() {
+        Some(badge) => {
+            let color = match thread.visibility {
+                crate::model::ThreadVisibility::HostDraft => theme.accent,
+                crate::model::ThreadVisibility::HostPosted => {
+                    if thread.host_ref.as_ref().is_some_and(|r| r.deleted_on_host) {
+                        theme.deleted_fg
+                    } else {
+                        theme.added_fg
+                    }
+                }
+                crate::model::ThreadVisibility::Private => theme.text_dim,
+            };
+            (format!("{badge} · {status}"), Style::default().fg(color))
+        }
+        None => (status, status_style),
+    };
     let location = thread.anchor.location();
     let id = format!(
         "{} {:<4}",
@@ -116,7 +133,7 @@ fn actions(thread: &ReviewThread, width: usize) -> String {
         keys.push("R reopen");
     }
     if thread.status.is_pending_send() {
-        keys.extend(["p send", "y copy"]);
+        keys.extend(["G GH draft", "p send", "y copy"]);
     }
     let close = "Esc close";
     let mut room = width.saturating_sub(close.len());
@@ -193,11 +210,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, selected: usize
     let drift = thread
         .drift
         .map_or_else(String::new, |d| format!("  {}", d.label()));
+    let vis = thread
+        .host_badge()
+        .map_or_else(String::new, |b| format!("  [{b}]"));
     let title = format!(
-        " {}  {}  {}{}",
+        " {}  {}  {}{}{}",
         thread.id,
         thread.intent.label(),
         thread.anchor.location(),
+        vis,
         drift
     );
     let heading = truncate_ellipsis(title.trim_end(), width.saturating_sub(page.width() + 2));

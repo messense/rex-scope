@@ -1155,6 +1155,7 @@ pub struct App {
     pub status_message: Option<String>,
     status_severity: status::StatusSeverity,
     status_deadline: Option<Instant>,
+    pub(super) last_activity: Instant,
     rounds: Option<rounds::Panel>,
     pub should_quit: bool,
     pub explicit_quit: bool,
@@ -1296,6 +1297,7 @@ impl App {
             status_message: None,
             status_severity: status::StatusSeverity::default(),
             status_deadline: None,
+            last_activity: Instant::now(),
             rounds: None,
             should_quit: false,
             explicit_quit: false,
@@ -2973,7 +2975,16 @@ impl App {
         self.show_status(progress);
     }
 
+    pub(super) fn note_activity(&mut self) {
+        let now = Instant::now();
+        self.last_activity = now;
+        if self.overlay == Overlay::PullRequest {
+            self.pr.resume_from_idle(now);
+        }
+    }
+
     pub fn on_resize(&mut self, width: u16) {
+        self.note_activity();
         self.display.wrap_offset = 0;
         let reflow = self.view_mode != ViewMode::SymbolTree
             && self.effective_diff_layout(self.last_width) != self.effective_diff_layout(width);
@@ -4470,6 +4481,7 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: String) {
+        self.note_activity();
         if let Some(comp) = self.composer.as_mut() {
             comp.current_buffer_mut()
                 .insert(&input::clean_paste(&text, true));
@@ -4526,6 +4538,7 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return;
         }
+        self.note_activity();
 
         let key = if self.has_active_text_input() {
             key
@@ -4844,6 +4857,7 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        self.note_activity();
         if self.nav.draft.is_some() || self.goto_line.is_some() {
             return;
         }
@@ -7586,6 +7600,7 @@ impl App {
         match key.code {
             KeyCode::Char('e') => self.change_draft(selected, false),
             KeyCode::Delete | KeyCode::Char('D') => self.change_draft(selected, true),
+            KeyCode::Char('G') => self.toggle_thread_visibility(selected),
             KeyCode::Char('p') => self.open_preview(),
             KeyCode::Char('y') => self.copy_review(),
             KeyCode::Esc | KeyCode::Char('d') | KeyCode::Char('q') => {
@@ -8040,6 +8055,51 @@ impl App {
         }
     }
 
+    fn populate_anchor_context(&self, anchor: &mut ThreadAnchor) {
+        if anchor.kind != AnchorKind::Lines || anchor.start_line == 0 || anchor.end_line < anchor.start_line {
+            return;
+        }
+        let owned_lines: Option<Vec<String>>;
+        let file_lines: Option<&[String]> = if let Some(cached) = self.file_lines_cache.get(&anchor.file) {
+            Some(cached.as_slice())
+        } else if let Ok(content) = self.read_view_file(&anchor.file) {
+            owned_lines = Some(content.lines().map(str::to_owned).collect());
+            owned_lines.as_deref()
+        } else {
+            None
+        };
+        if let Some(lines) = file_lines {
+            let start_idx = (anchor.start_line - 1) as usize;
+            let end_idx = (anchor.end_line as usize).min(lines.len());
+            if start_idx <= lines.len() {
+                let before_lo = start_idx.saturating_sub(2);
+                anchor.context_before = lines[before_lo..start_idx].to_vec();
+            }
+            if end_idx < lines.len() {
+                let after_hi = (end_idx + 2).min(lines.len());
+                anchor.context_after = lines[end_idx..after_hi].to_vec();
+            }
+            return;
+        }
+        // Fallback: extract up to 2 neighboring lines from the active file's diff hunks.
+        if let Some(file) = self.diffs.iter().find(|d| d.path == anchor.file) {
+            let mut by_line: BTreeMap<u32, &str> = BTreeMap::new();
+            for hunk in &file.hunks {
+                for l in &hunk.lines {
+                    if let Some(nl) = l.new_line {
+                        by_line.insert(nl, l.text.as_str());
+                    }
+                }
+            }
+            anchor.context_before = (anchor.start_line.saturating_sub(2)..anchor.start_line)
+                .filter_map(|ln| by_line.get(&ln).map(|s| (*s).to_owned()))
+                .collect();
+            anchor.context_after = (anchor.end_line.saturating_add(1)..=anchor.end_line.saturating_add(2))
+                .filter_map(|ln| by_line.get(&ln).map(|s| (*s).to_owned()))
+                .collect();
+        }
+    }
+
     fn build_anchor_at_cursor(
         &self,
         prefer_left_in_split: bool,
@@ -8051,6 +8111,7 @@ impl App {
                 file.symbols.iter().any(|symbol| symbol.id == *id && symbol.kind == LOOSE_KIND)
             })
         });
+        self.populate_anchor_context(&mut anchor);
         Some((anchor, kind))
     }
 
@@ -8092,6 +8153,8 @@ impl App {
                             end_line: ln,
                             hunk_hash: hunk_hash.clone(),
                             snippet: text.clone(),
+                            context_before: Vec::new(),
+                            context_after: Vec::new(),
                             file_sha: Some(file.file_sha.clone()),
                         },
                         Some(*kind),
@@ -8114,6 +8177,8 @@ impl App {
                             end_line: sym.end_line,
                             hunk_hash,
                             snippet: sym.signature.clone(),
+                            context_before: Vec::new(),
+                            context_after: Vec::new(),
                             file_sha: Some(file.file_sha.clone()),
                         },
                         None,
@@ -8153,6 +8218,8 @@ impl App {
                                     end_line: ln,
                                     hunk_hash: side.hunk_hash.clone(),
                                     snippet: side.text.clone(),
+                                    context_before: Vec::new(),
+                                    context_after: Vec::new(),
                                     file_sha: Some(file.file_sha.clone()),
                                 },
                                 Some(side.kind),
@@ -8188,6 +8255,8 @@ impl App {
                                 end_line: ln,
                                 hunk_hash: hunk_hash.clone(),
                                 snippet: text.clone(),
+                                context_before: Vec::new(),
+                                context_after: Vec::new(),
                                 file_sha: Some(file.file_sha.clone()),
                             },
                             Some(*kind),
@@ -8205,6 +8274,8 @@ impl App {
                             end_line: sym.end_line,
                             hunk_hash: sym.span_hash.clone(),
                             snippet: sym.signature.clone(),
+                            context_before: Vec::new(),
+                            context_after: Vec::new(),
                             file_sha: Some(file.file_sha.clone()),
                         },
                         None,
@@ -8335,6 +8406,8 @@ impl App {
                 end_line,
                 hunk_hash: first_hash.unwrap_or_else(|| file.file_sha.clone()),
                 snippet: snippet_lines.join("\n"),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
                 file_sha: Some(file.file_sha.clone()),
             },
             first_kind,
@@ -9195,7 +9268,7 @@ impl App {
             }
         }
         let threads_before = self.state.threads.clone();
-        store::recompute_drift(&mut self.state, &self.diffs);
+        self.recompute_thread_drift();
         if self.state.threads != threads_before {
             let _ = self.save_review();
         }
@@ -9215,6 +9288,39 @@ impl App {
         } else if self.symbol_row_cursor >= sym_rows_len {
             self.symbol_row_cursor = sym_rows_len - 1;
         }
+    }
+
+    fn recompute_thread_drift(&mut self) {
+        if self.state.threads.is_empty() {
+            return;
+        }
+        let mut files: HashMap<String, Vec<String>> = HashMap::new();
+        for thread in &self.state.threads {
+            let path = &thread.anchor.file;
+            if files.contains_key(path) {
+                continue;
+            }
+            let needs_file = self.diffs.iter().any(|d| {
+                (d.path == *path || d.old_path.as_deref() == Some(path.as_str()))
+                    && thread.anchor.file_sha.as_deref() != Some(d.file_sha.as_str())
+            });
+            if !needs_file {
+                continue;
+            }
+            if let Some(cached) = self.file_lines_cache.get(path) {
+                files.insert(path.clone(), cached.clone());
+            } else if let Ok(content) = self.read_view_file(path) {
+                files.insert(
+                    path.clone(),
+                    content.lines().map(str::to_owned).collect(),
+                );
+            }
+        }
+        store::recompute_drift_with_files(
+            &mut self.state,
+            &self.diffs,
+            (!files.is_empty()).then_some(&files),
+        );
     }
 
     pub fn reload_all(&mut self, harvest_replies: bool) {
@@ -9365,7 +9471,7 @@ impl App {
         }
 
         let threads_before = self.state.threads.clone();
-        store::recompute_drift(&mut self.state, &self.diffs);
+        self.recompute_thread_drift();
 
         let mut harvested = 0usize;
         if harvest_replies
@@ -11406,6 +11512,8 @@ mod unit_tests {
                 hunk_hash: String::new(),
                 file_sha: None,
                 snippet: String::new(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
             },
             intent: ThreadIntent::Question,
             status: ThreadStatus::NeedsHuman,
@@ -11413,6 +11521,8 @@ mod unit_tests {
             suggestion: None,
             drift: None,
             auto_submit: false,
+            visibility: crate::model::ThreadVisibility::Private,
+            host_ref: None,
             round: 1,
             created_at: 0,
             replies: vec![],
@@ -11469,5 +11579,65 @@ mod unit_tests {
         // 5. Closing PR overlay stops reporting PR CI status.
         app.overlay = Overlay::None;
         assert_eq!(app.build_osc7501_report().state, Osc7501State::Idle);
+    }
+
+    #[test]
+    fn pr_polling_pauses_after_idle_and_resumes_on_user_event() {
+        use crate::forge::{Check, PullRequest, PullRequestTarget};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::with_root(tmp.path().join("state"));
+        let state = store
+            .load_or_create(
+                tmp.path().to_str().unwrap(),
+                crate::model::VcsKind::Git,
+                None,
+                Some(DiffScope::Uncommitted),
+            )
+            .unwrap();
+        let repo = RepoContext {
+            root: tmp.path().to_path_buf(),
+            vcs: crate::model::VcsKind::Git,
+            default_branch: None,
+        };
+        let mut app = App::new(repo, store, state, Vec::new(), None, 120, &LaunchOptions::default());
+        app.overlay = Overlay::PullRequest;
+        let (tx, rx) = mpsc::channel();
+        app.pr = pr::Panel::receiving(PullRequestTarget::Current, rx);
+        tx.send(Ok(PullRequest {
+            number: 42,
+            title: "Idle test".into(),
+            url: "https://github.com/org/repo/pull/42".into(),
+            author: "dev".into(),
+            state: "OPEN".into(),
+            source: "feat".into(),
+            target: "main".into(),
+            head_sha: Some("abc".into()),
+            body: String::new(),
+            checks: vec![Check {
+                name: "ci".into(),
+                status: "IN_PROGRESS".into(),
+                ..Default::default()
+            }],
+            discussion: Vec::new(),
+            warnings: Vec::new(),
+            allow_local_jumps: true,
+        }))
+        .unwrap();
+        assert!(app.poll_pr());
+        assert!(!app.pr.is_idle_paused_for_test());
+        assert!(app.pr.poll_deadline().is_some());
+
+        // Advance time past PR_IDLE_PAUSE: polling pauses and no refresh is started.
+        let future = app.last_activity + pr::PR_IDLE_PAUSE + Duration::from_secs(1);
+        assert!(app.poll_pr_at(future));
+        assert!(app.pr.is_idle_paused_for_test());
+        assert!(app.pr.poll_deadline().is_none());
+        assert!(!app.pr.is_refreshing());
+
+        // User event immediately resumes polling.
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert!(!app.pr.is_idle_paused_for_test());
+        assert!(app.pr.poll_deadline().is_some());
     }
 }

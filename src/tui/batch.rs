@@ -1,7 +1,26 @@
 use super::*;
-use crate::forge::{Forge, GitHub};
-use crate::model::ReviewVerdict;
+use crate::forge::{Forge, GitHub, PostedCommentRef, PublishCheck, validate_pr_anchor};
+use crate::model::{HostThreadRef, ReviewVerdict, ThreadVisibility};
 use crate::rex::Delivery;
+
+pub(super) enum PublishUpdate {
+    Posted {
+        thread_id: ThreadId,
+        pr_number: u64,
+        posted: PostedCommentRef,
+    },
+    Failed {
+        thread_id: ThreadId,
+        error: String,
+    },
+    Finished {
+        pr_number: u64,
+        posted: usize,
+        skipped: usize,
+        failed: usize,
+    },
+    Fatal(String),
+}
 
 #[derive(Default)]
 pub(super) struct Batch {
@@ -13,7 +32,7 @@ pub(super) struct Batch {
     pub offer: Option<QueueOffer>,
     pub verdict: Option<ReviewVerdict>,
     pub publish_confirm: bool,
-    pub publishing: Option<mpsc::Receiver<Result<String>>>,
+    pub publishing: Option<mpsc::Receiver<PublishUpdate>>,
 }
 
 pub(super) struct QueueOffer {
@@ -45,6 +64,50 @@ impl App {
             .threads
             .iter()
             .filter(|t| t.status.is_pending_send() && self.batch.includes(&t.id))
+    }
+
+    pub(super) fn selected_host_drafts(&self) -> impl Iterator<Item = &ReviewThread> {
+        self.selected_drafts().filter(|t| {
+            t.is_host_draft()
+                && t.host_ref
+                    .as_ref()
+                    .and_then(|r| r.comment_id.as_ref())
+                    .is_none()
+        })
+    }
+
+    pub(super) fn toggle_thread_visibility(&mut self, selected: usize) {
+        let Some(thread) = self.state.threads.get(selected) else {
+            return;
+        };
+        if thread.is_host_posted() {
+            self.show_status("Already posted to GitHub PR; cannot demote to private.".into());
+            return;
+        }
+        if !thread.status.is_pending_send() {
+            self.show_status("Only pending draft threads can toggle GitHub visibility.".into());
+            return;
+        }
+        let before = self.state.threads.clone();
+        let (id, promoted) = {
+            let tr = &mut self.state.threads[selected];
+            let promoted = if tr.is_private() {
+                tr.promote_to_host_draft()
+            } else {
+                !tr.demote_to_private()
+            };
+            (tr.id.clone(), promoted)
+        };
+        if let Err(err) = self.save_batch_edits(&before) {
+            self.state.threads = before;
+            self.show_error(format!("Could not update visibility: {err}"));
+            return;
+        }
+        if promoted {
+            self.show_status(format!("Promoted {id} to GH draft · Ctrl+G in Send to post"));
+        } else {
+            self.show_status(format!("Demoted {id} to private (agent-only)"));
+        }
     }
 
     fn pending_ids(&self) -> Vec<ThreadId> {
@@ -200,6 +263,11 @@ impl App {
                 self.show_status("Already publishing to GitHub PR…".into());
             } else if self.selected_drafts().next().is_none() {
                 self.show_status("No threads selected.".into());
+            } else if self.selected_host_drafts().next().is_none() {
+                self.show_status(
+                    "No GH drafts selected · press G to promote drafts (private question/explain threads stay local)"
+                        .into(),
+                );
             } else {
                 self.batch.offer = None;
                 self.batch.publish_confirm = true;
@@ -246,6 +314,16 @@ impl App {
                         scroll: usize::MAX,
                         edit: None,
                     };
+                }
+            }
+            KeyCode::Char('G') => {
+                if let Some(i) = self
+                    .state
+                    .threads
+                    .iter()
+                    .position(|t| Some(&t.id) == current.as_ref())
+                {
+                    self.toggle_thread_visibility(i);
                 }
             }
             KeyCode::Delete | KeyCode::Char('D') => {
@@ -304,47 +382,137 @@ impl App {
     }
 
     pub(super) fn poll_batch_publish(&mut self) -> bool {
-        let Some(rx) = &self.batch.publishing else {
+        let mut updates = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.batch.publishing {
+            loop {
+                match rx.try_recv() {
+                    Ok(update) => updates.push(update),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        } else {
             return false;
-        };
-        match rx.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => false,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.batch.publishing = None;
-                self.show_error("GitHub PR publish stopped unexpectedly.".into());
-                true
+        }
+        if updates.is_empty() && !disconnected {
+            return false;
+        }
+        let mut first_error: Option<(ThreadId, String)> = None;
+        let mut finished = false;
+        for update in updates {
+            match update {
+                PublishUpdate::Posted {
+                    thread_id,
+                    pr_number,
+                    posted,
+                } => {
+                    self.record_host_posted(&thread_id, pr_number, posted);
+                }
+                PublishUpdate::Failed { thread_id, error } => {
+                    if first_error.is_none() {
+                        first_error = Some((thread_id, error));
+                    }
+                }
+                PublishUpdate::Finished {
+                    pr_number,
+                    posted,
+                    skipped,
+                    failed,
+                } => {
+                    finished = true;
+                    self.batch.publishing = None;
+                    if failed == 0 {
+                        let skip_note = if skipped > 0 {
+                            format!(" ({skipped} already posted)")
+                        } else {
+                            String::new()
+                        };
+                        self.show_status(format!(
+                            "Posted {} to PR #{pr_number}{skip_note}",
+                            render::plural(posted, "comment")
+                        ));
+                    } else {
+                        let detail = first_error
+                            .as_ref()
+                            .map(|(id, err)| format!(" · {id}: {err}"))
+                            .unwrap_or_default();
+                        self.show_error(format!(
+                            "Posted {posted}, failed {failed} on PR #{pr_number} (retrying skips posted){detail}"
+                        ));
+                    }
+                }
+                PublishUpdate::Fatal(err) => {
+                    finished = true;
+                    self.batch.publishing = None;
+                    self.show_error(format!("Cannot publish to GitHub PR: {err}"));
+                }
             }
-            Ok(Ok(summary)) => {
-                self.batch.publishing = None;
-                self.show_status(summary);
-                true
-            }
-            Ok(Err(err)) => {
-                self.batch.publishing = None;
-                self.show_error(format!("Cannot publish to GitHub PR: {err}"));
-                true
+        }
+        if disconnected && !finished {
+            self.batch.publishing = None;
+            self.show_error("GitHub PR publish stopped unexpectedly.".into());
+        }
+        true
+    }
+
+    fn record_host_posted(
+        &mut self,
+        thread_id: &ThreadId,
+        pr_number: u64,
+        posted: PostedCommentRef,
+    ) {
+        if let Some(thread) = self.state.threads.iter_mut().find(|t| &t.id == thread_id) {
+            thread.visibility = ThreadVisibility::HostPosted;
+            thread.host_ref = Some(HostThreadRef {
+                pr_number,
+                comment_id: Some(posted.comment_id),
+                thread_node_id: posted.thread_node_id,
+                host_resolved: false,
+                deleted_on_host: false,
+                posted_at: Some(unix_now()),
+            });
+            if let Some(store) = &self.store {
+                let _ = store.save(&self.state);
             }
         }
     }
 
     pub(super) fn publish_selected_to_pr(&mut self) {
-        let threads: Vec<ReviewThread> = self.selected_drafts().cloned().collect();
+        let threads: Vec<ReviewThread> = self.selected_host_drafts().cloned().collect();
         if threads.is_empty() {
-            self.show_status("No threads selected.".into());
+            self.show_status(
+                "No GH drafts selected · press G to promote drafts (private question/explain threads stay local)"
+                    .into(),
+            );
             return;
         }
         let count = threads.len();
         let root = self.repo.root.clone();
+        let diffs = self.diffs.clone();
         let (tx, rx) = mpsc::channel();
         self.batch.publishing = Some(rx);
         self.overlay = Overlay::None;
         self.show_status(format!(
             "Publishing {} to GitHub PR…",
-            render::plural(count, "thread")
+            render::plural(count, "GH draft")
         ));
         std::thread::spawn(move || {
-            let result = publish_threads_to_pr(&GitHub::default(), &root, &threads);
-            let _ = tx.send(result);
+            let res = publish_threads_to_pr_stream(
+                &GitHub::default(),
+                &root,
+                &threads,
+                &diffs,
+                |update| {
+                    let _ = tx.send(update);
+                },
+            );
+            if let Err(err) = res {
+                let _ = tx.send(PublishUpdate::Fatal(err.to_string()));
+            }
         });
     }
 
@@ -620,55 +788,183 @@ fn format_thread_for_pr(thread: &ReviewThread) -> String {
     parts.join("\n\n")
 }
 
-pub(super) fn publish_threads_to_pr<F: Forge>(
+fn format_fallback_body(thread: &ReviewThread, body: &str) -> String {
+    let mut parts = vec![format!("**{}**", thread.anchor.location())];
+    if !thread.anchor.snippet.trim().is_empty() {
+        let quoted: String = thread
+            .anchor
+            .snippet
+            .lines()
+            .take(12)
+            .map(|l| format!("> {l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        parts.push(quoted);
+    }
+    parts.push(body.to_owned());
+    parts.join("\n\n")
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct PublishReport {
+    pub pr_number: u64,
+    pub posted: Vec<(ThreadId, PostedCommentRef)>,
+    pub skipped: usize,
+    pub failed: Vec<(ThreadId, String)>,
+}
+
+pub(super) fn publish_threads_to_pr_stream<F: Forge>(
     forge: &F,
     root: &Path,
     threads: &[ReviewThread],
-) -> Result<String> {
-    let pr = forge.current_pull_request(root)?;
-    let mut posted = 0usize;
+    diffs: &[FileDiff],
+    mut emit: impl FnMut(PublishUpdate),
+) -> Result<PublishReport> {
+    let mut skipped = 0usize;
+    let mut eligible = Vec::new();
     for thread in threads {
+        if thread.is_host_posted()
+            || thread
+                .host_ref
+                .as_ref()
+                .and_then(|r| r.comment_id.as_ref())
+                .is_some()
+        {
+            skipped += 1;
+            continue;
+        }
+        if thread.is_host_draft() {
+            eligible.push(thread);
+        }
+    }
+    anyhow::ensure!(
+        !eligible.is_empty(),
+        "No unposted GH drafts selected; press G to promote drafts first"
+    );
+    let pr = forge.current_pull_request(root)?;
+    let mut report = PublishReport {
+        pr_number: pr.number,
+        posted: Vec::new(),
+        skipped,
+        failed: Vec::new(),
+    };
+    for thread in eligible {
         let body = format_thread_for_pr(thread);
-        let can_inline = thread.anchor.kind != crate::model::AnchorKind::File
-            && thread.anchor.start_line > 0
-            && pr.head_sha.is_some();
-        if can_inline
-            && forge
-                .post_inline_comment(
+        let check = validate_pr_anchor(&thread.anchor, diffs);
+        let post_result = match check {
+            PublishCheck::InlineSingleLine { line, old_side } if pr.head_sha.is_some() => {
+                match forge.post_inline_comment(
                     root,
                     &pr,
                     &thread.anchor.file,
-                    thread.anchor.start_line,
-                    false,
+                    None,
+                    line,
+                    old_side,
                     &body,
-                )
-                .is_ok()
-        {
-            posted += 1;
-            continue;
+                ) {
+                    Ok(posted_ref) => Ok(posted_ref),
+                    Err(err) if err.to_string().contains("422") => {
+                        let fallback = format_fallback_body(thread, &body);
+                        forge.post_issue_comment(root, &pr, &fallback)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            PublishCheck::InlineMultiLine {
+                start_line,
+                line,
+                old_side,
+            } if pr.head_sha.is_some() => {
+                match forge.post_inline_comment(
+                    root,
+                    &pr,
+                    &thread.anchor.file,
+                    Some(start_line),
+                    line,
+                    old_side,
+                    &body,
+                ) {
+                    Ok(posted_ref) => Ok(posted_ref),
+                    Err(err) if err.to_string().contains("422") => {
+                        let fallback = format_fallback_body(thread, &body);
+                        forge.post_issue_comment(root, &pr, &fallback)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            PublishCheck::FileFallback { .. }
+            | PublishCheck::InlineSingleLine { .. }
+            | PublishCheck::InlineMultiLine { .. } => {
+                let fallback = format_fallback_body(thread, &body);
+                forge.post_issue_comment(root, &pr, &fallback)
+            }
+        };
+        match post_result {
+            Ok(posted) => {
+                emit(PublishUpdate::Posted {
+                    thread_id: thread.id.clone(),
+                    pr_number: pr.number,
+                    posted: posted.clone(),
+                });
+                report.posted.push((thread.id.clone(), posted));
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                emit(PublishUpdate::Failed {
+                    thread_id: thread.id.clone(),
+                    error: msg.clone(),
+                });
+                report.failed.push((thread.id.clone(), msg));
+            }
         }
-        let fallback_body = format!("**{}**\n\n{body}", thread.anchor.location());
-        forge.post_issue_comment(root, &pr, &fallback_body)?;
-        posted += 1;
     }
-    Ok(format!(
-        "Posted {} to PR #{}",
-        render::plural(posted, "comment"),
-        pr.number
-    ))
+    emit(PublishUpdate::Finished {
+        pr_number: pr.number,
+        posted: report.posted.len(),
+        skipped: report.skipped,
+        failed: report.failed.len(),
+    });
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::forge::{PullRequest, PullRequestTarget};
+    use crate::model::{DiffHunk, DiffLine, FileImportance};
     use std::cell::RefCell;
+
+    type InlineCall = (String, Option<u32>, u32, bool, String);
 
     struct FakeForge {
         pr: PullRequest,
         fail_inline_on: Option<String>,
-        inline_calls: RefCell<Vec<(String, u32, String)>>,
+        fail_once_on: RefCell<Option<String>>,
+        next_id: RefCell<u64>,
+        inline_calls: RefCell<Vec<InlineCall>>,
         issue_calls: RefCell<Vec<String>>,
+    }
+
+    impl FakeForge {
+        fn new(pr: PullRequest) -> Self {
+            Self {
+                pr,
+                fail_inline_on: None,
+                fail_once_on: RefCell::new(None),
+                next_id: RefCell::new(100),
+                inline_calls: RefCell::new(Vec::new()),
+                issue_calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn next_ref(&self) -> PostedCommentRef {
+            let mut id = self.next_id.borrow_mut();
+            *id += 1;
+            PostedCommentRef {
+                comment_id: id.to_string(),
+                thread_node_id: Some(format!("PRRC_{}", *id)),
+            }
+        }
     }
 
     impl Forge for FakeForge {
@@ -681,59 +977,104 @@ mod tests {
             _root: &Path,
             _pr: &PullRequest,
             path: &str,
+            start_line: Option<u32>,
             line: u32,
-            _old_side: bool,
+            old_side: bool,
             body: &str,
-        ) -> Result<()> {
+        ) -> Result<PostedCommentRef> {
+            if self.fail_once_on.borrow().as_deref() == Some(path) {
+                *self.fail_once_on.borrow_mut() = None;
+                anyhow::bail!("503 transient outage");
+            }
             if self.fail_inline_on.as_deref() == Some(path) {
                 anyhow::bail!("422 line not in diff");
             }
-            self.inline_calls
-                .borrow_mut()
-                .push((path.to_owned(), line, body.to_owned()));
-            Ok(())
+            self.inline_calls.borrow_mut().push((
+                path.to_owned(),
+                start_line,
+                line,
+                old_side,
+                body.to_owned(),
+            ));
+            Ok(self.next_ref())
         }
 
-        fn post_issue_comment(&self, _root: &Path, _pr: &PullRequest, body: &str) -> Result<()> {
+        fn post_issue_comment(
+            &self,
+            _root: &Path,
+            _pr: &PullRequest,
+            body: &str,
+        ) -> Result<PostedCommentRef> {
             self.issue_calls.borrow_mut().push(body.to_owned());
-            Ok(())
+            Ok(self.next_ref())
         }
     }
 
+    fn demo_pr() -> PullRequest {
+        PullRequest {
+            number: 42,
+            title: "Demo".into(),
+            url: "https://github.com/org/repo/pull/42".into(),
+            author: "dev".into(),
+            state: "OPEN".into(),
+            source: "feat".into(),
+            target: "main".into(),
+            head_sha: Some("deadbeef".into()),
+            body: String::new(),
+            checks: Vec::new(),
+            discussion: Vec::new(),
+            warnings: Vec::new(),
+            allow_local_jumps: true,
+        }
+    }
+
+    fn demo_diffs() -> Vec<FileDiff> {
+        vec![FileDiff {
+            path: "src/lib.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            importance: FileImportance::Core,
+            muted: false,
+            binary: false,
+            added: 3,
+            deleted: 0,
+            file_sha: "sha1".into(),
+            hunks: vec![DiffHunk {
+                header: "@@ -10,1 +10,4 @@".into(),
+                old_start: 10,
+                old_count: 1,
+                new_start: 10,
+                new_count: 4,
+                hash: "h1".into(),
+                lines: vec![
+                    DiffLine { kind: DiffLineKind::Context, old_line: Some(10), new_line: Some(10), text: "fn a() {".into() },
+                    DiffLine { kind: DiffLineKind::Add, old_line: None, new_line: Some(11), text: "    let x = 1;".into() },
+                    DiffLine { kind: DiffLineKind::Add, old_line: None, new_line: Some(12), text: "    let y = 2;".into() },
+                    DiffLine { kind: DiffLineKind::Add, old_line: None, new_line: Some(13), text: "}".into() },
+                ],
+            }],
+            symbols: Vec::new(),
+        }]
+    }
+
     #[test]
-    fn publish_threads_posts_inline_and_falls_back_for_file_or_unanchored_threads() {
-        let forge = FakeForge {
-            pr: PullRequest {
-                number: 42,
-                title: "Demo".into(),
-                url: "https://github.com/org/repo/pull/42".into(),
-                author: "dev".into(),
-                state: "OPEN".into(),
-                source: "feat".into(),
-                target: "main".into(),
-                head_sha: Some("deadbeef".into()),
-                body: String::new(),
-                checks: Vec::new(),
-                discussion: Vec::new(),
-                warnings: Vec::new(),
-                allow_local_jumps: true,
-            },
-            fail_inline_on: Some("src/outside.rs".into()),
-            inline_calls: RefCell::new(Vec::new()),
-            issue_calls: RefCell::new(Vec::new()),
-        };
-        let make_thread = |id: u32, kind: AnchorKind, file: &str, line: u32, body: &str| {
+    fn publish_threads_posts_inline_multiline_and_falls_back_cleanly() {
+        let forge = FakeForge::new(demo_pr());
+        let diffs = demo_diffs();
+        let make_thread = |id: u32, kind: AnchorKind, file: &str, start: u32, end: u32, body: &str| {
             ReviewThread {
                 id: ThreadId::from_index(id),
                 anchor: ThreadAnchor {
                     kind,
                     file: file.into(),
                     symbol_path: None,
-                    start_line: line,
-                    end_line: line,
+                    start_line: start,
+                    end_line: end,
                     hunk_hash: String::new(),
                     file_sha: None,
-                    snippet: String::new(),
+                    snippet: "let x = 1;".into(),
+                    context_before: Vec::new(),
+                    context_after: Vec::new(),
                 },
                 intent: ThreadIntent::Fix,
                 status: ThreadStatus::Draft,
@@ -741,6 +1082,8 @@ mod tests {
                 suggestion: None,
                 drift: None,
                 auto_submit: false,
+                visibility: ThreadVisibility::HostDraft,
+                host_ref: None,
                 round: 1,
                 created_at: 0,
                 replies: Vec::new(),
@@ -748,17 +1091,185 @@ mod tests {
             }
         };
         let threads = vec![
-            make_thread(1, AnchorKind::Lines, "src/lib.rs", 12, "Check bounds"),
-            make_thread(2, AnchorKind::File, "Cargo.toml", 1, "Bump MSRV"),
-            make_thread(3, AnchorKind::Lines, "src/outside.rs", 99, "Out of hunk"),
+            make_thread(1, AnchorKind::Lines, "src/lib.rs", 11, 12, "Check bounds"),
+            make_thread(2, AnchorKind::File, "Cargo.toml", 1, 1, "Bump MSRV"),
+            make_thread(3, AnchorKind::Lines, "src/lib.rs", 99, 99, "Out of hunk"),
         ];
-        let summary = publish_threads_to_pr(&forge, Path::new("."), &threads).unwrap();
-        assert_eq!(summary, "Posted 3 comments to PR #42");
+        let report =
+            publish_threads_to_pr_stream(&forge, Path::new("."), &threads, &diffs, |_| {}).unwrap();
+        assert_eq!(report.posted.len(), 3);
+        assert!(report.failed.is_empty());
         assert_eq!(forge.inline_calls.borrow().len(), 1);
         assert_eq!(forge.inline_calls.borrow()[0].0, "src/lib.rs");
-        assert_eq!(forge.inline_calls.borrow()[0].1, 12);
+        assert_eq!(forge.inline_calls.borrow()[0].1, Some(11));
+        assert_eq!(forge.inline_calls.borrow()[0].2, 12);
         assert_eq!(forge.issue_calls.borrow().len(), 2);
         assert!(forge.issue_calls.borrow()[0].contains("Cargo.toml"));
-        assert!(forge.issue_calls.borrow()[1].contains("src/outside.rs:99"));
+        assert!(forge.issue_calls.borrow()[1].contains("src/lib.rs:99"));
+        assert!(forge.issue_calls.borrow()[1].contains("> let x = 1;"));
+    }
+
+    #[test]
+    fn publish_threads_never_posts_private_threads() {
+        let forge = FakeForge::new(demo_pr());
+        let diffs = demo_diffs();
+        let private_q = ReviewThread {
+            id: ThreadId::from_index(1),
+            anchor: ThreadAnchor {
+                kind: AnchorKind::Lines,
+                file: "src/lib.rs".into(),
+                symbol_path: None,
+                start_line: 11,
+                end_line: 11,
+                hunk_hash: String::new(),
+                file_sha: None,
+                snippet: String::new(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
+            },
+            intent: ThreadIntent::Question,
+            status: ThreadStatus::Draft,
+            body: "Private agent question".into(),
+            suggestion: None,
+            drift: None,
+            auto_submit: false,
+            visibility: ThreadVisibility::Private,
+            host_ref: None,
+            round: 1,
+            created_at: 0,
+            replies: Vec::new(),
+            review_note: None,
+        };
+        assert!(
+            publish_threads_to_pr_stream(&forge, Path::new("."), &[private_q], &diffs, |_| {})
+                .is_err()
+        );
+        assert!(forge.inline_calls.borrow().is_empty());
+        assert!(forge.issue_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn idempotent_retry_skips_already_posted_threads_after_partial_failure() {
+        let forge = FakeForge::new(demo_pr());
+        *forge.fail_once_on.borrow_mut() = Some("src/second.rs".into());
+        let mut diffs = demo_diffs();
+        diffs.push(FileDiff {
+            path: "src/second.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            importance: FileImportance::Core,
+            muted: false,
+            binary: false,
+            added: 1,
+            deleted: 0,
+            file_sha: "sha2".into(),
+            hunks: vec![DiffHunk {
+                header: "@@ -1,1 +1,1 @@".into(),
+                old_start: 1,
+                old_count: 1,
+                new_start: 1,
+                new_count: 1,
+                hash: "h2".into(),
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Add,
+                    old_line: None,
+                    new_line: Some(1),
+                    text: "let z = 3;".into(),
+                }],
+            }],
+            symbols: Vec::new(),
+        });
+
+        let mut threads = vec![
+            ReviewThread {
+                id: ThreadId::from_index(1),
+                anchor: ThreadAnchor {
+                    kind: AnchorKind::Lines,
+                    file: "src/lib.rs".into(),
+                    symbol_path: None,
+                    start_line: 11,
+                    end_line: 11,
+                    hunk_hash: String::new(),
+                    file_sha: None,
+                    snippet: String::new(),
+                    context_before: Vec::new(),
+                    context_after: Vec::new(),
+                },
+                intent: ThreadIntent::Fix,
+                status: ThreadStatus::Draft,
+                body: "First comment".into(),
+                suggestion: None,
+                drift: None,
+                auto_submit: false,
+                visibility: ThreadVisibility::HostDraft,
+                host_ref: None,
+                round: 1,
+                created_at: 0,
+                replies: Vec::new(),
+                review_note: None,
+            },
+            ReviewThread {
+                id: ThreadId::from_index(2),
+                anchor: ThreadAnchor {
+                    kind: AnchorKind::Lines,
+                    file: "src/second.rs".into(),
+                    symbol_path: None,
+                    start_line: 1,
+                    end_line: 1,
+                    hunk_hash: String::new(),
+                    file_sha: None,
+                    snippet: String::new(),
+                    context_before: Vec::new(),
+                    context_after: Vec::new(),
+                },
+                intent: ThreadIntent::Fix,
+                status: ThreadStatus::Draft,
+                body: "Second comment".into(),
+                suggestion: None,
+                drift: None,
+                auto_submit: false,
+                visibility: ThreadVisibility::HostDraft,
+                host_ref: None,
+                round: 1,
+                created_at: 0,
+                replies: Vec::new(),
+                review_note: None,
+            },
+        ];
+
+        // First attempt: T1 succeeds, T2 fails transiently.
+        let snapshot1 = threads.clone();
+        let report1 = publish_threads_to_pr_stream(&forge, Path::new("."), &snapshot1, &diffs, |u| {
+            if let PublishUpdate::Posted {
+                thread_id,
+                pr_number,
+                posted,
+            } = u
+                && let Some(tr) = threads.iter_mut().find(|t| t.id == thread_id)
+            {
+                tr.visibility = ThreadVisibility::HostPosted;
+                tr.host_ref = Some(HostThreadRef {
+                    pr_number,
+                    comment_id: Some(posted.comment_id),
+                    thread_node_id: posted.thread_node_id,
+                    host_resolved: false,
+                    deleted_on_host: false,
+                    posted_at: Some(1),
+                });
+            }
+        })
+        .unwrap();
+        assert_eq!(report1.posted.len(), 1);
+        assert_eq!(report1.failed.len(), 1);
+        assert!(threads[0].is_host_posted());
+        assert!(threads[1].is_host_draft());
+
+        // Second attempt (retry): T1 is skipped, T2 succeeds, total inline calls = 2 (no duplicate!).
+        let report2 =
+            publish_threads_to_pr_stream(&forge, Path::new("."), &threads, &diffs, |_| {}).unwrap();
+        assert_eq!(report2.skipped, 1);
+        assert_eq!(report2.posted.len(), 1);
+        assert!(report2.failed.is_empty());
+        assert_eq!(forge.inline_calls.borrow().len(), 2);
     }
 }

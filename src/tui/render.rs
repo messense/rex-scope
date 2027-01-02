@@ -5221,6 +5221,8 @@ mod tests {
                     end_line: 11,
                     hunk_hash: "hunk-verify".into(),
                     snippet: "constant_time_eq(tok.as_bytes(), b\"secret\")".into(),
+                    context_before: Vec::new(),
+                    context_after: Vec::new(),
                     file_sha: Some("sha-auth".into()),
                 },
                 intent: ThreadIntent::Fix,
@@ -5229,6 +5231,8 @@ mod tests {
                 suggestion: None,
                 drift: None,
                 auto_submit: false,
+                visibility: crate::model::ThreadVisibility::Private,
+                host_ref: None,
                 round: 1,
                 created_at: 1_700_000_000,
                 replies: vec![ThreadReply {
@@ -5321,6 +5325,9 @@ mod tests {
                 old_side,
                 outdated: false,
             }),
+            comment_id: None,
+            thread_node_id: None,
+            resolved: None,
         };
         tx.send(Ok(PullRequest {
             allow_local_jumps: true,
@@ -5723,6 +5730,9 @@ mod tests {
                     old_side: false,
                     outdated: false,
                 }),
+                comment_id: None,
+                thread_node_id: None,
+                resolved: None,
             }],
             warnings: vec![],
         })).unwrap();
@@ -8243,6 +8253,8 @@ mod tests {
                 end_line: 12,
                 hunk_hash: "hunk-verify".into(),
                 snippet: "verify_token".into(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
                 file_sha: Some("sha-auth".into()),
             },
             intent: ThreadIntent::Explain,
@@ -8251,6 +8263,8 @@ mod tests {
             suggestion: None,
             drift: None,
             auto_submit: false,
+            visibility: crate::model::ThreadVisibility::Private,
+            host_ref: None,
             round: 2,
             created_at: 1_700_000_100,
             replies: vec![ThreadReply {
@@ -10067,6 +10081,8 @@ esac
                 end_line: line,
                 hunk_hash: "h1".into(),
                 snippet: "let x = 1;".into(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
             };
             crate::store::add_thread(
                 &mut app.state,
@@ -10354,6 +10370,8 @@ esac
                 end_line: 6,
                 hunk_hash: app_diff.hunks.first().map(|h| h.hash.clone()).unwrap_or_default(),
                 snippet: "    x + 2".into(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
             },
             ThreadIntent::Question,
             "Check overflow here?".into(),
@@ -11817,6 +11835,9 @@ EOF\n",
                 body: "![](https://user-images.example/comment.png)".into(),
                 review_state: None,
                 location: None,
+                comment_id: None,
+                thread_node_id: None,
+                resolved: None,
             }],
             warnings: vec![],
         }))
@@ -12615,6 +12636,9 @@ EOF\n",
                     old_side: false,
                     outdated: false,
                 }),
+                comment_id: None,
+                thread_node_id: None,
+                resolved: None,
             }],
             warnings: Vec::new(),
             allow_local_jumps: true,
@@ -13001,6 +13025,8 @@ EOF\n",
                 symbol_path: None,
                 hunk_hash: String::new(),
                 snippet: String::new(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
                 file_sha: None,
             },
             body: "check".into(),
@@ -13008,6 +13034,8 @@ EOF\n",
             review_note: None,
             replies: Vec::new(),
             auto_submit: false,
+            visibility: crate::model::ThreadVisibility::Private,
+            host_ref: None,
             drift: None,
         });
         let tight = render_to_string(&app, 42, 26);
@@ -13565,14 +13593,32 @@ toggle_wrap = []
         app.open_preview();
 
         let default_screen = render_to_string(&app, 110, 28);
-        assert!(!default_screen.contains("Post 1 selected thread to GitHub PR?"));
+        assert!(!default_screen.contains("Post 1 GH draft to GitHub PR?"));
+        assert!(!default_screen.contains("GH draft"));
+
+        // Private drafts cannot be published directly; Ctrl+G refuses until promoted with G.
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(!app.batch.publish_confirm);
+        assert!(!app.batch_publishing());
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("press G to promote drafts")
+        );
+
+        // Promote to GH draft with G, then Ctrl+G opens explicit confirmation.
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+        assert!(app.state.threads[0].is_host_draft());
+        let promoted_screen = render_to_string(&app, 110, 28);
+        assert!(promoted_screen.contains("GH draft"), "{promoted_screen}");
 
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
         assert!(app.batch.publish_confirm);
         assert!(!app.batch_publishing());
         let confirm_screen = render_to_string(&app, 110, 28);
         assert!(
-            confirm_screen.contains("Post 1 selected thread to GitHub PR?")
+            confirm_screen.contains("Post 1 GH draft to GitHub PR?")
                 && confirm_screen.contains("Post 1 to PR"),
             "{confirm_screen}"
         );
