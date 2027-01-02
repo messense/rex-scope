@@ -3,7 +3,7 @@ use super::render::popup::Popup;
 use super::{
     App, ClickTarget, DiffLayout, DiffRow, Overlay, SplitRow, TextInput, apply_delta, render,
 };
-use crate::forge::{Forge, GitHub, Location, PullRequest, PullRequestTarget};
+use crate::forge::{Check, Forge, GitHub, Location, PullRequest, PullRequestTarget};
 use crate::theme::Theme;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -15,13 +15,49 @@ use ratatui::widgets::Paragraph;
 use std::ops::Range;
 use std::path::{Component, Path};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
+
+const CI_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CiState {
+    Pending { count: usize },
+    Failed { count: usize },
+    Passed { count: usize },
+}
+
+pub(super) fn classify_ci_state(checks: &[Check]) -> Option<CiState> {
+    if checks.is_empty() {
+        return None;
+    }
+    let mut pending = 0usize;
+    let mut failed = 0usize;
+    let mut passed = 0usize;
+    for check in checks {
+        match check.status.trim().to_ascii_uppercase().as_str() {
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => passed += 1,
+            "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
+            | "STARTUP_FAILURE" => failed += 1,
+            _ => pending += 1,
+        }
+    }
+    if pending > 0 {
+        Some(CiState::Pending { count: pending })
+    } else if failed > 0 {
+        Some(CiState::Failed { count: failed })
+    } else {
+        Some(CiState::Passed { count: passed })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Panel {
     target: PullRequestTarget,
     lookup: Option<Lookup>,
     response: Response,
+    refreshing: Option<Receiver<Result<PullRequest>>>,
+    next_poll: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -190,6 +226,8 @@ impl Panel {
             target,
             lookup: None,
             response: Response::Loading(rx),
+            refreshing: None,
+            next_poll: None,
         }
     }
 
@@ -231,6 +269,64 @@ impl Panel {
     pub(super) fn loading(&self) -> bool {
         matches!(self.response, Response::Loading(_))
     }
+
+    pub(super) fn is_refreshing(&self) -> bool {
+        self.refreshing.is_some()
+    }
+
+    pub(super) fn poll_deadline(&self) -> Option<Instant> {
+        if self.refreshing.is_some() || self.loading() {
+            return None;
+        }
+        self.next_poll
+    }
+
+    pub(super) fn ci_state(&self) -> Option<CiState> {
+        let Response::Ready(page) = &self.response else {
+            return None;
+        };
+        let Ok(pr) = &page.data else {
+            return None;
+        };
+        classify_ci_state(&pr.checks)
+    }
+
+    pub(super) fn loaded_pr_ci(&self) -> Option<(u64, CiState)> {
+        let Response::Ready(page) = &self.response else {
+            return None;
+        };
+        let Ok(pr) = &page.data else {
+            return None;
+        };
+        classify_ci_state(&pr.checks).map(|state| (pr.number, state))
+    }
+
+    pub(super) fn cancel_polling(&mut self) {
+        self.refreshing = None;
+        self.next_poll = None;
+    }
+
+    fn schedule_ci_poll(&mut self, now: Instant) {
+        if matches!(self.ci_state(), Some(CiState::Pending { .. })) {
+            self.next_poll = Some(now + CI_POLL_INTERVAL);
+        } else {
+            self.next_poll = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_silent_refresh_for_test(&mut self, rx: Receiver<Result<PullRequest>>) {
+        self.refreshing = Some(rx);
+        self.next_poll = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn cursor_for_test(&self) -> Option<usize> {
+        match &self.response {
+            Response::Ready(page) => Some(page.cursor),
+            _ => None,
+        }
+    }
 }
 
 impl App {
@@ -251,29 +347,99 @@ impl App {
         });
     }
 
+    fn start_silent_pr_refresh(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let root = self.repo.root.clone();
+        let target = self.pr.target.clone();
+        self.pr.refreshing = Some(rx);
+        self.pr.next_poll = None;
+        std::thread::spawn(move || {
+            let _ = tx.send(GitHub::default().pull_request(&root, &target));
+        });
+    }
+
     pub(super) fn poll_pr(&mut self) -> bool {
-        let Response::Loading(rx) = &self.pr.response else {
-            return false;
-        };
-        let data = match rx.try_recv() {
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Pull request lookup stopped")),
-            Ok(pr) => pr,
-        };
+        self.poll_pr_at(Instant::now())
+    }
+
+    fn poll_pr_at(&mut self, now: Instant) -> bool {
+        if let Response::Loading(rx) = &self.pr.response {
+            let data = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("Pull request lookup stopped"))
+                }
+                Ok(pr) => pr,
+            };
+            if self.overlay != Overlay::PullRequest {
+                self.pr = Panel::default();
+                return false;
+            }
+            self.pr.response = Response::Ready(Box::new(Page {
+                data,
+                cursor: 0,
+                lines: Vec::new(),
+                links: Vec::new(),
+                urls: Vec::new(),
+                notice: None,
+            }));
+            self.pr.resize(self.last_width, &self.theme);
+            self.pr.schedule_ci_poll(now);
+            return true;
+        }
+
         if self.overlay != Overlay::PullRequest {
-            self.pr = Panel::default();
+            self.pr.cancel_polling();
             return false;
         }
-        self.pr.response = Response::Ready(Box::new(Page {
-            data,
-            cursor: 0,
-            lines: Vec::new(),
-            links: Vec::new(),
-            urls: Vec::new(),
-            notice: None,
-        }));
-        self.pr.resize(self.last_width, &self.theme);
-        true
+
+        if let Some(rx) = &self.pr.refreshing {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    self.pr.refreshing = None;
+                    self.pr.schedule_ci_poll(now);
+                    return false;
+                }
+                Ok(Ok(pr)) => {
+                    self.pr.refreshing = None;
+                    let mut changed = false;
+                    if let Response::Ready(page) = &mut self.pr.response
+                        && page.data.as_ref().ok() != Some(&pr)
+                    {
+                        let saved_cursor = page.cursor;
+                        page.data = Ok(pr);
+                        if self.last_width >= 40 {
+                            page.layout(self.last_width, &self.theme);
+                        }
+                        page.cursor = saved_cursor.min(page.lines.len().saturating_sub(1));
+                        changed = true;
+                    }
+                    self.pr.schedule_ci_poll(now);
+                    return changed;
+                }
+                Ok(Err(_)) => {
+                    self.pr.refreshing = None;
+                    self.pr.schedule_ci_poll(now);
+                    return false;
+                }
+            }
+        }
+
+        if self
+            .pr
+            .next_poll
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.pr.next_poll = None;
+            if matches!(self.pr.ci_state(), Some(CiState::Pending { .. }))
+                && self.pr.lookup.is_none()
+            {
+                self.start_silent_pr_refresh();
+            }
+        }
+
+        false
     }
 
     pub(super) fn pr_key(&mut self, key: KeyEvent) {
@@ -292,7 +458,10 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Char('P' | 'q') | KeyCode::Esc => self.overlay = Overlay::None,
+            KeyCode::Char('P' | 'q') | KeyCode::Esc => {
+                self.pr.cancel_polling();
+                self.overlay = Overlay::None;
+            }
             KeyCode::Char('/') => self.pr.lookup = Some(Lookup::default()),
             KeyCode::Char('r') if !self.pr.loading() => self.fetch_pr(self.pr.target.clone()),
             KeyCode::Char('j') | KeyCode::Down => self.pr.scroll(1),
@@ -377,6 +546,7 @@ impl App {
             page.notice = Some("Path outside this checkout".into());
             return;
         }
+        self.pr.cancel_polling();
         self.overlay = Overlay::None;
         self.push_jump_origin();
         self.open_repo_file(&loc.path, Some(loc.line.unwrap_or(1)));

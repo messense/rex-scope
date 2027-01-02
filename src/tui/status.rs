@@ -38,8 +38,16 @@ impl App {
             EditorExecOutcome::ExitedNonZero { .. } | EditorExecOutcome::SpawnFailed { .. } => {
                 StatusSeverity::Error
             }
-            _ if request.historical_scope_note.is_some() => StatusSeverity::Warning,
-            _ => StatusSeverity::Info,
+            EditorExecOutcome::Completed { .. }
+            | EditorExecOutcome::OpenedInPane { .. }
+            | EditorExecOutcome::Detached
+                if request.historical_scope_note.is_some() =>
+            {
+                StatusSeverity::Warning
+            }
+            EditorExecOutcome::Completed { .. }
+            | EditorExecOutcome::OpenedInPane { .. }
+            | EditorExecOutcome::Detached => StatusSeverity::Info,
         };
         let message = editor::format_outcome_status(request, outcome);
         self.show_status_at(severity, message, Instant::now());

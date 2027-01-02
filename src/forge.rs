@@ -41,7 +41,7 @@ impl std::str::FromStr for PullRequestTarget {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct PullRequest {
     pub number: u64,
     pub title: String,
@@ -57,13 +57,13 @@ pub struct PullRequest {
     pub allow_local_jumps: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Check {
     pub name: String,
     pub status: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Comment {
     pub author: String,
     pub body: String,
@@ -71,7 +71,7 @@ pub struct Comment {
     pub location: Option<Location>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
     pub path: String,
     pub line: Option<u32>,

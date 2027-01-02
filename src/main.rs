@@ -99,6 +99,9 @@ enum Commands {
         #[command(subcommand)]
         command: SkillCommands,
     },
+    /// Run the Rex 1.1 external block plugin host over REX_PLUGIN_PIPES
+    #[command(name = "rex-block")]
+    RexBlock(RexBlockArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -384,6 +387,9 @@ struct InstallArgs {
     binary: Option<String>,
     #[arg(long)]
     dry_run: bool,
+    /// Write plugin files and agent skill without modifying init.lua
+    #[arg(long)]
+    plugin_only: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -393,6 +399,13 @@ enum SkillCommands {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Args)]
+struct RexBlockArgs {
+    /// Reject block.restore requests when session resume is disabled
+    #[arg(long)]
+    no_resume: bool,
 }
 
 fn unix_now() -> u64 {
@@ -1389,6 +1402,7 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
         Some(path) => path,
         None => env::current_exe()
             .ok()
+            .map(|p| install::normalize_mise_binary(&p))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "rex-scope".to_string()),
     };
@@ -1399,6 +1413,7 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
         key: args.key.unwrap_or_default(),
         placement: args.placement.as_str().to_string(),
         dry_run: args.dry_run,
+        plugin_only: args.plugin_only,
     };
     for line in install::install_rex(&opts)? {
         write_stdout_line(&line)?;
@@ -1457,6 +1472,7 @@ fn run() -> Result<()> {
         Some(Commands::Install(args)) => cmd_install(args),
         Some(Commands::Uninstall) => cmd_uninstall(),
         Some(Commands::Skill { command }) => cmd_skill(command),
+        Some(Commands::RexBlock(args)) => rex_scope::rex_block::run_plugin_host(args.no_resume),
     }
 }
 
@@ -1588,6 +1604,7 @@ mod tests {
             "shift+cmd+r",
             "--placement",
             "tab_viewer",
+            "--plugin-only",
             "--dry-run",
         ])
         .unwrap();
@@ -1596,6 +1613,7 @@ mod tests {
             Some(Commands::Install(ref i))
                 if i.key.as_deref() == Some("shift+cmd+r")
                     && i.placement.as_str() == "tab_viewer"
+                    && i.plugin_only
         ));
 
         let open_hyphen = Cli::try_parse_from([
@@ -1645,6 +1663,12 @@ mod tests {
         let skill =
             Cli::try_parse_from(["rex-scope", "skill", "setup", "--dir", "/tmp/skills"]).unwrap();
         assert!(matches!(skill.command, Some(Commands::Skill { .. })));
+
+        let rex_block = Cli::try_parse_from(["rex-scope", "rex-block", "--no-resume"]).unwrap();
+        assert!(matches!(
+            rex_block.command,
+            Some(Commands::RexBlock(ref rb)) if rb.no_resume
+        ));
     }
 
     #[test]

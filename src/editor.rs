@@ -3,6 +3,7 @@ pub(crate) mod diff;
 use crate::model::{DiffScope, FileDiff, FileStatus};
 use anyhow::{Result, bail};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -36,9 +37,59 @@ pub struct EditorLaunchRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorExecOutcome {
     Completed { modified: bool, elapsed_ms: u128 },
+    OpenedInPane { block_id: String },
     Detached,
     ExitedNonZero { code: Option<i32> },
     SpawnFailed { message: String },
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves an editor program name or path to an executable file on disk without invoking a shell.
+pub fn resolve_program_in_path(program: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let candidate = PathBuf::from(trimmed);
+        return is_executable_file(&candidate).then_some(candidate);
+    }
+
+    let path_env = path_env?;
+    for dir in env::split_paths(path_env) {
+        let candidate = dir.join(trimmed);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let with_ext = dir.join(format!("{trimmed}.{ext}"));
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Resolves `$EDITOR` strictly (never `$VISUAL`, never falling back to a hardcoded editor).
@@ -437,6 +488,14 @@ pub fn format_outcome_status(req: &EditorLaunchRequest, outcome: &EditorExecOutc
     };
 
     match outcome {
+        EditorExecOutcome::OpenedInPane { block_id } => format!(
+            "Opened `{}{}` in `{}` pane #{} (watching workspace for saves).{}",
+            req.display_path,
+            line_suffix,
+            req.program,
+            crate::rex::short_block_id(block_id),
+            scope_suffix
+        ),
         EditorExecOutcome::Detached => format!(
             "Opened `{}{}` in `{}` (watching workspace for saves).{}",
             req.display_path, line_suffix, req.program, scope_suffix
@@ -862,6 +921,62 @@ mod tests {
             },
         );
         assert!(slow_msg.contains("Closed `src/mod.rs` (no file changes)."), "{slow_msg}");
+
+        let pane_msg = format_outcome_status(
+            &req,
+            &EditorExecOutcome::OpenedInPane {
+                block_id: "block:01234567-89ab-cdef".into(),
+            },
+        );
+        assert!(pane_msg.contains("src/mod.rs:2"), "{pane_msg}");
+        assert!(pane_msg.contains("fast-wrapper"), "{pane_msg}");
+        assert!(pane_msg.contains("watching workspace for saves"), "{pane_msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_program_in_path_handles_direct_paths_path_lookup_and_exec_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("bin-a");
+        let dir_b = tmp.path().join("bin-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let non_exec = dir_a.join("my-ed");
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&non_exec).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&non_exec, perms).unwrap();
+
+        let exec_b = dir_b.join("my-ed");
+        fs::write(&exec_b, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&exec_b).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&exec_b, perms).unwrap();
+
+        // Direct path checks executable bit.
+        assert_eq!(
+            resolve_program_in_path(non_exec.to_str().unwrap(), None),
+            None
+        );
+        assert_eq!(
+            resolve_program_in_path(exec_b.to_str().unwrap(), None),
+            Some(exec_b.clone())
+        );
+
+        // PATH lookup skips non-executable entry in dir_a and resolves executable in dir_b.
+        let joined = env::join_paths([&dir_a, &dir_b]).unwrap();
+        assert_eq!(
+            resolve_program_in_path("my-ed", Some(joined.as_os_str())),
+            Some(exec_b)
+        );
+        assert_eq!(
+            resolve_program_in_path("missing-ed", Some(joined.as_os_str())),
+            None
+        );
+        assert_eq!(resolve_program_in_path("   ", Some(joined.as_os_str())), None);
     }
 
     #[cfg(unix)]

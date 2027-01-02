@@ -19,6 +19,64 @@ pub struct InstallOptions {
     pub key: String,
     pub placement: String,
     pub dry_run: bool,
+    pub plugin_only: bool,
+}
+
+/// Maps versioned `mise/installs/<tool>/<version>/...` binary paths to a sibling
+/// `global` or `latest` symlink when it canonicalizes to the same binary.
+pub fn normalize_mise_binary(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut installs_idx = None;
+    for i in 0..components.len().saturating_sub(1) {
+        if let (Component::Normal(a), Component::Normal(b)) = (components[i], components[i + 1])
+            && a == "mise"
+            && b == "installs"
+        {
+            installs_idx = Some(i + 1);
+            break;
+        }
+    }
+    let Some(installs_idx) = installs_idx else {
+        return path.to_path_buf();
+    };
+
+    // Expect `.../mise/installs/<tool>/<version>/<rest...>`
+    let tool_idx = installs_idx + 1;
+    let version_idx = installs_idx + 2;
+    let rest_start = installs_idx + 3;
+    if rest_start >= components.len() {
+        return path.to_path_buf();
+    }
+    let Component::Normal(version) = components[version_idx] else {
+        return path.to_path_buf();
+    };
+    if version == "global" || version == "latest" {
+        return path.to_path_buf();
+    }
+
+    let Ok(target_canon) = fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+
+    let mut tool_dir = PathBuf::new();
+    for comp in &components[..=tool_idx] {
+        tool_dir.push(comp.as_os_str());
+    }
+    let mut tail = PathBuf::new();
+    for comp in &components[rest_start..] {
+        tail.push(comp.as_os_str());
+    }
+
+    for alias in ["global", "latest"] {
+        let candidate = tool_dir.join(alias).join(&tail);
+        if fs::canonicalize(&candidate).ok().as_ref() == Some(&target_canon) {
+            return candidate;
+        }
+    }
+
+    path.to_path_buf()
 }
 
 /// Resolves the default Rex configuration directory across platforms:
@@ -83,20 +141,26 @@ pub fn install_rex(opts: &InstallOptions) -> Result<Vec<String>> {
     let init_path = opts.rex_config_dir.join("init.lua");
     let skill_path = opts.skill_dir.join("rex-scope").join("SKILL.md");
 
-    let fenced_block = render_init_block(opts);
-    let existing_init = if init_path.exists() {
-        fs::read_to_string(&init_path)
-            .with_context(|| format!("failed to read {}", init_path.display()))?
+    let updated_init = if opts.plugin_only {
+        None
     } else {
-        String::new()
+        let fenced_block = render_init_block(opts);
+        let existing_init = if init_path.exists() {
+            fs::read_to_string(&init_path)
+                .with_context(|| format!("failed to read {}", init_path.display()))?
+        } else {
+            String::new()
+        };
+        Some(upsert_fenced_block(&existing_init, &fenced_block))
     };
-    let updated_init = upsert_fenced_block(&existing_init, &fenced_block);
 
     let mut summary = Vec::new();
     if opts.dry_run {
         summary.push(format!("[dry-run] write {}", lua_path.display()));
         summary.push(format!("[dry-run] write {}", watcher_path.display()));
-        summary.push(format!("[dry-run] update {}", init_path.display()));
+        if !opts.plugin_only {
+            summary.push(format!("[dry-run] update {}", init_path.display()));
+        }
         summary.push(format!("[dry-run] write {}", skill_path.display()));
         return Ok(summary);
     }
@@ -112,9 +176,11 @@ pub fn install_rex(opts: &InstallOptions) -> Result<Vec<String>> {
         .with_context(|| format!("failed to write {}", watcher_path.display()))?;
     summary.push(format!("wrote {}", watcher_path.display()));
 
-    fs::write(&init_path, updated_init)
-        .with_context(|| format!("failed to write {}", init_path.display()))?;
-    summary.push(format!("updated {}", init_path.display()));
+    if let Some(updated_init) = updated_init {
+        fs::write(&init_path, updated_init)
+            .with_context(|| format!("failed to write {}", init_path.display()))?;
+        summary.push(format!("updated {}", init_path.display()));
+    }
 
     let written_skill = install_skill_only(&opts.skill_dir)?;
     summary.push(format!("wrote {}", written_skill.display()));
@@ -177,12 +243,31 @@ fn lua_quote(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+fn render_binary_lua_expr(binary: &str, home: Option<&Path>) -> String {
+    let trimmed = binary.trim();
+    if trimmed.is_empty() {
+        return lua_quote("rex-scope");
+    }
+    if let Some(home_dir) = home
+        && home_dir.is_absolute()
+        && let Ok(rel) = Path::new(trimmed).strip_prefix(home_dir)
+        && !rel.as_os_str().is_empty()
+    {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        return format!("os.getenv(\"HOME\") .. {}", lua_quote(&format!("/{rel_str}")));
+    }
+    lua_quote(trimmed)
+}
+
 fn render_init_block(opts: &InstallOptions) -> String {
-    let binary = if opts.binary_path.trim().is_empty() {
-        "rex-scope"
-    } else {
-        opts.binary_path.trim()
-    };
+    let home = env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    render_init_block_with_home(opts, home.as_deref())
+}
+
+fn render_init_block_with_home(opts: &InstallOptions, home: Option<&Path>) -> String {
+    let binary_expr = render_binary_lua_expr(&opts.binary_path, home);
     let placement = if opts.placement.trim().is_empty() {
         "right"
     } else {
@@ -201,12 +286,11 @@ fn render_init_block(opts: &InstallOptions) -> String {
         "{BEGIN_MARKER}\n\
          local rex_scope = require(\"rex_scope\")\n\
          rex_scope.setup({{\n\
-         \x20\x20binary = {},\n\
+         \x20\x20binary = {binary_expr},\n\
          {key_line}\
          \x20\x20placement = {},\n\
          }})\n\
          {END_MARKER}",
-        lua_quote(binary),
         lua_quote(placement),
     )
 }
@@ -290,6 +374,7 @@ mod tests {
             key: key.into(),
             placement: placement.into(),
             dry_run,
+            plugin_only: false,
         }
     }
 
@@ -479,5 +564,97 @@ mod tests {
             PathBuf::from("/home/u/.config/rex")
         );
         assert!(resolve_rex_config_dir(None, None, None, None, false).is_err());
+    }
+
+    #[test]
+    fn plugin_only_skips_init_lua_in_real_and_dry_run() {
+        let tmp = tempdir().unwrap();
+        let rex_dir = tmp.path().join("rex");
+        fs::create_dir_all(&rex_dir).unwrap();
+        let original_init = "-- managed by nix\n";
+        fs::write(rex_dir.join("init.lua"), original_init).unwrap();
+
+        let mut dry_opts = test_opts(tmp.path(), "auto", "right", true);
+        dry_opts.plugin_only = true;
+        let dry_summary = install_rex(&dry_opts).unwrap();
+        assert_eq!(dry_summary.len(), 3);
+        assert!(!dry_summary.iter().any(|s| s.contains("init.lua")));
+
+        let mut opts = test_opts(tmp.path(), "auto", "right", false);
+        opts.plugin_only = true;
+        let summary = install_rex(&opts).unwrap();
+        assert_eq!(summary.len(), 3);
+        assert!(!summary.iter().any(|s| s.contains("init.lua")));
+        assert_eq!(
+            fs::read_to_string(rex_dir.join("init.lua")).unwrap(),
+            original_init
+        );
+        assert!(rex_dir.join("rex_scope.lua").exists());
+        assert!(rex_dir.join("rex-scope-watch.lua").exists());
+        assert!(tmp.path().join("skills/rex-scope/SKILL.md").exists());
+    }
+
+    #[test]
+    fn render_init_block_uses_home_env_for_home_relative_binary_paths() {
+        let tmp = tempdir().unwrap();
+        let home = Path::new("/Users/alice");
+
+        let mut home_opts = test_opts(tmp.path(), "auto", "right", false);
+        home_opts.binary_path = "/Users/alice/.cargo/bin/rex-scope".into();
+        let home_block = render_init_block_with_home(&home_opts, Some(home));
+        assert!(
+            home_block.contains(r#"binary = os.getenv("HOME") .. "/.cargo/bin/rex-scope","#),
+            "{home_block}"
+        );
+
+        let mut system_opts = test_opts(tmp.path(), "auto", "right", false);
+        system_opts.binary_path = "/usr/local/bin/rex-scope".into();
+        let system_block = render_init_block_with_home(&system_opts, Some(home));
+        assert!(
+            system_block.contains(r#"binary = "/usr/local/bin/rex-scope","#),
+            "{system_block}"
+        );
+
+        let mut bare_opts = test_opts(tmp.path(), "auto", "right", false);
+        bare_opts.binary_path = "rex-scope".into();
+        let bare_block = render_init_block_with_home(&bare_opts, Some(home));
+        assert!(bare_block.contains(r#"binary = "rex-scope","#), "{bare_block}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_mise_binary_maps_versioned_installs_to_global_or_latest_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let tool_dir = tmp.path().join(".local/share/mise/installs/rex-scope");
+        let v1 = tool_dir.join("1.2.0/bin");
+        let v2 = tool_dir.join("1.3.0/bin");
+        fs::create_dir_all(&v1).unwrap();
+        fs::create_dir_all(&v2).unwrap();
+        let bin_v1 = v1.join("rex-scope");
+        let bin_v2 = v2.join("rex-scope");
+        fs::write(&bin_v1, "v1").unwrap();
+        fs::write(&bin_v2, "v2").unwrap();
+
+        // When only `latest` points to 1.2.0, versioned path resolves to `latest`.
+        symlink(tool_dir.join("1.2.0"), tool_dir.join("latest")).unwrap();
+        assert_eq!(
+            normalize_mise_binary(&bin_v1),
+            tool_dir.join("latest/bin/rex-scope")
+        );
+        // Different version (1.3.0) does not match `latest` -> stays unchanged.
+        assert_eq!(normalize_mise_binary(&bin_v2), bin_v2);
+
+        // When `global` also points to 1.2.0, `global` takes priority.
+        symlink(tool_dir.join("1.2.0"), tool_dir.join("global")).unwrap();
+        assert_eq!(
+            normalize_mise_binary(&bin_v1),
+            tool_dir.join("global/bin/rex-scope")
+        );
+
+        // Non-mise path is untouched.
+        let regular = tmp.path().join("bin/rex-scope");
+        assert_eq!(normalize_mise_binary(&regular), regular);
     }
 }

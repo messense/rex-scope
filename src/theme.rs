@@ -11,6 +11,7 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeSource {
+    RexLocalPrefs,
     TerminalOsc,
     RexPalette,
     AnsiFallback,
@@ -188,7 +189,17 @@ pub fn probe_pty_capabilities(timeout: Duration) -> StartupCapabilities {
         return StartupCapabilities::default();
     }
 
-    probe_pty_capabilities_platform(timeout, no_color_requested())
+    probe_pty_capabilities_platform(timeout, no_color_requested(), true)
+}
+
+/// Probes only Kitty Graphics Protocol support and `CSI 16 t` cell pixel size (skipping
+/// OSC 10/11/4 palette queries when exact colors were already resolved locally).
+pub fn probe_pty_graphics_capabilities(timeout: Duration) -> StartupCapabilities {
+    if timeout.is_zero() || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return StartupCapabilities::default();
+    }
+
+    probe_pty_capabilities_platform(timeout, no_color_requested(), false)
 }
 
 #[cfg(any(
@@ -208,7 +219,11 @@ pub fn probe_pty_capabilities(timeout: Duration) -> StartupCapabilities {
         )
     )
 ))]
-fn probe_pty_capabilities_platform(timeout: Duration, no_color: bool) -> StartupCapabilities {
+fn probe_pty_capabilities_platform(
+    timeout: Duration,
+    no_color: bool,
+    include_osc_palette: bool,
+) -> StartupCapabilities {
     use std::fs::OpenOptions;
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
@@ -230,10 +245,12 @@ fn probe_pty_capabilities_platform(timeout: Duration, no_color: bool) -> Startup
     };
 
     let mut query = String::with_capacity(320);
-    query.push_str("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
-    for idx in 0..16 {
-        use std::fmt::Write as _;
-        let _ = write!(query, "\x1b]4;{idx};?\x1b\\");
+    if include_osc_palette {
+        query.push_str("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+        for idx in 0..16 {
+            use std::fmt::Write as _;
+            let _ = write!(query, "\x1b]4;{idx};?\x1b\\");
+        }
     }
     if !no_color {
         query.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
@@ -294,7 +311,11 @@ fn probe_pty_capabilities_platform(timeout: Duration, no_color: bool) -> Startup
         )
     )
 )))]
-fn probe_pty_capabilities_platform(_timeout: Duration, _no_color: bool) -> StartupCapabilities {
+fn probe_pty_capabilities_platform(
+    _timeout: Duration,
+    _no_color: bool,
+    _include_osc_palette: bool,
+) -> StartupCapabilities {
     StartupCapabilities::default()
 }
 
@@ -632,6 +653,8 @@ impl Theme {
     /// Human-readable label for status bars and diagnostics.
     pub fn label(&self) -> &'static str {
         match (self.source, self.is_light) {
+            (ThemeSource::RexLocalPrefs, false) => "rex-local-prefs (dark)",
+            (ThemeSource::RexLocalPrefs, true) => "rex-local-prefs (light)",
             (ThemeSource::RexPalette, false) => "rex-palette (dark)",
             (ThemeSource::RexPalette, true) => "rex-palette (light)",
             (ThemeSource::TerminalOsc, false) => "osc-palette (dark)",
@@ -640,6 +663,389 @@ impl Theme {
             (ThemeSource::AnsiFallback, true) => "ansi-fallback (light)",
             (ThemeSource::NoColor, _) => "no-color",
         }
+    }
+}
+
+/// Resolves the active Rex theme polarity and theme ID from macOS preferences.
+///
+/// Returns `(is_light, theme_id)` when an active theme ID is configured.
+pub fn resolve_rex_theme_id(
+    appearance: Option<&str>,
+    apple_interface_style: Option<&str>,
+    light_id: Option<&str>,
+    dark_id: Option<&str>,
+) -> Option<(bool, String)> {
+    let is_light = match appearance.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("light") => true,
+        Some("dark") => false,
+        _ => !apple_interface_style
+            .is_some_and(|style| style.trim().eq_ignore_ascii_case("dark")),
+    };
+    let raw_id = if is_light { light_id } else { dark_id }?;
+    let trimmed = raw_id.trim();
+    (!trimmed.is_empty()).then(|| (is_light, trimmed.to_string()))
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<Rgb> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    match hex.len() {
+        3 => {
+            let mut chars = hex.chars();
+            let r = u8::from_str_radix(&chars.next()?.to_string(), 16).ok()?;
+            let g = u8::from_str_radix(&chars.next()?.to_string(), 16).ok()?;
+            let b = u8::from_str_radix(&chars.next()?.to_string(), 16).ok()?;
+            Some(Rgb::new((r << 4) | r, (g << 4) | g, (b << 4) | b))
+        }
+        6 | 8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(Rgb::new(r, g, b))
+        }
+        _ => None,
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RexThemeSourcePayload {
+    #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
+    foreground: Option<String>,
+    #[serde(default)]
+    ansi: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct RexCatalogEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    source: Option<RexThemeSourcePayload>,
+}
+
+fn palette_from_rex_source(src: &RexThemeSourcePayload) -> Option<TerminalPalette> {
+    let bg = src.background.as_deref().and_then(parse_hex_rgb);
+    let fg = src.foreground.as_deref().and_then(parse_hex_rgb);
+    let mut ansi = [None; 16];
+    if let Some(ansi_val) = &src.ansi {
+        match ansi_val {
+            serde_json::Value::Array(items) => {
+                for (idx, item) in items.iter().take(16).enumerate() {
+                    if let Some(hex) = item.as_str() {
+                        ansi[idx] = parse_hex_rgb(hex);
+                    }
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (key, val) in map {
+                    if let Ok(idx) = key.parse::<usize>()
+                        && idx < 16
+                        && let Some(hex) = val.as_str()
+                    {
+                        ansi[idx] = parse_hex_rgb(hex);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let palette = TerminalPalette {
+        fg,
+        bg,
+        ansi,
+        source: ThemeSource::RexLocalPrefs,
+    };
+    palette.has_colors().then_some(palette)
+}
+
+fn palette_from_theme_value(value: &serde_json::Value) -> Option<TerminalPalette> {
+    let obj = value.as_object()?;
+    let source_val = obj.get("source").unwrap_or(value);
+    let payload: RexThemeSourcePayload = serde_json::from_value(source_val.clone()).ok()?;
+    palette_from_rex_source(&payload)
+}
+
+/// Parses Rex's bundled `themes.json` catalog and returns the matching `TerminalPalette`.
+pub fn parse_rex_theme_catalog(json: &str, theme_id: &str) -> Option<TerminalPalette> {
+    let entries: Vec<RexCatalogEntry> = serde_json::from_str(json).ok()?;
+    let entry = entries.into_iter().find(|e| e.id == theme_id)?;
+    let source = entry.source?;
+    palette_from_rex_source(&source)
+}
+
+/// Parses Rex's `Workspace.customThemes` JSON (array or map, nested `source` or top-level colors).
+pub fn parse_rex_custom_themes(json: &str, theme_id: &str) -> Option<TerminalPalette> {
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
+    match &root {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(theme_id))
+            .and_then(palette_from_theme_value),
+        serde_json::Value::Object(map) => {
+            if let Some(direct) = map.get(theme_id)
+                && let Some(pal) = palette_from_theme_value(direct)
+            {
+                return Some(pal);
+            }
+            if let Some(serde_json::Value::Array(items)) = map.get("themes")
+                && let Some(pal) = items
+                    .iter()
+                    .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(theme_id))
+                    .and_then(palette_from_theme_value)
+            {
+                return Some(pal);
+            }
+            map.values()
+                .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(theme_id))
+                .and_then(palette_from_theme_value)
+        }
+        _ => None,
+    }
+}
+
+/// Reads the local macOS Rex app preferences and theme catalog for instant exact colors.
+///
+/// Callers MUST verify that the current Rex session is displayed by a local Unix-transport
+/// Rex app client before calling this function so remote sessions never read host preferences.
+#[cfg(target_os = "macos")]
+pub fn load_local_rex_macos_theme() -> Option<Theme> {
+    macos_rex_prefs::load_theme()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn load_local_rex_macos_theme() -> Option<Theme> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+mod macos_rex_prefs {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFIndex = isize;
+    type CFTypeID = usize;
+    type CFStringEncoding = u32;
+    type Boolean = u8;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const REX_APP_DOMAIN: &str = "com.superlogical.rex";
+    const THEMES_REL_PATH: &str =
+        "Contents/Resources/SuperUI_SuperDesignTokens.bundle/Contents/Resources/themes.json";
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFPreferencesAnyApplication: CFStringRef;
+
+        fn CFPreferencesAppSynchronize(application_id: CFStringRef) -> Boolean;
+        fn CFPreferencesCopyAppValue(key: CFStringRef, application_id: CFStringRef) -> CFTypeRef;
+        fn CFStringCreateWithBytes(
+            alloc: CFTypeRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: Boolean,
+        ) -> CFStringRef;
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFDataGetTypeID() -> CFTypeID;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(
+            length: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut u8,
+            buffer_size: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> Boolean;
+        fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    pub(super) struct CfOwned(CFTypeRef);
+
+    impl CfOwned {
+        pub(super) fn new(ptr: CFTypeRef) -> Option<Self> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self(ptr))
+            }
+        }
+
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a non-null owned CoreFoundation object.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+
+    fn cf_string(text: &str) -> Option<CfOwned> {
+        let len = CFIndex::try_from(text.len()).ok()?;
+        // SAFETY: `text.as_ptr()` is valid for `len` bytes of UTF-8.
+        let ptr = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                text.as_ptr(),
+                len,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        CfOwned::new(ptr)
+    }
+
+    fn cf_value_to_utf8(val: &CfOwned) -> Option<String> {
+        // SAFETY: `val.as_ptr()` is a valid CoreFoundation object.
+        let type_id = unsafe { CFGetTypeID(val.as_ptr()) };
+        if type_id == unsafe { CFStringGetTypeID() } {
+            let len = unsafe { CFStringGetLength(val.as_ptr()) };
+            if len < 0 {
+                return None;
+            }
+            let max_size =
+                unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) };
+            if max_size < 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; (max_size as usize).saturating_add(1)];
+            let ok = unsafe {
+                CFStringGetCString(
+                    val.as_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len() as CFIndex,
+                    K_CF_STRING_ENCODING_UTF8,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8(buf[..nul].to_vec()).ok()
+        } else if type_id == unsafe { CFDataGetTypeID() } {
+            let len = unsafe { CFDataGetLength(val.as_ptr()) };
+            if len <= 0 {
+                return None;
+            }
+            let ptr = unsafe { CFDataGetBytePtr(val.as_ptr()) };
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `ptr` points to `len` valid bytes owned by the live `CFDataRef`.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            String::from_utf8(bytes.to_vec()).ok()
+        } else {
+            None
+        }
+    }
+
+    fn read_pref_utf8(domain: CFStringRef, key: &str) -> Option<String> {
+        let cf_key = cf_string(key)?;
+        // SAFETY: Both `cf_key` and `domain` are valid `CFStringRef`s.
+        let raw = CfOwned::new(unsafe { CFPreferencesCopyAppValue(cf_key.as_ptr(), domain) })?;
+        cf_value_to_utf8(&raw)
+    }
+
+    struct CachedCatalog {
+        path: PathBuf,
+        modified: Option<SystemTime>,
+        palettes: HashMap<String, TerminalPalette>,
+    }
+
+    fn catalog_candidates() -> Vec<PathBuf> {
+        let mut paths = vec![
+            PathBuf::from("/Applications/Rex Beta.app").join(THEMES_REL_PATH),
+            PathBuf::from("/Applications/Rex.app").join(THEMES_REL_PATH),
+        ];
+        if let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let home_apps = PathBuf::from(home).join("Applications");
+            paths.push(home_apps.join("Rex Beta.app").join(THEMES_REL_PATH));
+            paths.push(home_apps.join("Rex.app").join(THEMES_REL_PATH));
+        }
+        paths
+    }
+
+    fn lookup_bundled_catalog(theme_id: &str) -> Option<TerminalPalette> {
+        static CACHE: OnceLock<Mutex<Option<CachedCatalog>>> = OnceLock::new();
+        let path = catalog_candidates().into_iter().find(|p| p.is_file())?;
+        let modified = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.path == path
+                && entry.modified == modified
+            {
+                return entry.palettes.get(theme_id).cloned();
+            }
+        }
+        let palettes = load_catalog_map(&path)?;
+        let result = palettes.get(theme_id).cloned();
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedCatalog {
+            path,
+            modified,
+            palettes,
+        });
+        result
+    }
+
+    fn load_catalog_map(path: &Path) -> Option<HashMap<String, TerminalPalette>> {
+        let raw = fs::read_to_string(path).ok()?;
+        let entries: Vec<RexCatalogEntry> = serde_json::from_str(&raw).ok()?;
+        let mut map = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            if !entry.id.is_empty()
+                && let Some(src) = entry.source
+                && let Some(pal) = palette_from_rex_source(&src)
+            {
+                map.insert(entry.id, pal);
+            }
+        }
+        Some(map)
+    }
+
+    pub(super) fn load_theme() -> Option<Theme> {
+        let rex_domain = cf_string(REX_APP_DOMAIN)?;
+        // SAFETY: `rex_domain` and `kCFPreferencesAnyApplication` are valid `CFStringRef`s.
+        unsafe {
+            CFPreferencesAppSynchronize(rex_domain.as_ptr());
+            CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+        }
+
+        let appearance = read_pref_utf8(rex_domain.as_ptr(), "Workspace.appearance");
+        let light_id = read_pref_utf8(rex_domain.as_ptr(), "Workspace.lightThemeID");
+        let dark_id = read_pref_utf8(rex_domain.as_ptr(), "Workspace.darkThemeID");
+        let apple_style = unsafe { read_pref_utf8(kCFPreferencesAnyApplication, "AppleInterfaceStyle") };
+
+        let (is_light, theme_id) = resolve_rex_theme_id(
+            appearance.as_deref(),
+            apple_style.as_deref(),
+            light_id.as_deref(),
+            dark_id.as_deref(),
+        )?;
+
+        let custom_palette = read_pref_utf8(rex_domain.as_ptr(), "Workspace.customThemes")
+            .and_then(|json| parse_rex_custom_themes(&json, &theme_id));
+
+        let palette = custom_palette.or_else(|| lookup_bundled_catalog(&theme_id))?;
+        Some(Theme::from_palette_with_hint(palette, Some(is_light)))
     }
 }
 
@@ -1065,5 +1471,125 @@ mod tests {
         let no_color_caps = parse_startup_capabilities(sample, true);
         assert!(!no_color_caps.kitty_graphics);
         assert_eq!(no_color_caps.csi16t_cell_px, CellPixelSize::new(8, 16));
+    }
+
+    #[test]
+    fn resolve_rex_theme_id_handles_light_dark_and_system_fallback() {
+        assert_eq!(
+            resolve_rex_theme_id(Some("light"), Some("Dark"), Some("merino-light"), Some("basalt-shore")),
+            Some((true, "merino-light".to_string()))
+        );
+        assert_eq!(
+            resolve_rex_theme_id(Some("dark"), None, Some("merino-light"), Some("basalt-shore")),
+            Some((false, "basalt-shore".to_string()))
+        );
+        // System mode follows AppleInterfaceStyle ("Dark" vs absent/light).
+        assert_eq!(
+            resolve_rex_theme_id(Some("system"), Some("Dark"), Some("merino-light"), Some("basalt-shore")),
+            Some((false, "basalt-shore".to_string()))
+        );
+        assert_eq!(
+            resolve_rex_theme_id(Some("system"), None, Some("merino-light"), Some("basalt-shore")),
+            Some((true, "merino-light".to_string()))
+        );
+        assert_eq!(
+            resolve_rex_theme_id(None, Some("Dark"), Some("merino-light"), Some("basalt-shore")),
+            Some((false, "basalt-shore".to_string()))
+        );
+        assert_eq!(
+            resolve_rex_theme_id(Some("dark"), None, Some("merino-light"), Some("   ")),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_rex_theme_catalog_and_custom_themes() {
+        let catalog = r##"[
+            {
+                "id": "basalt-shore",
+                "appearance": "dark",
+                "source": {
+                    "background": "#06101a",
+                    "foreground": "#b8cdd9",
+                    "ansi": [
+                        "#0e1c29", "#e26a6a", "#52c79a", "#d4b25e",
+                        "#4a90c9", "#9179c9", "#3fbdc9", "#9db4c2",
+                        "#47606f", "#f18787", "#74dcb2", "#e6ca7f",
+                        "#6dabdd", "#ab95dc", "#64d5df", "#dcebf3"
+                    ]
+                }
+            },
+            {
+                "id": "merino-light",
+                "appearance": "light",
+                "source": {
+                    "background": "#f7f5f0",
+                    "foreground": "#22252a",
+                    "ansi": [
+                        "#22252a", "#c93b3b", "#2a7b4f", "#9e6b00",
+                        "#1f5fa6", "#7b429a", "#1b7c74", "#707880",
+                        "#8c959f", "#d94f4f", "#389460", "#b87f00",
+                        "#2f74c0", "#9155b3", "#26968c", "#f7f5f0"
+                    ]
+                }
+            }
+        ]"##;
+
+        let dark_pal = parse_rex_theme_catalog(catalog, "basalt-shore").unwrap();
+        assert_eq!(dark_pal.source, ThemeSource::RexLocalPrefs);
+        assert_eq!(dark_pal.bg, Some(Rgb::new(0x06, 0x10, 0x1a)));
+        assert_eq!(dark_pal.fg, Some(Rgb::new(0xb8, 0xcd, 0xd9)));
+        assert_eq!(dark_pal.ansi[2], Some(Rgb::new(0x52, 0xc7, 0x9a)));
+        assert_eq!(dark_pal.ansi[15], Some(Rgb::new(0xdc, 0xeb, 0xf3)));
+
+        let dark_theme = Theme::from_palette_with_hint(dark_pal, Some(false));
+        assert_eq!(dark_theme.source, ThemeSource::RexLocalPrefs);
+        assert!(!dark_theme.is_light);
+        assert_eq!(dark_theme.label(), "rex-local-prefs (dark)");
+
+        let light_pal = parse_rex_theme_catalog(catalog, "merino-light").unwrap();
+        let light_theme = Theme::from_palette_with_hint(light_pal, Some(true));
+        assert!(light_theme.is_light);
+        assert_eq!(light_theme.label(), "rex-local-prefs (light)");
+        assert!(parse_rex_theme_catalog(catalog, "nonexistent").is_none());
+
+        // Custom themes as array with top-level colors.
+        let custom_arr = r##"[
+            {
+                "id": "my-custom",
+                "background": "#101418",
+                "foreground": "#e0e6ec",
+                "ansi": ["#101418", "#e06c75", "#98c379"]
+            }
+        ]"##;
+        let pal_arr = parse_rex_custom_themes(custom_arr, "my-custom").unwrap();
+        assert_eq!(pal_arr.source, ThemeSource::RexLocalPrefs);
+        assert_eq!(pal_arr.bg, Some(Rgb::new(0x10, 0x14, 0x18)));
+        assert_eq!(pal_arr.ansi[1], Some(Rgb::new(0xe0, 0x6c, 0x75)));
+
+        // Custom themes as map keyed by ID with nested source object.
+        let custom_map = r##"{
+            "team-light": {
+                "source": {
+                    "background": "#fafaf7",
+                    "foreground": "#1e2228",
+                    "ansi": { "1": "#b83232", "2": "#287a4c" }
+                }
+            }
+        }"##;
+        let pal_map = parse_rex_custom_themes(custom_map, "team-light").unwrap();
+        assert_eq!(pal_map.source, ThemeSource::RexLocalPrefs);
+        assert_eq!(pal_map.bg, Some(Rgb::new(0xfa, 0xfa, 0xf7)));
+        assert_eq!(pal_map.ansi[1], Some(Rgb::new(0xb8, 0x32, 0x32)));
+        assert_eq!(pal_map.ansi[2], Some(Rgb::new(0x28, 0x7a, 0x4c)));
+        assert!(parse_rex_custom_themes(custom_map, "other").is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cf_owned_null_does_not_call_cfrelease_and_load_theme_does_not_trap() {
+        assert!(macos_rex_prefs::CfOwned::new(std::ptr::null()).is_none());
+        // Calling load_local_rex_macos_theme exercises missing preference keys safely.
+        let _ = load_local_rex_macos_theme();
     }
 }

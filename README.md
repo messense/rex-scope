@@ -63,10 +63,11 @@ rex config reload
 - `init.lua` receives an idempotent `-- BEGIN rex-scope` and `-- END rex-scope` setup block.
 - `~/.agents/skills/rex-scope/SKILL.md` provides the review protocol for coding agents.
 
-You can preview changes, customize placement or keybindings, or remove the integration later:
+You can preview changes, update plugin files without touching `init.lua`, customize placement or keybindings, or remove the integration later:
 
 ```sh
 rex-scope install --dry-run
+rex-scope install --plugin-only
 rex-scope install --placement tab-viewer --key "ctrl+shift+r"
 rex-scope uninstall
 ```

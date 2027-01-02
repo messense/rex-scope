@@ -9,6 +9,7 @@ pub mod lsp;
 pub mod model;
 pub mod protocol;
 pub mod rex;
+pub mod rex_block;
 pub mod store;
 pub mod symbols;
 pub mod theme;

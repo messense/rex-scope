@@ -28,7 +28,7 @@ use watch::{WatchKind, start_fs_watcher};
 use input::{Edit, TextInput};
 
 use crate::agent::{self, DispatchMode};
-use crate::editor::{self, EditorLaunchRequest, LaunchMode};
+use crate::editor::{self, EditorExecOutcome, EditorLaunchRequest, LaunchMode};
 use crate::highlight::{self, FileHighlights};
 use crate::lsp::{HoverInfo, LspLocation};
 use crate::model::{
@@ -1037,6 +1037,7 @@ pub struct App {
     pub pending_editor_launch: Option<EditorLaunchRequest>,
     pub theme: Theme,
     theme_refresh_requested: bool,
+    pty_caps_probed: bool,
     pub kitty: crate::kitty::KittySession,
     csi16t_cell_px: Option<crate::kitty::CellPixelSize>,
     rex_cell_px: Option<Option<(u16, u16)>>,
@@ -1177,6 +1178,7 @@ impl App {
             pending_editor_launch: None,
             theme: Theme::ansi_fallback(),
             theme_refresh_requested: false,
+            pty_caps_probed: false,
             kitty: crate::kitty::KittySession::disabled(),
             csi16t_cell_px: None,
             rex_cell_px: None,
@@ -1541,8 +1543,30 @@ impl App {
         }
         let light_hint = theme::detect_colorfgbg_light();
 
+        if let Some(rex) = self.rex.as_ref()
+            && self.review_block_id().is_some()
+            && rex.is_local_rex_session()
+            && let Some(local_theme) = theme::load_local_rex_macos_theme()
+        {
+            self.theme = local_theme;
+            if self.raw_mode_active && !self.pty_caps_probed {
+                let caps = theme::probe_pty_graphics_capabilities(THEME_PROBE_TIMEOUT);
+                if caps.kitty_graphics || !self.kitty.is_supported() {
+                    self.kitty.set_supported(caps.kitty_graphics);
+                    KITTY_ACTIVE_FOR_PANIC.store(caps.kitty_graphics, Ordering::SeqCst);
+                }
+                if caps.csi16t_cell_px.is_some() {
+                    self.csi16t_cell_px = caps.csi16t_cell_px;
+                }
+                self.refresh_cell_pixel_size();
+                self.pty_caps_probed = true;
+            }
+            return;
+        }
+
         if self.raw_mode_active {
             let caps = theme::probe_pty_capabilities(THEME_PROBE_TIMEOUT);
+            self.pty_caps_probed = true;
             if caps.kitty_graphics || !self.kitty.is_supported() {
                 self.kitty.set_supported(caps.kitty_graphics);
                 KITTY_ACTIVE_FOR_PANIC.store(caps.kitty_graphics, Ordering::SeqCst);
@@ -4099,6 +4123,31 @@ impl App {
         } else {
             // Nothing runs while the reviewer reads.
             (Osc7501State::Idle, None, format!("{reviewed} of {total} reviewed"))
+        };
+
+        let (state, kind, msg) = if self.overlay == Overlay::PullRequest
+            && matches!(state, Osc7501State::Idle | Osc7501State::Done)
+            && let Some((pr_number, ci)) = self.pr.loaded_pr_ci()
+        {
+            match ci {
+                pr::CiState::Pending { count } => (
+                    Osc7501State::Working,
+                    None,
+                    format!("PR #{pr_number}: {} running", render::plural(count, "check")),
+                ),
+                pr::CiState::Failed { count } => (
+                    Osc7501State::Error,
+                    None,
+                    format!("PR #{pr_number}: {} failed", render::plural(count, "check")),
+                ),
+                pr::CiState::Passed { count } => (
+                    Osc7501State::Done,
+                    None,
+                    format!("PR #{pr_number}: {} passed", render::plural(count, "check")),
+                ),
+            }
+        } else {
+            (state, kind, msg)
         };
 
         let title = self
@@ -8474,6 +8523,38 @@ impl App {
                     {
                         return Some(ln);
                     }
+                    let is_hunk_boundary = |row: &SplitRow| {
+                        matches!(
+                            row,
+                            SplitRow::Full(
+                                DiffRow::HunkHeader { .. } | DiffRow::ContextGap { .. }
+                            )
+                        )
+                    };
+                    let mut hunk_start = self.diff_cursor;
+                    while hunk_start > 0 && !is_hunk_boundary(&rows[hunk_start - 1]) {
+                        hunk_start -= 1;
+                    }
+                    let mut hunk_end = self.diff_cursor.saturating_add(1).min(rows.len());
+                    while hunk_end < rows.len() && !is_hunk_boundary(&rows[hunk_end]) {
+                        hunk_end += 1;
+                    }
+                    for dist in 1..rows.len() {
+                        for candidate in [
+                            self.diff_cursor.checked_add(dist),
+                            self.diff_cursor.checked_sub(dist),
+                        ] {
+                            if let Some(idx) = candidate
+                                && (hunk_start..hunk_end).contains(&idx)
+                                && let Some(SplitRow::Pair {
+                                    right: Some(side), ..
+                                }) = rows.get(idx)
+                                && let Some(ln) = side.line_no
+                            {
+                                return Some(ln);
+                            }
+                        }
+                    }
                     for dist in 1..rows.len() {
                         for candidate in [
                             self.diff_cursor.checked_add(dist),
@@ -8497,6 +8578,30 @@ impl App {
                     }) = rows.get(self.diff_cursor)
                     {
                         return Some(*ln);
+                    }
+                    let cursor_hunk = match rows.get(self.diff_cursor) {
+                        Some(DiffRow::Line { hunk_idx, .. }) => *hunk_idx,
+                        Some(DiffRow::HunkHeader { hunk_idx, .. }) => Some(*hunk_idx),
+                        _ => None,
+                    };
+                    if let Some(target_hunk) = cursor_hunk {
+                        for dist in 1..rows.len() {
+                            for candidate in [
+                                self.diff_cursor.checked_add(dist),
+                                self.diff_cursor.checked_sub(dist),
+                            ] {
+                                if let Some(idx) = candidate
+                                    && let Some(DiffRow::Line {
+                                        hunk_idx: Some(h),
+                                        new_line: Some(ln),
+                                        ..
+                                    }) = rows.get(idx)
+                                    && *h == target_hunk
+                                {
+                                    return Some(*ln);
+                                }
+                            }
+                        }
                     }
                     for dist in 1..rows.len() {
                         for candidate in [
@@ -9906,6 +10011,29 @@ fn run_editor_request(
             app.show_editor_outcome(&req, &outcome);
         }
         LaunchMode::BlockingTerminal => {
+            if let (Some(rex), Some(anchor_block)) = (app.rex.as_ref(), app.review_block_id()) {
+                let Some(resolved) = editor::resolve_program_in_path(
+                    &req.program,
+                    std::env::var_os("PATH").as_deref(),
+                ) else {
+                    let outcome = EditorExecOutcome::SpawnFailed {
+                        message: format!("Editor binary `{}` not found in PATH.", req.program),
+                    };
+                    app.show_editor_outcome(&req, &outcome);
+                    return;
+                };
+                let label = Path::new(&req.display_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&req.display_path);
+                if let Ok(block_id) =
+                    rex.open_editor_split(anchor_block, &req.cwd, label, &resolved, &req.args)
+                {
+                    let outcome = EditorExecOutcome::OpenedInPane { block_id };
+                    app.show_editor_outcome(&req, &outcome);
+                    return;
+                }
+            }
             let outcome = {
                 let _guard = TerminalSuspendGuard::enter(
                     terminal,
@@ -10170,9 +10298,19 @@ pub fn run_tui(
                 }
                 let polling = listening || watcher_rx.is_some() || theme_rx.is_some()
                     || app.repo_search_running()
-                    || app.lsp.waiting() || app.pr.loading() || app.graphics_loading()
+                    || app.lsp.waiting() || app.pr.loading() || app.pr.is_refreshing()
+                    || app.graphics_loading()
                     || app.rounds.as_ref().is_some_and(rounds::Panel::loading);
-                let timeout = app.status_deadline.map(|deadline| deadline.saturating_duration_since(now));
+                let pr_deadline = (app.overlay == Overlay::PullRequest)
+                    .then(|| app.pr.poll_deadline())
+                    .flatten();
+                let next_deadline = match (app.status_deadline, pr_deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let timeout = next_deadline.map(|deadline| deadline.saturating_duration_since(now));
                 let wait = if polling {
                     let interval = Duration::from_millis(120);
                     Some(timeout.map_or(interval, |t| t.min(interval)))
@@ -10265,6 +10403,14 @@ fn probe_standalone_theme() -> Theme {
         .as_ref()
         .and_then(|r| r.current_block.as_deref())
         .filter(|s| !s.trim().is_empty());
+
+    if let Some(rex) = rex.as_ref()
+        && block_id.is_some()
+        && rex.is_local_rex_session()
+        && let Some(local_theme) = theme::load_local_rex_macos_theme()
+    {
+        return local_theme;
+    }
 
     if let Some(mut pal) = theme::probe_pty_capabilities(THEME_PROBE_TIMEOUT).palette {
         if let (Some(rex), Some(block_id)) = (rex.as_ref(), block_id)
@@ -10546,4 +10692,320 @@ pub fn run_repo_picker(
     drop(panic_guard);
     teardown_terminal(&mut terminal, None);
     pick_result
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::model::{DiffLine, FileImportance, VcsKind};
+
+    #[test]
+    fn editor_cursor_line_prefers_nearest_surviving_line_in_same_hunk_then_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = FileDiff {
+            path: "src/lib.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            importance: FileImportance::Core,
+            muted: false,
+            binary: false,
+            added: 2,
+            deleted: 3,
+            file_sha: "sha".into(),
+            hunks: vec![
+                DiffHunk {
+                    header: "@@ -1,2 +1,2 @@".into(),
+                    old_start: 1,
+                    old_count: 2,
+                    new_start: 1,
+                    new_count: 2,
+                    hash: "h1".into(),
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Context,
+                            old_line: Some(1),
+                            new_line: Some(1),
+                            text: "fn a() {}".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Add,
+                            old_line: None,
+                            new_line: Some(2),
+                            text: "fn b() {}".into(),
+                        },
+                    ],
+                },
+                DiffHunk {
+                    header: "@@ -20,3 +20,2 @@".into(),
+                    old_start: 20,
+                    old_count: 3,
+                    new_start: 20,
+                    new_count: 2,
+                    hash: "h2".into(),
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Delete,
+                            old_line: Some(20),
+                            new_line: None,
+                            text: "let old_one = 1;".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Delete,
+                            old_line: Some(21),
+                            new_line: None,
+                            text: "let old_two = 2;".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Context,
+                            old_line: Some(22),
+                            new_line: Some(20),
+                            text: "let kept = 3;".into(),
+                        },
+                    ],
+                },
+                DiffHunk {
+                    header: "@@ -40,1 +39,0 @@".into(),
+                    old_start: 40,
+                    old_count: 1,
+                    new_start: 39,
+                    new_count: 0,
+                    hash: "h3".into(),
+                    lines: vec![DiffLine {
+                        kind: DiffLineKind::Delete,
+                        old_line: Some(40),
+                        new_line: None,
+                        text: "fn removed_only() {}".into(),
+                    }],
+                },
+            ],
+            symbols: vec![],
+        };
+
+        let repo = RepoContext {
+            root: tmp.path().to_path_buf(),
+            vcs: VcsKind::Git,
+            default_branch: Some("main".into()),
+        };
+        let state = Store::fresh(
+            &tmp.path().to_string_lossy(),
+            VcsKind::Git,
+            DiffScope::Uncommitted,
+            Some("main".into()),
+        );
+        let view = vcs::ViewDiffs {
+            files: vec![file.clone()],
+            ..Default::default()
+        };
+        let mut app = App::from_view(repo, None, state, view, None, 120, &LaunchOptions::default());
+        app.focus = Focus::Main;
+        app.view_mode = ViewMode::FullFileDiff;
+
+        // Unified: on the first deleted line of hunk 2 (`let old_one = 1;`),
+        // hunk 1's line 2 is closer in raw row distance (2 rows away across hunk header),
+        // but same-hunk surviving line 20 (2 rows down) MUST win.
+        app.diff_layout = DiffLayout::Unified;
+        let unified_rows = app.diff_rows();
+        let hunk2_del1 = unified_rows
+            .iter()
+            .position(|r| matches!(r, DiffRow::Line { text, .. } if text == "let old_one = 1;"))
+            .unwrap();
+        app.diff_cursor = hunk2_del1;
+        assert_eq!(app.editor_cursor_line(&file), Some(20));
+
+        // Pure-deletion hunk 3 has no surviving lines; falls back to nearest surviving line in file (line 20).
+        let hunk3_del = unified_rows
+            .iter()
+            .position(|r| matches!(r, DiffRow::Line { text, .. } if text == "fn removed_only() {}"))
+            .unwrap();
+        app.diff_cursor = hunk3_del;
+        assert_eq!(app.editor_cursor_line(&file), Some(20));
+
+        // Split: same-hunk surviving line 20 wins over hunk 1's line 2.
+        app.diff_layout = DiffLayout::Split;
+        let split_rows = app.split_diff_rows();
+        let split_hunk2_del1 = split_rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    SplitRow::Pair { left: Some(s), .. } if s.text == "let old_one = 1;"
+                )
+            })
+            .unwrap();
+        app.diff_cursor = split_hunk2_del1;
+        assert_eq!(app.editor_cursor_line(&file), Some(20));
+
+        // Split pure-deletion hunk falls back to nearest surviving line in file (line 20).
+        let split_hunk3_del = split_rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    SplitRow::Pair { left: Some(s), .. } if s.text == "fn removed_only() {}"
+                )
+            })
+            .unwrap();
+        app.diff_cursor = split_hunk3_del;
+        assert_eq!(app.editor_cursor_line(&file), Some(20));
+    }
+
+    #[test]
+    fn pr_ci_state_polling_and_osc7501_report() {
+        use crate::forge::{Check, PullRequest, PullRequestTarget};
+
+        assert_eq!(pr::classify_ci_state(&[]), None);
+        assert_eq!(
+            pr::classify_ci_state(&[
+                Check { name: "build".into(), status: "SUCCESS".into() },
+                Check { name: "lint".into(), status: "SKIPPED".into() },
+            ]),
+            Some(pr::CiState::Passed { count: 2 })
+        );
+        assert_eq!(
+            pr::classify_ci_state(&[
+                Check { name: "build".into(), status: "SUCCESS".into() },
+                Check { name: "test".into(), status: "FAILURE".into() },
+            ]),
+            Some(pr::CiState::Failed { count: 1 })
+        );
+        assert_eq!(
+            pr::classify_ci_state(&[
+                Check { name: "build".into(), status: "FAILURE".into() },
+                Check { name: "e2e".into(), status: "IN_PROGRESS".into() },
+                Check { name: "lint".into(), status: "QUEUED".into() },
+            ]),
+            Some(pr::CiState::Pending { count: 2 })
+        );
+
+        let make_pr = |checks: Vec<Check>| PullRequest {
+            allow_local_jumps: true,
+            number: 42,
+            title: "Improve Rex integration".into(),
+            url: "https://github.com/org/repo/pull/42".into(),
+            author: "dev".into(),
+            source: "feat".into(),
+            target: "main".into(),
+            state: "OPEN".into(),
+            body: "Line 1\n\nLine 2\n\nLine 3\n\nLine 4".into(),
+            checks,
+            discussion: vec![],
+            warnings: vec![],
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepoContext {
+            root: tmp.path().to_path_buf(),
+            vcs: VcsKind::Git,
+            default_branch: Some("main".into()),
+        };
+        let state = Store::fresh(
+            &tmp.path().to_string_lossy(),
+            VcsKind::Git,
+            DiffScope::Uncommitted,
+            Some("main".into()),
+        );
+        let mut app = App::from_view(
+            repo,
+            None,
+            state,
+            vcs::ViewDiffs::default(),
+            None,
+            100,
+            &LaunchOptions::default(),
+        );
+        app.overlay = Overlay::PullRequest;
+
+        // 1. Initial load with pending checks schedules 10s poll and reports OSC 7501 Working.
+        let (tx, rx) = mpsc::channel();
+        app.pr = pr::Panel::receiving(PullRequestTarget::Current, rx);
+        tx.send(Ok(make_pr(vec![
+            Check { name: "ci".into(), status: "IN_PROGRESS".into() },
+            Check { name: "lint".into(), status: "SUCCESS".into() },
+        ])))
+        .unwrap();
+        assert!(app.poll_pr());
+        assert_eq!(app.pr.ci_state(), Some(pr::CiState::Pending { count: 1 }));
+        assert!(app.pr.poll_deadline().is_some());
+
+        let rep = app.build_osc7501_report();
+        assert_eq!(rep.state, Osc7501State::Working);
+        assert_eq!(rep.msg.as_deref(), Some("PR #42: 1 check running"));
+
+        // 2. Active agent Blocked or Working state MUST NOT be overridden by PR CI status.
+        app.state.threads.push(ReviewThread {
+            review_note: None,
+            id: ThreadId::from_index(1),
+            anchor: ThreadAnchor {
+                kind: AnchorKind::File,
+                file: "src/lib.rs".into(),
+                symbol_path: None,
+                start_line: 1,
+                end_line: 1,
+                hunk_hash: String::new(),
+                file_sha: None,
+                snippet: String::new(),
+            },
+            intent: ThreadIntent::Question,
+            status: ThreadStatus::NeedsHuman,
+            body: "decide".into(),
+            suggestion: None,
+            drift: None,
+            auto_submit: false,
+            round: 1,
+            created_at: 0,
+            replies: vec![],
+        });
+        assert_eq!(app.build_osc7501_report().state, Osc7501State::Blocked);
+
+        app.state.threads[0].status = ThreadStatus::Sent;
+        assert_eq!(app.build_osc7501_report().state, Osc7501State::Working);
+        assert!(
+            app.build_osc7501_report()
+                .msg
+                .as_deref()
+                .unwrap_or_default()
+                .contains("comment")
+        );
+
+        // Once agent is Done/Idle, PR CI status is emitted again.
+        app.state.threads[0].status = ThreadStatus::Resolved;
+
+        // 3. Silent background refresh preserves cursor and stops polling when checks settle to Failed.
+        app.pr.scroll(4);
+        let saved_cursor = app.pr.cursor_for_test().unwrap();
+        assert!(saved_cursor > 0);
+        let (tx2, rx2) = mpsc::channel();
+        app.pr.set_silent_refresh_for_test(rx2);
+        tx2.send(Ok(make_pr(vec![
+            Check { name: "ci".into(), status: "FAILURE".into() },
+            Check { name: "lint".into(), status: "SUCCESS".into() },
+        ])))
+        .unwrap();
+        assert!(app.poll_pr());
+        assert_eq!(app.pr.cursor_for_test(), Some(saved_cursor));
+        assert_eq!(app.pr.ci_state(), Some(pr::CiState::Failed { count: 1 }));
+        assert!(app.pr.poll_deadline().is_none());
+        let rep_fail = app.build_osc7501_report();
+        assert_eq!(rep_fail.state, Osc7501State::Error);
+        assert_eq!(rep_fail.msg.as_deref(), Some("PR #42: 1 check failed"));
+
+        // 4. Passed checks emit Done and no polling.
+        let (tx3, rx3) = mpsc::channel();
+        app.pr.set_silent_refresh_for_test(rx3);
+        tx3.send(Ok(make_pr(vec![
+            Check { name: "ci".into(), status: "SUCCESS".into() },
+            Check { name: "lint".into(), status: "SUCCESS".into() },
+        ])))
+        .unwrap();
+        assert!(app.poll_pr());
+        assert_eq!(app.pr.ci_state(), Some(pr::CiState::Passed { count: 2 }));
+        assert!(app.pr.poll_deadline().is_none());
+        let rep_pass = app.build_osc7501_report();
+        assert_eq!(rep_pass.state, Osc7501State::Done);
+        assert_eq!(rep_pass.msg.as_deref(), Some("PR #42: 2 checks passed"));
+
+        // 5. Closing PR overlay stops reporting PR CI status.
+        app.overlay = Overlay::None;
+        assert_eq!(app.build_osc7501_report().state, Osc7501State::Idle);
+    }
 }

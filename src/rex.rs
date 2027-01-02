@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -314,6 +314,8 @@ struct BlockSizeResponse {
 struct NewSplitResponse {
     #[serde(default)]
     block_ids: Vec<Option<String>>,
+    #[serde(default)]
+    block_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -402,6 +404,88 @@ struct TerminalPwdResponse {
 struct TerminalTitleResponse {
     #[serde(default)]
     title: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ClientListEnvelope {
+    #[serde(default)]
+    clients: Vec<ClientEntry>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ClientEntry {
+    #[serde(default)]
+    connected: Option<bool>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    attached_session_id: Option<String>,
+    #[serde(default)]
+    sessions: Vec<String>,
+    #[serde(default)]
+    info: ClientInfo,
+    #[serde(default)]
+    principal: ClientPrincipal,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ClientInfo {
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ClientPrincipal {
+    #[serde(default)]
+    transport: Option<String>,
+}
+
+/// Returns `true` only when at least one connected `app` client for the session uses a
+/// local `unix` transport and no connected `app` client for the session uses a non-unix transport.
+pub fn parse_clients_are_local(json: &str, session_id: Option<&str>) -> bool {
+    let clients = if let Ok(env) = serde_json::from_str::<ClientListEnvelope>(json) {
+        env.clients
+    } else if let Ok(list) = serde_json::from_str::<Vec<ClientEntry>>(json) {
+        list
+    } else {
+        return false;
+    };
+
+    let target_session = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut saw_local_unix = false;
+
+    for client in clients {
+        if client.connected == Some(false) {
+            continue;
+        }
+        if client
+            .info
+            .kind
+            .as_deref()
+            .is_none_or(|k| !k.eq_ignore_ascii_case("app"))
+        {
+            continue;
+        }
+        if let Some(sid) = target_session {
+            let has_session_scope = client.session_id.is_some()
+                || client.attached_session_id.is_some()
+                || !client.sessions.is_empty();
+            if has_session_scope {
+                let matches = client.session_id.as_deref() == Some(sid)
+                    || client.attached_session_id.as_deref() == Some(sid)
+                    || client.sessions.iter().any(|s| s == sid);
+                if !matches {
+                    continue;
+                }
+            }
+        }
+        match client.principal.transport.as_deref() {
+            Some(t) if t.eq_ignore_ascii_case("unix") => saw_local_unix = true,
+            _ => return false,
+        }
+    }
+
+    saw_local_unix
 }
 
 const PASTE_CHECKS: usize = 20;
@@ -722,13 +806,29 @@ impl RexClient {
             "session.new_split",
             &payload,
         ])?;
-        let resp: NewSplitResponse =
-            serde_json::from_str(&raw).context("failed to parse session.new_split JSON")?;
-        resp.block_ids
-            .into_iter()
-            .flatten()
-            .find(|s| !s.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("session.new_split returned no block_ids"))
+        parse_new_split_block_id(&raw)
+    }
+
+    /// Opens `$EDITOR` in a sibling Rex terminal split without invoking an interactive shell.
+    pub fn open_editor_split(
+        &self,
+        anchor_block: &str,
+        cwd: &Path,
+        label: &str,
+        program: &Path,
+        args: &[String],
+    ) -> Result<String> {
+        let payload =
+            build_editor_split_payload(anchor_block, cwd, label, program, args).to_string();
+        let raw = self.run_rex(&[
+            "api",
+            "call",
+            "-s",
+            anchor_block,
+            "session.new_split",
+            &payload,
+        ])?;
+        parse_new_split_block_id(&raw)
     }
 
     pub fn ensure_watcher_running(
@@ -857,6 +957,37 @@ impl RexClient {
         Ok(())
     }
 
+    /// Returns `true` when this Rex session is shown exclusively by local Unix-transport app
+    /// clients, cached per `(rex_bin, session_id)` so repeated theme polls do not spawn `rex`.
+    pub fn is_local_rex_session(&self) -> bool {
+        let session_id = env::var("REX_SESSION")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cache_key = (self.rex_bin.clone(), session_id.clone());
+
+        type LocalSessionCache = Mutex<HashMap<(PathBuf, Option<String>), bool>>;
+        static LOCAL_SESSION_CACHE: OnceLock<LocalSessionCache> = OnceLock::new();
+        let cache = LOCAL_SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(&cached) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
+            return cached;
+        }
+
+        let local = self
+            .run_rex(&["client", "ls", "--json"])
+            .map(|raw| parse_clients_are_local(&raw, session_id.as_deref()))
+            .unwrap_or(false);
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, local);
+        local
+    }
+
     #[cfg(test)]
     pub fn copy_to_clipboard(text: &str) -> Result<()> {
         TEST_CLIPBOARD.set(text.to_owned());
@@ -932,6 +1063,46 @@ fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_new_split_block_id(raw: &str) -> Result<String> {
+    let resp: NewSplitResponse =
+        serde_json::from_str(raw).context("failed to parse session.new_split JSON")?;
+    resp.block_ids
+        .into_iter()
+        .flatten()
+        .chain(resp.block_id)
+        .find(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("session.new_split returned no block_ids"))
+}
+
+fn build_editor_split_payload(
+    anchor_block: &str,
+    cwd: &Path,
+    label: &str,
+    program: &Path,
+    args: &[String],
+) -> Value {
+    let mut command = Vec::with_capacity(1 + args.len());
+    command.push(program.to_string_lossy().into_owned());
+    command.extend(args.iter().cloned());
+    json!({
+        "anchor_id": anchor_block,
+        "direction": "horizontal",
+        "side": "after",
+        "focus": true,
+        "layout": {
+            "block": {
+                "flavor": "com.superlogical.terminal.shell",
+                "label": clamp_label(label, 128),
+                "options": {
+                    "shell": "none",
+                    "cwd": cwd.to_string_lossy(),
+                    "command": command,
+                }
+            }
+        }
+    })
 }
 
 fn parse_block_size(raw: &str) -> Result<Option<(u16, u16)>> {
@@ -1931,5 +2102,77 @@ mod tests {
         if let Some(client) = detect() {
             assert_eq!(client.current_block, None);
         }
+    }
+
+    #[test]
+    fn editor_split_payload_and_response_parsing() {
+        let payload = build_editor_split_payload(
+            "block:review",
+            Path::new("/repo/work"),
+            "auth.rs",
+            Path::new("/usr/local/bin/nvim"),
+            &["+42".to_string(), "/repo/work/src/auth.rs".to_string()],
+        );
+        assert_eq!(payload["anchor_id"], "block:review");
+        assert_eq!(payload["direction"], "horizontal");
+        assert_eq!(payload["side"], "after");
+        assert_eq!(payload["focus"], true);
+        let blk = &payload["layout"]["block"];
+        assert_eq!(blk["flavor"], "com.superlogical.terminal.shell");
+        assert_eq!(blk["label"], "auth.rs");
+        assert_eq!(blk["options"]["shell"], "none");
+        assert_eq!(blk["options"]["cwd"], "/repo/work");
+        assert_eq!(
+            blk["options"]["command"],
+            json!(["/usr/local/bin/nvim", "+42", "/repo/work/src/auth.rs"])
+        );
+
+        assert_eq!(
+            parse_new_split_block_id(r#"{"block_ids":["block:ed-1"]}"#).unwrap(),
+            "block:ed-1"
+        );
+        assert_eq!(
+            parse_new_split_block_id(r#"{"block_id":"block:ed-2"}"#).unwrap(),
+            "block:ed-2"
+        );
+        assert!(parse_new_split_block_id(r#"{"block_ids":[]}"#).is_err());
+    }
+
+    #[test]
+    fn parse_clients_are_local_rejects_remote_and_mixed_sessions() {
+        let local_only = r#"{
+            "clients": [
+                {"connected": true, "session_id": "sess:1", "info": {"kind": "app"}, "principal": {"transport": "unix"}},
+                {"connected": true, "session_id": "sess:1", "info": {"kind": "cli"}, "principal": {"transport": "tcp"}}
+            ]
+        }"#;
+        assert!(parse_clients_are_local(local_only, Some("sess:1")));
+
+        let mixed_remote = r#"{
+            "clients": [
+                {"connected": true, "session_id": "sess:1", "info": {"kind": "app"}, "principal": {"transport": "unix"}},
+                {"connected": true, "session_id": "sess:1", "info": {"kind": "app"}, "principal": {"transport": "ssh"}}
+            ]
+        }"#;
+        assert!(!parse_clients_are_local(mixed_remote, Some("sess:1")));
+
+        // Remote app on a DIFFERENT session does not disqualify local session sess:1.
+        let other_session_remote = r#"{
+            "clients": [
+                {"connected": true, "session_id": "sess:1", "info": {"kind": "app"}, "principal": {"transport": "unix"}},
+                {"connected": true, "session_id": "sess:2", "info": {"kind": "app"}, "principal": {"transport": "ssh"}}
+            ]
+        }"#;
+        assert!(parse_clients_are_local(other_session_remote, Some("sess:1")));
+        assert!(!parse_clients_are_local(other_session_remote, Some("sess:2")));
+
+        // Disconnected remote client is ignored; no connected app returns false.
+        let disconnected_remote = r#"[
+            {"connected": true, "info": {"kind": "app"}, "principal": {"transport": "unix"}},
+            {"connected": false, "info": {"kind": "app"}, "principal": {"transport": "tls"}}
+        ]"#;
+        assert!(parse_clients_are_local(disconnected_remote, None));
+        assert!(!parse_clients_are_local(r#"{"clients":[]}"#, None));
+        assert!(!parse_clients_are_local("invalid json", None));
     }
 }

@@ -176,3 +176,142 @@ emit({ block_id = "block:agent" }, { record = { state = "idle" } })
 assert(#watch_calls == 2)
 emit({ block_id = "block:agent" }, { record = { state = "working" } })
 assert(#watch_calls == 3 and watch_calls[3] == "rex-scope|agent|turn|--review|rev_1|--cwd|/work/outer", watch_calls[3])
+
+-- Rex 1.1 External Block API: plugin registration, flavor launch, RPC dispatch, and fallback.
+local ext_actions, ext_plugins, ext_rpc_calls, ext_exec_calls, ext_launched = {}, {}, {}, {}, nil
+local ext_creators_enabled = true
+local ext_blocks = {}
+local ext_focused = nil
+rex = {
+  session_id = "session:ext",
+  match = { id = "<id>" },
+  set = function() end,
+  mode = function() end,
+  bind = function() end,
+  log = function() end,
+  plugin = function(spec)
+    ext_plugins[#ext_plugins + 1] = spec
+  end,
+  action = function(spec)
+    ext_actions[spec.name] = spec
+  end,
+  exec = function(argv)
+    ext_exec_calls[#ext_exec_calls + 1] = shell_words(argv)
+    return { ok = true, stdout = "{}" }
+  end,
+  json = {
+    decode = function()
+      return {
+        inside_repo = true,
+        repo_root = "/work/ext",
+        items = { { kind = "symbol", file = "src/main.rs", symbol = "run", title = "run" } },
+      }
+    end,
+  },
+  ui = { pick = function(spec) return spec.items[1] end },
+  call = function(method, args)
+    if method == "block_creator.list" then
+      if not ext_creators_enabled then
+        error("unknown method block_creator.list")
+      end
+      return {
+        creators = {
+          { name = "app.messense.rex-scope", flavors = { "review" } },
+        },
+      }
+    end
+    if method == "block.close" then
+      return { closed = args.block_id }
+    end
+    return {}
+  end,
+  block = {
+    call = function(creator, method, args)
+      if method == "pwd" then
+        return { pwd = "/work/ext" }
+      end
+      if creator == "app.messense.rex-scope" and method == "scope_context" then
+        return { view = "review", cwd = "/work/ext", block_id = args.block_id }
+      end
+      if creator == "app.messense.rex-scope" and method == "scope_action" then
+        ext_rpc_calls[#ext_rpc_calls + 1] = args
+        return { block_id = args.block_id, status = "rpc:" .. args.action }
+      end
+      return {}
+    end,
+  },
+  layout = {
+    block = function(spec)
+      return spec
+    end,
+  },
+  session = {
+    list_blocks = function()
+      return { blocks = ext_blocks }
+    end,
+    focus_block = function(args)
+      ext_focused = args.block_id
+    end,
+    new_split = function(spec)
+      ext_launched = spec.layout
+      return {}
+    end,
+  },
+}
+
+dofile("lua/rex_scope.lua").setup({ binary = "/bin/rex-scope" })
+assert(#ext_plugins == 1)
+assert(ext_plugins[1].name == "app.messense.rex-scope")
+assert(shell_words(ext_plugins[1].command) == "/bin/rex-scope|rex-block")
+
+ext_actions = {}
+dofile("lua/rex_scope.lua").setup({ binary = "/bin/rex-scope", resume = false })
+assert(#ext_plugins == 2)
+assert(shell_words(ext_plugins[2].command) == "/bin/rex-scope|rex-block|--no-resume")
+
+-- Spawns external block flavor when advertised.
+ext_actions.rex_scope_toggle.run({ block_id = "block:agent" }, {})
+assert(ext_launched.flavor == "app.messense.rex-scope.review")
+assert(ext_launched.options.cwd == "/work/ext")
+assert(shell_words(ext_launched.options.args) == "--agent-block|block:agent")
+
+-- Live actions dispatch via rex.block.call on BOTH local and remote sessions.
+local rpc_local = ext_actions.rex_scope_open_threads.run({ block_id = "block:ext-1" })
+assert(rpc_local.status == "rpc:threads")
+local rpc_remote = ext_actions.rex_scope_toggle_agent_notes.run({ block_id = "block:ext-1", server = "remote" })
+assert(rpc_remote.status == "rpc:toggle-notes")
+assert(#ext_rpc_calls == 2)
+assert(ext_rpc_calls[1].action == "threads" and ext_rpc_calls[2].action == "toggle-notes")
+
+-- Quick Open dispatches open via scope_action RPC to an existing external Scope block.
+ext_blocks = { { block_id = "block:ext-1", flavor = "app.messense.rex-scope.review" } }
+ext_focused = nil
+ext_actions.rex_scope_quick_open.run({ block_id = "block:agent" }, {})
+assert(ext_focused == "block:ext-1")
+assert(ext_rpc_calls[#ext_rpc_calls].action == "open")
+assert(ext_rpc_calls[#ext_rpc_calls].file == "src/main.rs")
+assert(ext_rpc_calls[#ext_rpc_calls].symbol == "run")
+
+-- Manually launched shell Scope panes still fall back to local rex-scope action even when external blocks exist.
+ext_blocks = {
+  { block_id = "block:ext-1", flavor = "app.messense.rex-scope.review" },
+  { block_id = "block:shell-1", flavor = "com.superlogical.terminal.shell" },
+}
+local before_shell_exec = #ext_exec_calls
+local before_shell_rpc = #ext_rpc_calls
+ext_actions.rex_scope_open_threads.run({ block_id = "block:shell-1" })
+assert(#ext_rpc_calls == before_shell_rpc)
+assert(#ext_exec_calls == before_shell_exec + 1)
+assert(ext_exec_calls[#ext_exec_calls] == "/bin/rex-scope|action|--block|block:shell-1|threads")
+
+-- Fallback to terminal shell block and local rex-scope action when block_creator.list is unavailable.
+ext_creators_enabled = false
+ext_blocks = {}
+ext_launched = nil
+ext_actions.rex_scope_toggle.run({ block_id = "block:agent" }, {})
+assert(ext_launched.flavor == "com.superlogical.terminal.shell")
+assert(not pcall(ext_actions.rex_scope_open_threads.run, { block_id = "block:remote", server = "remote" }))
+local before_exec = #ext_exec_calls
+ext_actions.rex_scope_open_threads.run({ block_id = "block:local" })
+assert(#ext_exec_calls == before_exec + 1)
+assert(ext_exec_calls[#ext_exec_calls] == "/bin/rex-scope|action|--block|block:local|threads")

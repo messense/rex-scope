@@ -3,6 +3,9 @@
 
 local M = {}
 
+local EXTERNAL_CREATOR = "app.messense.rex-scope"
+local EXTERNAL_FLAVOR = "app.messense.rex-scope.review"
+
 local function detect_os()
   if type(package) == "table" and type(package.config) == "string" and package.config:sub(1, 1) == "\\" then
     return "windows"
@@ -148,9 +151,56 @@ local function list_session_blocks()
   return {}
 end
 
+local function is_external_scope_block(block)
+  return type(block) == "table"
+    and (block.flavor == EXTERNAL_FLAVOR or block.creator_name == EXTERNAL_CREATOR)
+end
+
+local function has_external_block()
+  if type(rex.call) ~= "function" then
+    return false
+  end
+  local ok, res = pcall(rex.call, "block_creator.list", {})
+  if not ok or type(res) ~= "table" then
+    return false
+  end
+  local creators = res.creators or res.block_creators or res
+  if type(creators) ~= "table" then
+    return false
+  end
+  for _, creator in ipairs(creators) do
+    if type(creator) == "table" and creator.name == EXTERNAL_CREATOR then
+      local flavors = creator.flavors
+      if type(flavors) == "table" then
+        for _, flavor in ipairs(flavors) do
+          if flavor == "review" or flavor == EXTERNAL_FLAVOR then
+            return true
+          end
+          if type(flavor) == "table"
+            and (flavor.name == "review" or flavor.flavor == EXTERNAL_FLAVOR) then
+            return true
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
 -- The checkout a block reviews, or nil when Scope is not running in it. Labels outlive the
 -- program, so they cannot tell.
 local function review_root(block)
+  if is_external_scope_block(block) then
+    if type(rex.block) == "table" and type(rex.block.call) == "function" then
+      local ok, res = pcall(rex.block.call, EXTERNAL_CREATOR, "scope_context", {
+        block_id = block.block_id,
+      })
+      if ok and type(res) == "table" and type(res.cwd) == "string" and res.cwd ~= "" then
+        return res.cwd
+      end
+    end
+    return nil
+  end
   if type(block.flavor) == "string" and not block.flavor:find("terminal", 1, true) then
     return nil
   end
@@ -230,43 +280,67 @@ local function close_block(ctx, block_id)
   return ok
 end
 
+local function build_view_args(agent_block, extra)
+  local args = {}
+  if type(agent_block) == "string" and agent_block ~= "" then
+    table.insert(args, "--agent-block")
+    table.insert(args, agent_block)
+  end
+  if type(extra) == "table" then
+    if type(extra.file) == "string" and extra.file ~= "" then
+      table.insert(args, "--file")
+      table.insert(args, extra.file)
+    end
+    if type(extra.symbol) == "string" and extra.symbol ~= "" then
+      table.insert(args, "--symbol")
+      table.insert(args, extra.symbol)
+    end
+  end
+  return args
+end
+
 local function build_view_command(binary, cwd, agent_block, extra)
   local cmd = { binary, "view" }
-  if type(agent_block) == "string" and agent_block ~= "" then
-    table.insert(cmd, "--agent-block")
-    table.insert(cmd, agent_block)
-  end
   if type(cwd) == "string" and cwd ~= "" then
     table.insert(cmd, "--cwd")
     table.insert(cmd, cwd)
   end
-  if type(extra) == "table" then
-    if type(extra.file) == "string" and extra.file ~= "" then
-      table.insert(cmd, "--file")
-      table.insert(cmd, extra.file)
-    end
-    if type(extra.symbol) == "string" and extra.symbol ~= "" then
-      table.insert(cmd, "--symbol")
-      table.insert(cmd, extra.symbol)
-    end
+  for _, arg in ipairs(build_view_args(agent_block, extra)) do
+    table.insert(cmd, arg)
   end
   return cmd
 end
 
 local function launch_review_block(ctx, cfg, placement, cwd, agent_block, extra)
-  local cmd = build_view_command(cfg.binary, cwd, agent_block, extra)
-  local options = {
-    command = cmd,
-  }
-  if type(cwd) == "string" and cwd ~= "" then
-    options.cwd = cwd
-  end
+  local block_layout
+  if has_external_block() and type(cwd) == "string" and cwd ~= "" then
+    local ext_options = {
+      cwd = cwd,
+    }
+    local view_args = build_view_args(agent_block, extra)
+    if #view_args > 0 then
+      ext_options.args = view_args
+    end
+    block_layout = rex.layout.block({
+      flavor = EXTERNAL_FLAVOR,
+      label = cfg.label,
+      options = ext_options,
+    })
+  else
+    local cmd = build_view_command(cfg.binary, cwd, agent_block, extra)
+    local options = {
+      command = cmd,
+    }
+    if type(cwd) == "string" and cwd ~= "" then
+      options.cwd = cwd
+    end
 
-  local block_layout = rex.layout.block({
-    flavor = "com.superlogical.terminal.shell",
-    label = cfg.label,
-    options = options,
-  })
+    block_layout = rex.layout.block({
+      flavor = "com.superlogical.terminal.shell",
+      label = cfg.label,
+      options = options,
+    })
+  end
 
   local mode = placement or cfg.placement or "right"
   if mode == "layer" or mode == "float" or mode == "floating" then
@@ -407,9 +481,38 @@ local function run_action(cmd)
   return type(result.stdout) == "string" and result.stdout:match("^%s*(.-)%s*$") or ""
 end
 
+local function call_external_action(block_id, action, extra)
+  local params = {
+    block_id = block_id,
+    action = action,
+  }
+  if type(extra) == "table" then
+    if type(extra.file) == "string" and extra.file ~= "" then
+      params.file = extra.file
+    end
+    if type(extra.symbol) == "string" and extra.symbol ~= "" then
+      params.symbol = extra.symbol
+    end
+  end
+  local res = rex.block.call(EXTERNAL_CREATOR, "scope_action", params)
+  if type(res) == "table" and type(res.status) == "string" then
+    return res.status
+  end
+  return ""
+end
+
 local function open_or_focus_target(ctx, cfg, cwd, file, symbol)
   local existing = find_review(ctx, cwd)
   local agent_block = ctx and ctx.block_id or nil
+  local use_external = existing
+    and (is_external_scope_block(existing) or (has_external_block() and existing.flavor ~= "com.superlogical.terminal.shell"))
+  if existing and use_external then
+    if file then
+      call_external_action(existing.block_id, "open", { file = file, symbol = symbol })
+    end
+    rex.session.focus_block({ block_id = existing.block_id })
+    return existing
+  end
   -- Scope takes actions over a Unix socket, so Windows starts the review again.
   if existing and file and detect_os() == "windows" then
     if existing.block_id == agent_block then
@@ -467,16 +570,41 @@ function M.setup(opts)
     trust_resume()
   end
 
+  if type(rex.plugin) == "function" then
+    local plugin_cmd = { cfg.binary, "rex-block" }
+    if opts.resume == false then
+      table.insert(plugin_cmd, "--no-resume")
+    end
+    rex.plugin({
+      name = EXTERNAL_CREATOR,
+      command = plugin_cmd,
+    })
+  end
+
   local function live_action(name, title, command, shortcut, keywords)
     rex.action({
       name = "rex_scope_" .. name,
       title = "Rex Scope " .. title,
-      description = title .. " in the focused local Scope review (" .. shortcut .. ")",
+      description = title .. " in the focused Scope review (" .. shortcut .. ")",
       category = "Rex Scope",
       keywords = "review diff " .. keywords,
       run = function(ctx)
         if not ctx or type(ctx.block_id) ~= "string" or not ctx.block_id:match("%S") then
           error("Focus a Scope review first", 0)
+        end
+        if has_external_block() and type(rex.block) == "table" and type(rex.block.call) == "function" then
+          local blocks = list_session_blocks()
+          local focused_is_shell = false
+          for _, block in ipairs(blocks) do
+            if type(block) == "table" and block.block_id == ctx.block_id and not is_external_scope_block(block) then
+              focused_is_shell = true
+              break
+            end
+          end
+          if not focused_is_shell then
+            local status = call_external_action(ctx.block_id, command, nil)
+            return { block_id = ctx.block_id, status = status }
+          end
         end
         if ctx.server ~= nil then
           error("Use " .. shortcut .. " inside the remote Scope review", 0)
