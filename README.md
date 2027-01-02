@@ -94,13 +94,13 @@ Supported `--placement` values are `right` (default), `down`, `layer`, `tab`, an
 - **Folding and context.** Press `Z` or click the file header to fold or unfold all visible hunks or symbols. Press `Enter` on a hunk header or click it to toggle that hunk. Press `Left`, `Backspace`, or `Delete` inside a hunk to fold it, and `Right` on its header to expand it. When there is nothing left to fold or expand, `Left` and `Right` switch between the file rail and the main pane. On an unchanged context gap, press `e` to reveal up to 10 lines, `Enter` to expand the full gap, or `E` to toggle all context.
 - **Reviewed marks and filtering.** Press `Space` to mark a symbol, file, or folder as reviewed, or `V` to mark the active file. Marks hash file content and invalidate automatically when the code changes. Use `g]` and `g[` to move between unreviewed items, `gA` to auto-advance after marking, and `gU` to hide reviewed files while keeping unresolved threads visible. Type `g/` to filter the Changes rail with space-separated fragments and `!` exclusions (for example, `src/ tests/ !generated`).
 - **Paging.** `PageUp` and `PageDown` scroll a page, and `Ctrl+U` and `Ctrl+D` half a page. Clicking a line never scrolls the view, and switching back to a file returns to where you left it.
-- **Jump history.** Press `gb` and `gF` (or `Alt+Left` and `Alt+Right`) to move backward and forward across searches, definitions, notes, and walkthrough steps.
+- **Jump history.** Press `gb` and `gF` (or `Alt+Left`/`Alt+b` and `Alt+Right`/`Alt+f`) to move backward and forward across searches, definitions, notes, and walkthrough steps.
 
 ### Exploring the repository, LSP, and external tools
 
 - **All Files and search.** Press `4` to switch between Changes and All Files (when a Brief is expanded, number keys jump to Brief steps first). Press `Ctrl+P` to open any file or symbol in the repository, including PNG, JPEG, WebP, GIF, BMP, and ICO image assets. Press `Ctrl+G` to search worktree text (`Alt+C` toggles case sensitivity), `Ctrl+F` to search the active file, or `/` to search changed files (`Alt+D` limits results to changed lines). Step through matches with `}` and `{`, jump between hunks with `(` and `)`, or type `:42` to jump to line 42.
-- **Inline binary image diffs.** Terminals with Kitty Graphics Protocol support (including Rex) render changed raster images inline with aspect-correct scaling. Wide panes show `Before` and `After` side by side, while narrow splits stack them. Press `m` (or click a mode pill) on a modified image to cycle through `Compare`, `Pixel Diff`, `After`, and `Before`. Terminals without Kitty graphics or with `NO_COLOR=1` display image format, pixel dimensions, byte size deltas, and the `o` Rex viewer shortcut.
-- **Markdown preview.** Press `m` to preview a Markdown file. Standalone repository-local `![alt](rel/path)` images render inline in Kitty-capable terminals and fall back to metadata lines elsewhere. Remote `http://` and `https://` images render as clickable `[Image: alt]` links without external fetches. Comments and questions still anchor to the underlying source line. Click or press `Enter` on a link to open it, or press `m` or `Esc` to return to source. In source code, use `Ctrl+click` on a web link.
+- **Inline binary image diffs.** Terminals with Kitty Graphics Protocol support (including Rex) render changed raster images inline with aspect-correct scaling. Wide panes show `Before` and `After` side by side, while narrow splits stack them. Press `m` (or click a mode pill) on a modified image to cycle through `Compare`, `Pixel Diff`, `After`, and `Before`. Press `+` or `=` to zoom in up to `800%`, `-` to zoom out, `Alt+Arrows` (or `Alt+b`/`Alt+f`) to pan while zoomed, and `0` to reset. Terminals without Kitty graphics or with `NO_COLOR=1` display image format, pixel dimensions, byte size deltas, and the `o` Rex viewer shortcut.
+- **Markdown preview and inline Mermaid diagrams.** Press `m` to preview a Markdown file. Standalone repository-local `![alt](rel/path)` images and fenced `mermaid` and `svg` diagrams render inline in Kitty-capable terminals and fall back to metadata or fenced code elsewhere (including under `NO_COLOR=1` or without a JS runtime). Mermaid diagrams render asynchronously in Markdown preview, expanded Briefs, and pull request descriptions using bundled Pele (`bun` or `node`) or a custom `[markdown] mermaid_command`. Remote `http://` and `https://` images render as clickable `[Image: alt]` links without external fetches. Comments and questions still anchor to the underlying source line, including on rendered Mermaid diagrams. Click or press `Enter` on a link to open it, or press `m` or `Esc` to return to source. In source code, use `Ctrl+click` on a web link.
 - **SVG preview.** `.svg` files open as XML diffs first so you can read markup and leave line-anchored comments. Press `m` on an `.svg` file to toggle visual `Compare`, `Pixel Diff`, `After`, and `Before` previews. Press `Tab` to cycle modes, or press `m` or `Esc` to return to the XML diff. Fenced `svg` blocks also render inline in Markdown preview.
 - **Worktrees and submodules.** In Git repositories, press `W` to switch to another worktree, an initialized submodule, or its parent repository without changing branches.
 - **LSP navigation.** Press `K` for hover documentation and references, `gd` or `F12` for Go to Definition, and `Ctrl+T` or `Alt+Left` to jump back. You can keep reviewing while the language server answers, or press `Esc` to cancel. Built-in LSP support covers `rust-analyzer`, `typescript-language-server`, `gopls`, `basedpyright-langserver`, `pyright-langserver`, `ty`, and `lua-language-server`.
@@ -245,6 +245,37 @@ rex-scope skill setup [--dir DIR]
 ```
 
 ## Configuration
+
+### User `config.toml`
+
+`rex-scope` reads optional user settings from `$XDG_CONFIG_HOME/rex-scope/config.toml` (falling back to `~/.config/rex-scope/config.toml`, or `%APPDATA%\rex-scope\config.toml` on Windows):
+
+```toml
+[diff]
+scrolloff = 5
+
+[markdown]
+# Optional external Mermaid-to-SVG command (Mermaid source on stdin, SVG on stdout)
+# mermaid_command = ["mmdc", "-i", "-", "-o", "-"]
+
+[keys]
+next_file = "ctrl+n"
+open_editor = ["alt+e", "ctrl+e"]
+toggle_muted = [] # unbind
+
+[keys.layout]
+"йцукенгшщзхъфывапролджэячсмитьбю" = "qwertyuiop[]asdfghjkl;'zxcvbnm,."
+```
+
+Rebound and unbound keys take effect in dispatch, footer hints, and `?` Help. `[keys.layout]` maps non-Latin key presses outside text inputs so shortcuts work without switching OS input sources.
+
+Manage and validate your config from the CLI:
+
+```sh
+rex-scope config path   # print the resolved config.toml path
+rex-scope config keys   # print a commented [keys] reference for every action
+rex-scope config check  # validate syntax, action names, chords, and layouts
+```
 
 ### Rex `init.lua`
 

@@ -8,6 +8,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Grace period keeping a replaced Kitty image ID alive before deleting it so the
+/// replacement frame can commit without flickering.
+pub const LINGER_WINDOW: Duration = Duration::from_millis(250);
 
 /// Kitty Graphics Protocol virtual placeholder character (Private Use Area).
 pub const PLACEHOLDER_CHAR: char = '\u{10EEEE}';
@@ -646,6 +651,159 @@ pub fn placeholder_lines(slot: ImageSlotId, cols: u16, rows: u16) -> Vec<Line<'s
     lines
 }
 
+/// Source pixel crop rectangle passed to Kitty `x,y,w,h` placement parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceCrop {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Interactive pan/zoom viewport over a rendered image (`zoom` in `1.0..=8.0`, normalized
+/// `pan_x` / `pan_y` in `0.0..=1.0`, centered at `0.5, 0.5`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageViewport {
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+impl Default for ImageViewport {
+    fn default() -> Self {
+        Self {
+            zoom: Self::MIN_ZOOM,
+            pan_x: 0.5,
+            pan_y: 0.5,
+        }
+    }
+}
+
+impl ImageViewport {
+    pub const MIN_ZOOM: f32 = 1.0;
+    pub const MAX_ZOOM: f32 = 8.0;
+    const ZOOM_STEPS: &'static [f32] = &[1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
+
+    pub fn is_zoomed(self) -> bool {
+        self.zoom > Self::MIN_ZOOM + 0.001
+    }
+
+    pub fn zoom_percent(self) -> u16 {
+        (self.zoom * 100.0).round().clamp(100.0, 800.0) as u16
+    }
+
+    pub fn zoom_in(&mut self) -> bool {
+        let next = Self::ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&step| step > self.zoom + 0.001)
+            .unwrap_or(Self::MAX_ZOOM);
+        if (next - self.zoom).abs() < 0.001 {
+            return false;
+        }
+        self.zoom = next.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        true
+    }
+
+    pub fn zoom_out(&mut self) -> bool {
+        let prev = Self::ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&step| step < self.zoom - 0.001)
+            .unwrap_or(Self::MIN_ZOOM);
+        if (prev - self.zoom).abs() < 0.001 {
+            return false;
+        }
+        self.zoom = prev.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        if !self.is_zoomed() {
+            self.pan_x = 0.5;
+            self.pan_y = 0.5;
+        }
+        true
+    }
+
+    /// Adjusts normalized pan coordinates by `(dx, dy)` when zoomed. Returns `true` if changed.
+    pub fn pan(&mut self, dx: f32, dy: f32) -> bool {
+        if !self.is_zoomed() {
+            return false;
+        }
+        let next_x = (self.pan_x + dx).clamp(0.0, 1.0);
+        let next_y = (self.pan_y + dy).clamp(0.0, 1.0);
+        let changed = (next_x - self.pan_x).abs() > 1e-4 || (next_y - self.pan_y).abs() > 1e-4;
+        self.pan_x = next_x;
+        self.pan_y = next_y;
+        changed
+    }
+
+    /// Default pan step scaled so higher zoom levels move smoothly across the image.
+    pub fn pan_step(self) -> f32 {
+        (0.20 / (self.zoom - 1.0).max(0.5)).clamp(0.04, 0.25)
+    }
+
+    pub fn reset(&mut self) -> bool {
+        let was = *self;
+        *self = Self::default();
+        was != *self
+    }
+
+    /// Computes pixel crop coordinates for an uploaded image of `(img_w, img_h)` pixels.
+    pub fn source_crop(self, img_w: u32, img_h: u32) -> Option<SourceCrop> {
+        if !self.is_zoomed() || img_w == 0 || img_h == 0 {
+            return None;
+        }
+        let zoom = self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        let w = (img_w as f32 / zoom).round().clamp(1.0, img_w as f32) as u32;
+        let h = (img_h as f32 / zoom).round().clamp(1.0, img_h as f32) as u32;
+        let max_x = img_w.saturating_sub(w);
+        let max_y = img_h.saturating_sub(h);
+        let x = ((max_x as f32) * self.pan_x.clamp(0.0, 1.0))
+            .round()
+            .min(max_x as f32) as u32;
+        let y = ((max_y as f32) * self.pan_y.clamp(0.0, 1.0))
+            .round()
+            .min(max_y as f32) as u32;
+        Some(SourceCrop { x, y, w, h })
+    }
+}
+
+/// Raw uncompressed pixel layout for Kitty `f=24` (RGB) and `f=32` (RGBA) zlib-compressed frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RawPixelFormat {
+    Rgb24 = 24,
+    Rgba32 = 32,
+}
+
+impl RawPixelFormat {
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgb24 => 3,
+            Self::Rgba32 => 4,
+        }
+    }
+}
+
+/// Compresses raw RGB/RGBA pixel bytes with zlib (`o=z`) using fast compression for low-latency
+/// raster and pixel-diff uploads.
+#[cfg(feature = "kitty-images")]
+pub fn compress_raw_pixels_zlib(raw_pixels: &[u8]) -> Result<Vec<u8>> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(raw_pixels)?;
+    Ok(encoder.finish()?)
+}
+
+#[cfg(not(feature = "kitty-images"))]
+pub fn compress_raw_pixels_zlib(_raw_pixels: &[u8]) -> Result<Vec<u8>> {
+    bail!("kitty-images Cargo feature is disabled; cannot zlib-compress raw pixels")
+}
+
 /// Encodes a PNG image into chunked in-band (`t=d`) Kitty Graphics Protocol virtual placement
 /// escape sequences (`a=T,U=1,f=100,q=2`), with every base64 chunk `<= 4096` bytes.
 pub fn encode_virtual_png_placement(
@@ -655,15 +813,35 @@ pub fn encode_virtual_png_placement(
     rows: u16,
     out: &mut Vec<u8>,
 ) {
+    encode_virtual_png_placement_cropped(slot, png_bytes, cols, rows, None, out);
+}
+
+/// Variant of [`encode_virtual_png_placement`] supporting an optional Kitty source crop rect.
+pub fn encode_virtual_png_placement_cropped(
+    slot: ImageSlotId,
+    png_bytes: &[u8],
+    cols: u16,
+    rows: u16,
+    crop: Option<SourceCrop>,
+    out: &mut Vec<u8>,
+) {
     let b64 = STANDARD.encode(png_bytes);
-    if b64.is_empty() {
+    let write_first = |out: &mut Vec<u8>, more: u8| {
         let _ = write!(
             out,
-            "\x1b_Ga=T,U=1,t=d,f=100,i={},c={},r={},q=2,m=0;\x1b\\",
+            "\x1b_Ga=T,U=1,t=d,f=100,i={},c={},r={}",
             slot.get(),
             cols,
-            rows
+            rows,
         );
+        if let Some(c) = crop {
+            let _ = write!(out, ",x={},y={},w={},h={}", c.x, c.y, c.w, c.h);
+        }
+        let _ = write!(out, ",q=2,m={more};");
+    };
+    if b64.is_empty() {
+        write_first(out, 0);
+        out.extend_from_slice(b"\x1b\\");
         return;
     }
 
@@ -672,20 +850,86 @@ pub fn encode_virtual_png_placement(
     for (idx, chunk) in chunks.into_iter().enumerate() {
         let more = u8::from(idx + 1 < total);
         if idx == 0 {
-            let _ = write!(
-                out,
-                "\x1b_Ga=T,U=1,t=d,f=100,i={},c={},r={},q=2,m={};",
-                slot.get(),
-                cols,
-                rows,
-                more
-            );
+            write_first(out, more);
         } else {
             let _ = write!(out, "\x1b_Gm={more},q=2;");
         }
         out.extend_from_slice(chunk);
         out.extend_from_slice(b"\x1b\\");
     }
+}
+
+/// Encodes zlib-compressed raw RGB (`f=24`) or RGBA (`f=32`) pixel data (`o=z`) as a chunked
+/// Kitty Graphics Protocol virtual placement.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_virtual_raw_zlib_placement(
+    slot: ImageSlotId,
+    zlib_bytes: &[u8],
+    width: u32,
+    height: u32,
+    format: RawPixelFormat,
+    cols: u16,
+    rows: u16,
+    crop: Option<SourceCrop>,
+    out: &mut Vec<u8>,
+) {
+    let b64 = STANDARD.encode(zlib_bytes);
+    let write_first = |out: &mut Vec<u8>, more: u8| {
+        let _ = write!(
+            out,
+            "\x1b_Ga=T,U=1,t=d,f={},o=z,s={},v={},i={},c={},r={}",
+            format.code(),
+            width,
+            height,
+            slot.get(),
+            cols,
+            rows,
+        );
+        if let Some(c) = crop {
+            let _ = write!(out, ",x={},y={},w={},h={}", c.x, c.y, c.w, c.h);
+        }
+        let _ = write!(out, ",q=2,m={more};");
+    };
+    if b64.is_empty() {
+        write_first(out, 0);
+        out.extend_from_slice(b"\x1b\\");
+        return;
+    }
+
+    let chunks: Vec<&[u8]> = b64.as_bytes().chunks(MAX_BASE64_CHUNK_BYTES).collect();
+    let total = chunks.len();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let more = u8::from(idx + 1 < total);
+        if idx == 0 {
+            write_first(out, more);
+        } else {
+            let _ = write!(out, "\x1b_Gm={more},q=2;");
+        }
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+}
+
+/// Emits a lightweight Kitty placement update (`a=p,U=1`) for an already-uploaded image slot
+/// with an optional source crop rectangle (`x, y, w, h`), avoiding pixel re-transmission.
+pub fn encode_virtual_placement_crop(
+    slot: ImageSlotId,
+    cols: u16,
+    rows: u16,
+    crop: Option<SourceCrop>,
+    out: &mut Vec<u8>,
+) {
+    let _ = write!(
+        out,
+        "\x1b_Ga=p,U=1,i={},c={},r={}",
+        slot.get(),
+        cols,
+        rows,
+    );
+    if let Some(c) = crop {
+        let _ = write!(out, ",x={},y={},w={},h={}", c.x, c.y, c.w, c.h);
+    }
+    out.extend_from_slice(b",q=2;\x1b\\");
 }
 
 /// Encodes a quiet (`q=2`) Kitty command to delete a single image ID and its data.
@@ -1031,11 +1275,58 @@ impl PreparedPlacement {
     }
 }
 
+#[derive(Clone)]
+enum EncodedPayload {
+    Png(Vec<u8>),
+    RawZlib {
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        format: RawPixelFormat,
+    },
+}
+
+impl EncodedPayload {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Png(bytes) | Self::RawZlib { bytes, .. } => bytes.len(),
+        }
+    }
+
+    fn encode_upload(
+        &self,
+        slot: ImageSlotId,
+        cols: u16,
+        rows: u16,
+        crop: Option<SourceCrop>,
+        out: &mut Vec<u8>,
+    ) {
+        match self {
+            Self::Png(png) => {
+                encode_virtual_png_placement_cropped(slot, png, cols, rows, crop, out);
+            }
+            Self::RawZlib {
+                bytes,
+                width,
+                height,
+                format,
+            } => {
+                encode_virtual_raw_zlib_placement(
+                    slot, bytes, *width, *height, *format, cols, rows, crop, out,
+                );
+            }
+        }
+    }
+}
+
 struct CacheEntry {
     slot: ImageSlotId,
-    png_bytes: Vec<u8>,
+    payload: EncodedPayload,
     source_width: u32,
     source_height: u32,
+    encoded_width: u32,
+    encoded_height: u32,
+    active_crop: Option<SourceCrop>,
     uploaded: bool,
     last_used: u64,
 }
@@ -1050,6 +1341,7 @@ struct KittyInner {
     total_cached_bytes: usize,
     access_clock: u64,
     entries: HashMap<PlacementKey, CacheEntry>,
+    lingering: Vec<(ImageSlotId, Instant)>,
     pending_writes: Vec<u8>,
 }
 
@@ -1062,7 +1354,8 @@ impl KittyInner {
             } else {
                 candidate + 1
             };
-            let in_use = self.entries.values().any(|e| e.slot.get() == candidate);
+            let in_use = self.entries.values().any(|e| e.slot.get() == candidate)
+                || self.lingering.iter().any(|(s, _)| s.get() == candidate);
             if !in_use
                 && let Some(slot) = ImageSlotId::new(candidate)
             {
@@ -1075,6 +1368,21 @@ impl KittyInner {
     fn touch(&mut self) -> u64 {
         self.access_clock = self.access_clock.wrapping_add(1);
         self.access_clock
+    }
+
+    fn reap_lingering_at(&mut self, now: Instant) -> usize {
+        let mut reaped = 0usize;
+        let mut remaining = Vec::with_capacity(self.lingering.len());
+        for (slot, deadline) in self.lingering.drain(..) {
+            if now >= deadline {
+                encode_delete_slot(slot, &mut self.pending_writes);
+                reaped += 1;
+            } else {
+                remaining.push((slot, deadline));
+            }
+        }
+        self.lingering = remaining;
+        reaped
     }
 
     fn evict_if_needed(&mut self, protect: PlacementKey) {
@@ -1094,7 +1402,7 @@ impl KittyInner {
             if let Some(evicted) = self.entries.remove(&victim_key) {
                 self.total_cached_bytes = self
                     .total_cached_bytes
-                    .saturating_sub(evicted.png_bytes.len());
+                    .saturating_sub(evicted.payload.byte_len());
                 if evicted.uploaded {
                     encode_delete_slot(evicted.slot, &mut self.pending_writes);
                 }
@@ -1146,6 +1454,7 @@ impl KittySession {
                 total_cached_bytes: 0,
                 access_clock: 0,
                 entries: HashMap::new(),
+                lingering: Vec::new(),
                 pending_writes: Vec::new(),
             }),
         }
@@ -1173,6 +1482,7 @@ impl KittySession {
         if inner.supported && !supported {
             encode_delete_all(&mut inner.pending_writes);
             inner.entries.clear();
+            inner.lingering.clear();
             inner.total_cached_bytes = 0;
         }
         inner.supported = supported;
@@ -1193,12 +1503,65 @@ impl KittySession {
         }
         inner.cell_px = valid;
         inner.generation = inner.generation.wrapping_add(1);
-        let had_uploaded = inner.entries.values().any(|e| e.uploaded);
+        let had_uploaded = inner.entries.values().any(|e| e.uploaded) || !inner.lingering.is_empty();
         inner.entries.clear();
+        inner.lingering.clear();
         inner.total_cached_bytes = 0;
         if had_uploaded {
             encode_delete_all(&mut inner.pending_writes);
         }
+    }
+
+    /// Marks all cached uploads as unuploaded and bumps generation without emitting stale
+    /// delete commands for terminal placements that a pane resize has already cleared.
+    pub fn invalidate_uploads(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.pending_writes.clear();
+        inner.lingering.clear();
+        for entry in inner.entries.values_mut() {
+            entry.uploaded = false;
+            entry.active_crop = None;
+        }
+    }
+
+    /// Retires an active slot into the `LINGER_WINDOW` (~250 ms) queue so its replacement frame
+    /// can commit before `a=d,d=I` frees the old image ID.
+    pub fn retire_slot_with_linger(&self, slot: ImageSlotId, now: Instant) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let key = inner
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.slot == slot)
+            .map(|(k, _)| *k);
+        let Some(key) = key else {
+            return false;
+        };
+        if let Some(evicted) = inner.entries.remove(&key) {
+            inner.total_cached_bytes = inner
+                .total_cached_bytes
+                .saturating_sub(evicted.payload.byte_len());
+            if evicted.uploaded {
+                inner.lingering.push((evicted.slot, now + LINGER_WINDOW));
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Emits `a=d,d=I` deletes for any lingering slots whose `LINGER_WINDOW` has elapsed.
+    pub fn reap_lingering(&self, now: Instant) -> usize {
+        self.inner.borrow_mut().reap_lingering_at(now)
+    }
+
+    /// Earliest deadline among pending lingering slot deletes, if any.
+    pub fn next_linger_deadline(&self) -> Option<Instant> {
+        self.inner
+            .borrow()
+            .lingering
+            .iter()
+            .map(|(_, deadline)| *deadline)
+            .min()
     }
 
     /// Fits `source_bytes` inside `(max_cols, max_rows)` using current cell pixel metrics,
@@ -1228,6 +1591,27 @@ impl KittySession {
         max_cols: u16,
         max_rows: u16,
     ) -> Result<Option<PreparedPlacement>> {
+        self.prepare_image_hashed_with_viewport(
+            source_bytes,
+            content_hash,
+            known_dims,
+            max_cols,
+            max_rows,
+            ImageViewport::default(),
+        )
+    }
+
+    /// Variant of [`Self::prepare_image_hashed`] applying an interactive pan/zoom [`ImageViewport`].
+    /// When the slot is already uploaded, only a tiny Kitty crop placement (`a=p`) is emitted.
+    pub fn prepare_image_hashed_with_viewport(
+        &self,
+        source_bytes: &[u8],
+        content_hash: [u8; 32],
+        known_dims: Option<(u32, u32)>,
+        max_cols: u16,
+        max_rows: u16,
+        viewport: ImageViewport,
+    ) -> Result<Option<PreparedPlacement>> {
         let (supported, cell_px) = {
             let inner = self.inner.borrow();
             (inner.supported, inner.cell_px)
@@ -1242,7 +1626,13 @@ impl KittySession {
             if cols == 0 || rows == 0 {
                 return Ok(None);
             }
-            return self.prepare_image_at_cells_hashed(source_bytes, content_hash, cols, rows);
+            return self.prepare_image_at_cells_hashed_with_viewport(
+                source_bytes,
+                content_hash,
+                cols,
+                rows,
+                viewport,
+            );
         }
 
         // Header probe failed: decode once and reuse the decoded image for resizing.
@@ -1261,17 +1651,20 @@ impl KittySession {
                 cols,
                 rows,
             };
-            if let Some(hit) = self.lookup_cached_placement(key) {
+            if let Some(hit) = self.lookup_cached_placement(key, viewport) {
                 return Ok(Some(hit));
             }
             let target_w = (u32::from(cols.max(1)) * u32::from(cell_px.width_px.max(1))).max(1);
             let target_h = (u32::from(rows.max(1)) * u32::from(cell_px.height_px.max(1))).max(1);
             let prepared = resize_decoded_to_png(decoded, target_w, target_h)?;
-            Ok(self.insert_cached_png(
+            Ok(self.insert_cached_payload(
                 key,
-                prepared.png_bytes,
+                EncodedPayload::Png(prepared.png_bytes),
                 prepared.source_width,
                 prepared.source_height,
+                prepared.encoded_width,
+                prepared.encoded_height,
+                viewport,
             ))
         }
         #[cfg(not(feature = "kitty-images"))]
@@ -1286,38 +1679,66 @@ impl KittySession {
         cols: u16,
         rows: u16,
     ) -> Option<PreparedPlacement> {
+        self.lookup_cached_by_hash_with_viewport(
+            content_hash,
+            cols,
+            rows,
+            ImageViewport::default(),
+        )
+    }
+
+    pub fn lookup_cached_by_hash_with_viewport(
+        &self,
+        content_hash: [u8; 32],
+        cols: u16,
+        rows: u16,
+        viewport: ImageViewport,
+    ) -> Option<PreparedPlacement> {
         let cols = cols.min(MAX_PLACEHOLDER_DIM);
         let rows = rows.min(MAX_PLACEHOLDER_DIM);
         if cols == 0 || rows == 0 {
             return None;
         }
-        self.lookup_cached_placement(PlacementKey {
-            content_hash,
-            cols,
-            rows,
-        })
+        self.lookup_cached_placement(
+            PlacementKey {
+                content_hash,
+                cols,
+                rows,
+            },
+            viewport,
+        )
     }
 
-    fn lookup_cached_placement(&self, key: PlacementKey) -> Option<PreparedPlacement> {
+    fn lookup_cached_placement(
+        &self,
+        key: PlacementKey,
+        viewport: ImageViewport,
+    ) -> Option<PreparedPlacement> {
         let mut inner = self.inner.borrow_mut();
         if !inner.supported || !inner.entries.contains_key(&key) {
             return None;
         }
         let tick = inner.touch();
-        let (slot, source_width, source_height, reupload_png) = {
+        let (slot, source_width, source_height, reupload_payload, crop_update) = {
             let entry = inner.entries.get_mut(&key).expect("checked contains_key");
             entry.last_used = tick;
+            let desired_crop = viewport.source_crop(entry.encoded_width, entry.encoded_height);
             let needs_upload = !entry.uploaded;
+            let crop_changed = !needs_upload && entry.active_crop != desired_crop;
             entry.uploaded = true;
+            entry.active_crop = desired_crop;
             (
                 entry.slot,
                 entry.source_width,
                 entry.source_height,
-                needs_upload.then(|| entry.png_bytes.clone()),
+                needs_upload.then(|| (entry.payload.clone(), desired_crop)),
+                crop_changed.then_some(desired_crop),
             )
         };
-        if let Some(png) = reupload_png {
-            encode_virtual_png_placement(slot, &png, key.cols, key.rows, &mut inner.pending_writes);
+        if let Some((payload, crop)) = reupload_payload {
+            payload.encode_upload(slot, key.cols, key.rows, crop, &mut inner.pending_writes);
+        } else if let Some(crop) = crop_update {
+            encode_virtual_placement_crop(slot, key.cols, key.rows, crop, &mut inner.pending_writes);
         }
         Some(PreparedPlacement {
             slot,
@@ -1335,15 +1756,22 @@ impl KittySession {
         cols: u16,
         rows: u16,
     ) -> Result<Option<PreparedPlacement>> {
-        self.prepare_image_at_cells_hashed(source_bytes, hash_bytes(source_bytes), cols, rows)
+        self.prepare_image_at_cells_hashed_with_viewport(
+            source_bytes,
+            hash_bytes(source_bytes),
+            cols,
+            rows,
+            ImageViewport::default(),
+        )
     }
 
-    fn prepare_image_at_cells_hashed(
+    fn prepare_image_at_cells_hashed_with_viewport(
         &self,
         source_bytes: &[u8],
         content_hash: [u8; 32],
         cols: u16,
         rows: u16,
+        viewport: ImageViewport,
     ) -> Result<Option<PreparedPlacement>> {
         let cols = cols.min(MAX_PLACEHOLDER_DIM);
         let rows = rows.min(MAX_PLACEHOLDER_DIM);
@@ -1364,16 +1792,19 @@ impl KittySession {
             }
             inner.cell_px
         };
-        if let Some(hit) = self.lookup_cached_placement(key) {
+        if let Some(hit) = self.lookup_cached_placement(key, viewport) {
             return Ok(Some(hit));
         }
 
         let prepared = prepare_display_png(source_bytes, cols, rows, cell_px)?;
-        Ok(self.insert_cached_png(
+        Ok(self.insert_cached_payload(
             key,
-            prepared.png_bytes,
+            EncodedPayload::Png(prepared.png_bytes),
             prepared.source_width,
             prepared.source_height,
+            prepared.encoded_width,
+            prepared.encoded_height,
+            viewport,
         ))
     }
 
@@ -1406,6 +1837,30 @@ impl KittySession {
         cols: u16,
         rows: u16,
     ) -> Option<PreparedPlacement> {
+        self.prepare_preencoded_png_hashed_with_viewport(
+            png_bytes,
+            content_hash,
+            source_width,
+            source_height,
+            cols,
+            rows,
+            ImageViewport::default(),
+        )
+    }
+
+    /// Variant of [`Self::prepare_preencoded_png_hashed`] applying an interactive pan/zoom
+    /// [`ImageViewport`]. Re-places via `a=p` crop updates when already uploaded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_preencoded_png_hashed_with_viewport(
+        &self,
+        png_bytes: &[u8],
+        content_hash: [u8; 32],
+        source_width: u32,
+        source_height: u32,
+        cols: u16,
+        rows: u16,
+        viewport: ImageViewport,
+    ) -> Option<PreparedPlacement> {
         let cols = cols.min(MAX_PLACEHOLDER_DIM);
         let rows = rows.min(MAX_PLACEHOLDER_DIM);
         if cols == 0 || rows == 0 {
@@ -1419,18 +1874,89 @@ impl KittySession {
         if !self.inner.borrow().supported {
             return None;
         }
-        if let Some(hit) = self.lookup_cached_placement(key) {
+        if let Some(hit) = self.lookup_cached_placement(key, viewport) {
             return Some(hit);
         }
-        self.insert_cached_png(key, png_bytes.to_vec(), source_width, source_height)
+        let (encoded_width, encoded_height) =
+            probe_image_dimensions(png_bytes).unwrap_or((source_width, source_height));
+        self.insert_cached_payload(
+            key,
+            EncodedPayload::Png(png_bytes.to_vec()),
+            source_width,
+            source_height,
+            encoded_width,
+            encoded_height,
+            viewport,
+        )
     }
 
-    fn insert_cached_png(
+    /// Compresses raw RGB (`f=24`) or RGBA (`f=32`) pixel data with zlib (`o=z`), caches the
+    /// slot, and queues virtual placement wire bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_raw_pixels_hashed_with_viewport(
+        &self,
+        raw_pixels: &[u8],
+        content_hash: [u8; 32],
+        width: u32,
+        height: u32,
+        format: RawPixelFormat,
+        cols: u16,
+        rows: u16,
+        viewport: ImageViewport,
+    ) -> Result<Option<PreparedPlacement>> {
+        let cols = cols.min(MAX_PLACEHOLDER_DIM);
+        let rows = rows.min(MAX_PLACEHOLDER_DIM);
+        if cols == 0 || rows == 0 || width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let expected_len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(format.bytes_per_pixel());
+        if raw_pixels.len() != expected_len {
+            bail!(
+                "raw pixel buffer length ({}) does not match {width}×{height}×{}",
+                raw_pixels.len(),
+                format.bytes_per_pixel()
+            );
+        }
+        let key = PlacementKey {
+            content_hash,
+            cols,
+            rows,
+        };
+        if !self.inner.borrow().supported {
+            return Ok(None);
+        }
+        if let Some(hit) = self.lookup_cached_placement(key, viewport) {
+            return Ok(Some(hit));
+        }
+        let zlib_bytes = compress_raw_pixels_zlib(raw_pixels)?;
+        Ok(self.insert_cached_payload(
+            key,
+            EncodedPayload::RawZlib {
+                bytes: zlib_bytes,
+                width,
+                height,
+                format,
+            },
+            width,
+            height,
+            width,
+            height,
+            viewport,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_cached_payload(
         &self,
         key: PlacementKey,
-        png_bytes: Vec<u8>,
+        payload: EncodedPayload,
         source_width: u32,
         source_height: u32,
+        encoded_width: u32,
+        encoded_height: u32,
+        viewport: ImageViewport,
     ) -> Option<PreparedPlacement> {
         let mut inner = self.inner.borrow_mut();
         if !inner.supported {
@@ -1438,15 +1964,19 @@ impl KittySession {
         }
         let slot = inner.alloc_slot_id();
         let tick = inner.touch();
-        encode_virtual_png_placement(slot, &png_bytes, key.cols, key.rows, &mut inner.pending_writes);
-        inner.total_cached_bytes += png_bytes.len();
+        let crop = viewport.source_crop(encoded_width, encoded_height);
+        payload.encode_upload(slot, key.cols, key.rows, crop, &mut inner.pending_writes);
+        inner.total_cached_bytes += payload.byte_len();
         inner.entries.insert(
             key,
             CacheEntry {
                 slot,
-                png_bytes,
+                payload,
                 source_width,
                 source_height,
+                encoded_width,
+                encoded_height,
+                active_crop: crop,
                 uploaded: true,
                 last_used: tick,
             },
@@ -1470,6 +2000,7 @@ impl KittySession {
     }
 
     pub fn flush_to(&self, out: &mut impl Write) -> io::Result<()> {
+        self.reap_lingering(Instant::now());
         let bytes = self.take_pending_writes();
         if bytes.is_empty() {
             return Ok(());
@@ -1491,7 +2022,7 @@ impl KittySession {
         if let Some(evicted) = inner.entries.remove(&key) {
             inner.total_cached_bytes = inner
                 .total_cached_bytes
-                .saturating_sub(evicted.png_bytes.len());
+                .saturating_sub(evicted.payload.byte_len());
             if evicted.uploaded {
                 encode_delete_slot(evicted.slot, &mut inner.pending_writes);
             }
@@ -1502,8 +2033,11 @@ impl KittySession {
 
     pub fn evict_all(&self) {
         let mut inner = self.inner.borrow_mut();
-        let should_clear = inner.supported || inner.entries.values().any(|e| e.uploaded);
+        let should_clear = inner.supported
+            || inner.entries.values().any(|e| e.uploaded)
+            || !inner.lingering.is_empty();
         inner.entries.clear();
+        inner.lingering.clear();
         inner.total_cached_bytes = 0;
         inner.generation = inner.generation.wrapping_add(1);
         if should_clear {
@@ -1515,12 +2049,15 @@ impl KittySession {
     /// cached slots unuploaded so the next redraw automatically re-transmits active images.
     pub fn suspend_cleanup(&self, out: &mut impl Write) -> io::Result<()> {
         let mut inner = self.inner.borrow_mut();
-        let had_uploaded = inner.entries.values().any(|e| e.uploaded);
+        let had_uploaded =
+            inner.entries.values().any(|e| e.uploaded) || !inner.lingering.is_empty();
         let should_clear = inner.supported || had_uploaded;
         inner.pending_writes.clear();
+        inner.lingering.clear();
         inner.generation = inner.generation.wrapping_add(1);
         for entry in inner.entries.values_mut() {
             entry.uploaded = false;
+            entry.active_crop = None;
         }
         drop(inner);
 
@@ -1949,5 +2486,221 @@ mod tests {
             let err = rasterize_svg_to_png(svg_wh, (400, 400)).unwrap_err();
             assert!(err.to_string().contains("svg-preview"));
         }
+    }
+
+    #[test]
+    fn image_viewport_zoom_pan_and_source_crop_behave_cleanly() {
+        let mut vp = ImageViewport::default();
+        assert!(!vp.is_zoomed());
+        assert_eq!(vp.zoom_percent(), 100);
+        assert_eq!(vp.source_crop(400, 200), None);
+        assert!(!vp.pan(0.1, 0.0));
+
+        assert!(vp.zoom_in());
+        assert_eq!(vp.zoom_percent(), 125);
+        assert!(vp.zoom_in());
+        assert_eq!(vp.zoom_percent(), 150);
+        assert!(vp.zoom_in());
+        assert_eq!(vp.zoom_percent(), 200);
+        assert!(vp.is_zoomed());
+
+        let center = vp.source_crop(400, 200).unwrap();
+        assert_eq!(center, SourceCrop { x: 100, y: 50, w: 200, h: 100 });
+
+        assert!(vp.pan(-0.5, -0.5));
+        let top_left = vp.source_crop(400, 200).unwrap();
+        assert_eq!(top_left, SourceCrop { x: 0, y: 0, w: 200, h: 100 });
+
+        assert!(vp.pan(1.0, 1.0));
+        let bottom_right = vp.source_crop(400, 200).unwrap();
+        assert_eq!(bottom_right, SourceCrop { x: 200, y: 100, w: 200, h: 100 });
+
+        for _ in 0..20 {
+            vp.zoom_in();
+        }
+        assert_eq!(vp.zoom_percent(), 800);
+        assert!(!vp.zoom_in());
+
+        assert!(vp.reset());
+        assert_eq!(vp, ImageViewport::default());
+        assert!(!vp.reset());
+    }
+
+    #[test]
+    fn crop_only_pan_zoom_replaces_placement_under_4kib_without_reupload() {
+        let session = KittySession::new(true, CellPixelSize::new(8, 16).unwrap());
+        let mut big_png = minimal_png_header(160, 160);
+        big_png.resize(32 * 1024, 0x42);
+        let hash = hash_bytes(&big_png);
+
+        let p1 = session
+            .prepare_image_hashed_with_viewport(&big_png, hash, Some((160, 160)), 20, 10, ImageViewport::default())
+            .unwrap()
+            .unwrap();
+        let initial_wire = session.take_pending_writes();
+        assert!(initial_wire.len() > 4096, "initial upload should transmit full image");
+        assert!(String::from_utf8_lossy(&initial_wire).contains("a=T,U=1"));
+
+        let mut vp = ImageViewport {
+            zoom: 2.0,
+            ..Default::default()
+        };
+        let p2 = session
+            .prepare_image_hashed_with_viewport(&big_png, hash, Some((160, 160)), 20, 10, vp)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p2.slot, p1.slot);
+        let zoom_wire = session.take_pending_writes();
+        assert!(
+            zoom_wire.len() < 4096,
+            "zoom placement should emit <4 KiB, got {}",
+            zoom_wire.len()
+        );
+        let zoom_text = String::from_utf8(zoom_wire).unwrap();
+        assert!(zoom_text.contains("a=p,U=1,"), "{zoom_text}");
+        assert!(zoom_text.contains(",x=40,y=40,w=80,h=80,q=2;"), "{zoom_text}");
+        assert!(!zoom_text.contains("a=T"), "{zoom_text}");
+
+        // Same viewport emits zero wire bytes.
+        let _ = session
+            .prepare_image_hashed_with_viewport(&big_png, hash, Some((160, 160)), 20, 10, vp)
+            .unwrap()
+            .unwrap();
+        assert!(!session.has_pending_writes());
+
+        // Panning emits another tiny `a=p` crop update.
+        vp.pan(-0.25, 0.25);
+        let _ = session
+            .prepare_image_hashed_with_viewport(&big_png, hash, Some((160, 160)), 20, 10, vp)
+            .unwrap()
+            .unwrap();
+        let pan_wire = session.take_pending_writes();
+        assert!(pan_wire.len() < 256);
+        let pan_text = String::from_utf8(pan_wire).unwrap();
+        assert!(pan_text.contains("a=p,U=1,"), "{pan_text}");
+        assert!(pan_text.contains(",x=20,y=60,w=80,h=80,q=2;"), "{pan_text}");
+
+        // Resetting back to 100% emits uncropped `a=p`.
+        vp.reset();
+        let _ = session
+            .prepare_image_hashed_with_viewport(&big_png, hash, Some((160, 160)), 20, 10, vp)
+            .unwrap()
+            .unwrap();
+        let reset_text = String::from_utf8(session.take_pending_writes()).unwrap();
+        assert!(reset_text.contains("a=p,U=1,"), "{reset_text}");
+        assert!(!reset_text.contains(",x="), "{reset_text}");
+    }
+
+    #[test]
+    fn invalidate_uploads_bumps_generation_without_deletes_and_reuploads_on_redraw() {
+        let session = KittySession::new(true, CellPixelSize::new(8, 16).unwrap());
+        let png = minimal_png_header(32, 32);
+        let p1 = session.prepare_image(&png, 10, 10).unwrap().unwrap();
+        let _ = session.take_pending_writes();
+        let gen_before = session.generation();
+
+        session.invalidate_uploads();
+        assert_eq!(session.generation(), gen_before + 1);
+        assert!(!session.has_pending_writes(), "resize invalidation must not emit stale deletes");
+        assert!(!session.is_slot_live(p1.slot));
+
+        let p2 = session.prepare_image(&png, 10, 10).unwrap().unwrap();
+        assert_eq!(p2.slot, p1.slot);
+        let wire = String::from_utf8(session.take_pending_writes()).unwrap();
+        assert!(wire.starts_with(&format!("\x1b_Ga=T,U=1,t=d,f=100,i={},", p1.slot.get())));
+    }
+
+    #[test]
+    fn linger_window_defers_slot_delete_and_cleans_up_on_teardown() {
+        let session = KittySession::new(true, CellPixelSize::new(8, 16).unwrap());
+        let png = minimal_png_header(32, 32);
+        let p1 = session.prepare_image(&png, 10, 10).unwrap().unwrap();
+        let _ = session.take_pending_writes();
+
+        let t0 = Instant::now();
+        assert!(session.retire_slot_with_linger(p1.slot, t0));
+        assert!(!session.has_pending_writes());
+        assert!(session.next_linger_deadline().is_some());
+
+        // Not yet expired at +100ms.
+        assert_eq!(session.reap_lingering(t0 + Duration::from_millis(100)), 0);
+        assert!(!session.has_pending_writes());
+
+        // Expired at +260ms -> emits d=I.
+        assert_eq!(session.reap_lingering(t0 + Duration::from_millis(260)), 1);
+        let wire = String::from_utf8(session.take_pending_writes()).unwrap();
+        assert_eq!(wire, format!("\x1b_Ga=d,d=I,i={},q=2;\x1b\\", p1.slot.get()));
+        assert!(session.next_linger_deadline().is_none());
+
+        // Teardown with active lingering slot clears cleanly via d=A without leaking.
+        let p2 = session.prepare_image(&png, 10, 10).unwrap().unwrap();
+        let _ = session.take_pending_writes();
+        assert!(session.retire_slot_with_linger(p2.slot, t0));
+        let mut out = Vec::new();
+        session.suspend_cleanup(&mut out).unwrap();
+        assert_eq!(out, b"\x1b_Ga=d,d=A,q=2;\x1b\\");
+        assert!(session.next_linger_deadline().is_none());
+    }
+
+    #[cfg(feature = "kitty-images")]
+    #[test]
+    fn raw_zlib_rgb_and_rgba_uploads_encode_f24_f32_oz_and_round_trip() {
+        use flate2::read::ZlibDecoder;
+        use std::io::Read;
+
+        let session = KittySession::new(true, CellPixelSize::new(8, 16).unwrap());
+        let rgba = vec![0xAAu8; 16 * 8 * 4];
+        let hash = hash_bytes(&rgba);
+        let p = session
+            .prepare_raw_pixels_hashed_with_viewport(
+                &rgba,
+                hash,
+                16,
+                8,
+                RawPixelFormat::Rgba32,
+                4,
+                2,
+                ImageViewport::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let wire = String::from_utf8(session.take_pending_writes()).unwrap();
+        assert!(
+            wire.starts_with(&format!(
+                "\x1b_Ga=T,U=1,t=d,f=32,o=z,s=16,v=8,i={},c=4,r=2,q=2,m=0;",
+                p.slot.get()
+            )),
+            "{wire}"
+        );
+        let (_, b64_and_st) = wire.split_once(';').unwrap();
+        let b64 = b64_and_st.strip_suffix("\x1b\\").unwrap();
+        let compressed = STANDARD.decode(b64).unwrap();
+        let mut decoded = Vec::new();
+        ZlibDecoder::new(compressed.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, rgba);
+
+        let rgb = vec![0x55u8; 8 * 8 * 3];
+        let mut wire_rgb = Vec::new();
+        let z = compress_raw_pixels_zlib(&rgb).unwrap();
+        encode_virtual_raw_zlib_placement(
+            ImageSlotId::new(7).unwrap(),
+            &z,
+            8,
+            8,
+            RawPixelFormat::Rgb24,
+            2,
+            1,
+            Some(SourceCrop { x: 2, y: 2, w: 4, h: 4 }),
+            &mut wire_rgb,
+        );
+        let text_rgb = String::from_utf8(wire_rgb).unwrap();
+        assert!(
+            text_rgb.starts_with(
+                "\x1b_Ga=T,U=1,t=d,f=24,o=z,s=8,v=8,i=7,c=2,r=1,x=2,y=2,w=4,h=4,q=2,m=0;"
+            ),
+            "{text_rgb}"
+        );
     }
 }

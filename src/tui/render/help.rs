@@ -1,6 +1,11 @@
 use super::super::input::TextInput;
-use super::super::keymap::{self, Binding, Command::*, Group, key_for};
+use super::super::keymap::{self, Binding, Command, Command::*, Group};
 use super::*;
+
+fn key_for(app: &App, command: Command) -> &str {
+    let key = app.keymap.primary_key(command);
+    if key.is_empty() { "—" } else { key }
+}
 
 const KEY_COLUMN: usize = 22;
 const COLUMN_GAP: u16 = 3;
@@ -25,14 +30,17 @@ fn pretty(key: &str) -> String {
 }
 
 /// Key text and label of each row. Bindings that share a label share a row.
-fn rows(group: Group) -> Vec<(String, &'static str)> {
+fn rows(app: &App, group: Group) -> Vec<(String, &'static str)> {
     let bindings: Vec<&Binding> = keymap::BINDINGS.iter().filter(|b| b.group == group).collect();
     bindings
         .chunk_by(|a, b| a.label == b.label)
         .map(|pair| {
             let keys = |i: usize| {
-                let keys: Vec<String> =
-                    pair.iter().filter_map(|b| b.keys.get(i)).map(|key| pretty(key)).collect();
+                let keys: Vec<String> = pair
+                    .iter()
+                    .filter_map(|b| app.keymap.keys_for(b.command).get(i))
+                    .map(|key| pretty(key))
+                    .collect();
                 keys.join(" ")
             };
             // Alternatives that do not fit the key column are left to the README.
@@ -40,6 +48,9 @@ fn rows(group: Group) -> Vec<(String, &'static str)> {
             let alternatives = keys(1);
             if !alternatives.is_empty() && text.width() + 1 + alternatives.width() <= KEY_COLUMN {
                 text = format!("{text} {alternatives}");
+            }
+            if text.is_empty() {
+                text = "—".to_string();
             }
             (text, pair[0].label)
         })
@@ -52,12 +63,12 @@ fn sections(app: &App) -> Vec<(String, Vec<(String, &'static str)>)> {
         (_, ViewMode::SymbolTree) => Group::Symbols,
         _ => Group::Diff,
     };
-    let mut sections = vec![(format!("Here · {}", here.title()), rows(here))];
+    let mut sections = vec![(format!("Here · {}", here.title()), rows(app, here))];
     sections.extend(
         Group::ALL
             .into_iter()
             .filter(|group| *group != here)
-            .map(|group| (group.title().to_string(), rows(group))),
+            .map(|group| (group.title().to_string(), rows(app, group))),
     );
     sections.extend(keymap::OTHER_KEYS.iter().map(|(title, keys)| {
         let rows = keys
@@ -132,42 +143,42 @@ pub(super) fn draw_short(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let files = app.focus == Focus::FileRail && app.is_rail_visible(app.last_width);
     let (title, act) = if files {
         ("Keys for this file", [
-            (key_for(Activate), "open"),
-            (key_for(MarkReviewed), "mark reviewed"),
-            (key_for(FilterPaths), "filter by path"),
-            (key_for(ToggleTests), "hide tests"),
-            (key_for(ToggleHideReviewed), "hide reviewed files"),
-            (key_for(AllFiles), "browse all files"),
+            (key_for(app, Activate), "open"),
+            (key_for(app, MarkReviewed), "mark reviewed"),
+            (key_for(app, FilterPaths), "filter by path"),
+            (key_for(app, ToggleTests), "hide tests"),
+            (key_for(app, ToggleHideReviewed), "hide reviewed files"),
+            (key_for(app, AllFiles), "browse all files"),
         ])
     } else if app.thread_under_cursor().is_some() {
         ("Keys for this thread", [
-            (key_for(Resolve), "resolve"),
-            (key_for(Reopen), "reply"),
-            (key_for(ApplySuggestion), "apply the suggestion"),
-            (key_for(MarkReviewed), "mark reviewed"),
-            (key_for(ToggleThreads), "hide threads"),
-            (key_for(Threads), "list all threads"),
+            (key_for(app, Resolve), "resolve"),
+            (key_for(app, Reopen), "reply"),
+            (key_for(app, ApplySuggestion), "apply the suggestion"),
+            (key_for(app, MarkReviewed), "mark reviewed"),
+            (key_for(app, ToggleThreads), "hide threads"),
+            (key_for(app, Threads), "list all threads"),
         ])
     } else if app.view_mode == ViewMode::SymbolTree {
         ("Keys for this symbol", [
-            (key_for(Activate), "show or hide code"),
-            (key_for(MarkReviewed), "mark reviewed"),
-            (key_for(Comment), "comment"),
-            (key_for(Explain), explain),
-            (key_for(ToggleUnchangedSymbols), "show unchanged"),
-            (key_for(FileDiff), "open the file diff"),
+            (key_for(app, Activate), "show or hide code"),
+            (key_for(app, MarkReviewed), "mark reviewed"),
+            (key_for(app, Comment), "comment"),
+            (key_for(app, Explain), explain),
+            (key_for(app, ToggleUnchangedSymbols), "show unchanged"),
+            (key_for(app, FileDiff), "open the file diff"),
         ])
     } else {
         ("Keys for this line", [
-            (key_for(Comment), "comment"),
-            (key_for(Question), "ask a question"),
-            (key_for(Explain), explain),
-            (key_for(MarkReviewed), "mark reviewed"),
-            (key_for(ExpandGap), "show more lines"),
-            (key_for(Hover), "docs and references"),
+            (key_for(app, Comment), "comment"),
+            (key_for(app, Question), "ask a question"),
+            (key_for(app, Explain), explain),
+            (key_for(app, MarkReviewed), "mark reviewed"),
+            (key_for(app, ExpandGap), "show more lines"),
+            (key_for(app, Hover), "docs and references"),
         ])
     };
-    let pair = |a, b| format!("{} {}", key_for(a), key_for(b));
+    let pair = |a, b| format!("{} {}", key_for(app, a), key_for(app, b));
     let (threads, hunks) = (pair(NextThread, PreviousThread), pair(PreviousHunk, NextHunk));
     let (names, unreviewed) =
         (pair(PreviousFile, NextFile), pair(PreviousUnreviewed, NextUnreviewed));
@@ -176,8 +187,8 @@ pub(super) fn draw_short(frame: &mut Frame<'_>, area: Rect, app: &App) {
         (hunks.as_str(), "previous, next change"),
         (names.as_str(), "previous, next file"),
         (unreviewed.as_str(), "not yet reviewed"),
-        (key_for(QuickOpen), "open any file"),
-        (key_for(ScopeMenu), "choose what to review"),
+        (key_for(app, QuickOpen), "open any file"),
+        (key_for(app, ScopeMenu), "choose what to review"),
     ];
     let popup = Popup::picker(area, 80);
     let width = popup.capacity().width;

@@ -2,7 +2,7 @@ mod batch;
 pub mod actions;
 mod input;
 mod code_intel;
-mod keymap;
+pub(crate) mod keymap;
 mod pr;
 pub mod render;
 mod display;
@@ -55,7 +55,8 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -695,6 +696,25 @@ const MAX_MARKDOWN_IMAGE_CACHE_ENTRIES: usize = 24;
 const MAX_MARKDOWN_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_MARKDOWN_IMAGE_FILE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_SVG_FENCE_CACHE_ENTRIES: usize = 16;
+const MAX_MERMAID_CACHE_ENTRIES: usize = 16;
+
+type MermaidCacheKey = ([u8; 32], u64, (u32, u32));
+
+enum MermaidCacheState {
+    Pending,
+    Ready(std::result::Result<(crate::kitty::PreparedPng, [u8; 32]), String>),
+}
+
+pub(crate) enum MermaidRenderState {
+    Pending,
+    Ready {
+        width: u32,
+        height: u32,
+        rows: u16,
+        placement: Option<crate::kitty::PreparedPlacement>,
+    },
+    Unavailable,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MarkdownImageCacheKey {
@@ -726,6 +746,8 @@ struct MarkdownImageCache {
     entries: HashMap<MarkdownImageCacheKey, CachedMarkdownImage>,
     total_bytes: usize,
     svg_fences: HashMap<SvgFenceCacheKey, SvgFenceCacheEntry>,
+    mermaid_diagrams: HashMap<MermaidCacheKey, (MermaidCacheState, u64)>,
+    mermaid_generation: u64,
     access_clock: u64,
 }
 
@@ -734,6 +756,8 @@ impl MarkdownImageCache {
         self.entries.clear();
         self.total_bytes = 0;
         self.svg_fences.clear();
+        self.mermaid_diagrams.clear();
+        self.mermaid_generation = self.mermaid_generation.wrapping_add(1);
     }
 
     fn tick(&mut self) -> u64 {
@@ -774,6 +798,21 @@ impl MarkdownImageCache {
                 break;
             };
             self.svg_fences.remove(&victim_key);
+        }
+    }
+
+    fn evict_mermaid_if_needed(&mut self, protect: MermaidCacheKey) {
+        while self.mermaid_diagrams.len() > MAX_MERMAID_CACHE_ENTRIES {
+            let victim = self
+                .mermaid_diagrams
+                .iter()
+                .filter(|(k, _)| **k != protect)
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k);
+            let Some(victim_key) = victim else {
+                break;
+            };
+            self.mermaid_diagrams.remove(&victim_key);
         }
     }
 }
@@ -1042,9 +1081,13 @@ pub struct App {
     csi16t_cell_px: Option<crate::kitty::CellPixelSize>,
     rex_cell_px: Option<Option<(u16, u16)>>,
     pub image_diff_mode: ImageDiffViewMode,
+    pub image_viewport: crate::kitty::ImageViewport,
     pub svg_preview_active: bool,
     active_image_cache: RefCell<Option<BinaryImageCacheEntry>>,
     markdown_image_cache: RefCell<MarkdownImageCache>,
+    pub config: crate::config::Config,
+    pub keymap: keymap::ResolvedKeymap,
+    pub mermaid_command: Option<Vec<String>>,
     graphics: RefCell<graphics_worker::GraphicsWorker>,
     pub raw_mode_active: bool,
     lsp: code_intel::CodeIntel,
@@ -1183,9 +1226,13 @@ impl App {
             csi16t_cell_px: None,
             rex_cell_px: None,
             image_diff_mode: ImageDiffViewMode::Compare,
+            image_viewport: crate::kitty::ImageViewport::default(),
             svg_preview_active: false,
             active_image_cache: RefCell::new(None),
             markdown_image_cache: RefCell::new(MarkdownImageCache::default()),
+            config: crate::config::Config::default(),
+            keymap: keymap::ResolvedKeymap::default_keymap(),
+            mermaid_command: None,
             graphics: RefCell::new(graphics_worker::GraphicsWorker::disabled()),
             raw_mode_active: false,
             lsp: code_intel::CodeIntel::default(),
@@ -1378,6 +1425,16 @@ impl App {
         } else {
             self.resolve_hash(self.active_file_idx);
         }
+    }
+
+    pub fn apply_config(&mut self, config: crate::config::Config) -> Result<()> {
+        config.validate()?;
+        let keymap = keymap::ResolvedKeymap::from_config(&config.keys)?;
+        self.mermaid_command = config.markdown.mermaid_command.clone();
+        self.display.scroll_margin = config.diff.scrolloff;
+        self.keymap = keymap;
+        self.config = config;
+        Ok(())
     }
 
     pub fn is_rail_visible(&self, width: u16) -> bool {
@@ -1656,6 +1713,7 @@ impl App {
             self.view_mode = ViewMode::FullFileDiff;
             self.focus = Focus::Main;
             self.image_diff_mode = ImageDiffViewMode::Compare;
+            self.image_viewport.reset();
             self.active_image_cache.borrow_mut().take();
             self.clear_selection();
         }
@@ -1666,6 +1724,7 @@ impl App {
             return;
         }
         self.svg_preview_active = false;
+        self.image_viewport.reset();
         self.active_image_cache.borrow_mut().take();
         self.kitty.evict_all();
     }
@@ -1855,9 +1914,32 @@ impl App {
             return false;
         }
         let mut updated = false;
-        let mut guard = self.active_image_cache.borrow_mut();
+        let mut mermaid_updated = false;
         for resp in responses {
-            let Some(entry) = guard.as_mut().filter(|e| e.key == resp.key) else {
+            if let graphics_worker::GraphicsPayload::MermaidDiagram {
+                content_hash,
+                theme_hash,
+                target_max_px,
+                result,
+            } = resp.payload
+            {
+                let mut cache = self.markdown_image_cache.borrow_mut();
+                let tick = cache.tick();
+                let key = (content_hash, theme_hash, target_max_px);
+                cache
+                    .mermaid_diagrams
+                    .insert(key, (MermaidCacheState::Ready(result), tick));
+                cache.mermaid_generation = cache.mermaid_generation.wrapping_add(1);
+                cache.evict_mermaid_if_needed(key);
+                updated = true;
+                mermaid_updated = true;
+                continue;
+            }
+            let Some(resp_key) = resp.key else {
+                continue;
+            };
+            let mut guard = self.active_image_cache.borrow_mut();
+            let Some(entry) = guard.as_mut().filter(|e| e.key == resp_key) else {
                 continue;
             };
             let Some(img) = entry.image.as_mut() else {
@@ -1894,7 +1976,11 @@ impl App {
                     }
                     updated = true;
                 }
+                graphics_worker::GraphicsPayload::MermaidDiagram { .. } => unreachable!(),
             }
+        }
+        if mermaid_updated {
+            self.resize_pr(self.last_width);
         }
         updated
     }
@@ -1964,13 +2050,14 @@ impl App {
                 max_rows,
                 cell_px,
             );
-            return Ok(self.kitty.prepare_preencoded_png_hashed(
+            return Ok(self.kitty.prepare_preencoded_png_hashed_with_viewport(
                 &prepared.png_bytes,
                 hash,
                 prepared.source_width,
                 prepared.source_height,
                 cols,
                 rows,
+                self.image_viewport,
             ));
         }
 
@@ -1991,7 +2078,10 @@ impl App {
             if cols == 0 || rows == 0 {
                 return Ok(None);
             }
-            if let Some(hit) = self.kitty.lookup_cached_by_hash(hash, cols, rows) {
+            if let Some(hit) =
+                self.kitty
+                    .lookup_cached_by_hash_with_viewport(hash, cols, rows, self.image_viewport)
+            {
                 return Ok(Some(hit));
             }
             let id = graphics_worker::GraphicsJobId::RasterResize {
@@ -2015,7 +2105,14 @@ impl App {
             return Ok(None);
         }
         self.kitty
-            .prepare_image_hashed(bytes, hash, dims, max_cols, max_rows)
+            .prepare_image_hashed_with_viewport(
+                bytes,
+                hash,
+                dims,
+                max_cols,
+                max_rows,
+                self.image_viewport,
+            )
             .map_err(|e| e.to_string())
     }
 
@@ -2110,13 +2207,14 @@ impl App {
 
         let (cols, rows) =
             crate::kitty::fit_image_cells(summary.width, summary.height, max_cols, max_rows, cell_px);
-        let Some(placement) = self.kitty.prepare_preencoded_png_hashed(
+        let Some(placement) = self.kitty.prepare_preencoded_png_hashed_with_viewport(
             &summary.png_bytes,
             hash,
             summary.width,
             summary.height,
             cols,
             rows,
+            self.image_viewport,
         ) else {
             return Ok(None);
         };
@@ -2391,6 +2489,115 @@ impl App {
         )
     }
 
+    pub(crate) fn mermaid_generation(&self) -> u64 {
+        self.markdown_image_cache.borrow().mermaid_generation
+    }
+
+    pub(crate) fn lookup_or_enqueue_mermaid(
+        &self,
+        mermaid_source: &str,
+        max_cols: u16,
+        max_rows: u16,
+        stage_now: bool,
+    ) -> MermaidRenderState {
+        if !crate::kitty::svg_preview_compiled()
+            || !self.kitty.is_supported()
+            || self.theme.uses_no_color()
+            || max_cols == 0
+            || max_rows == 0
+            || mermaid_source.trim().is_empty()
+        {
+            return MermaidRenderState::Unavailable;
+        }
+        let cell_px = self.kitty.cell_pixel_size();
+        let target_max_px = (
+            u32::from(max_cols) * u32::from(cell_px.width_px.max(1)),
+            u32::from(max_rows) * u32::from(cell_px.height_px.max(1)),
+        );
+        let mermaid_theme = crate::mermaid::MermaidTheme::from_theme(&self.theme);
+        let theme_hash = mermaid_theme.cache_hash();
+        let content_hash = crate::kitty::hash_bytes(mermaid_source.as_bytes());
+        let key = (content_hash, theme_hash, target_max_px);
+
+        let mut cache = self.markdown_image_cache.borrow_mut();
+        let tick = cache.tick();
+        if let Some((state, ts)) = cache.mermaid_diagrams.get_mut(&key) {
+            *ts = tick;
+            return match state {
+                MermaidCacheState::Pending => MermaidRenderState::Pending,
+                MermaidCacheState::Ready(Ok((prepared, png_hash))) => {
+                    let (cols, rows) = crate::kitty::fit_image_cells(
+                        prepared.encoded_width,
+                        prepared.encoded_height,
+                        max_cols,
+                        max_rows,
+                        cell_px,
+                    );
+                    let placement = if stage_now {
+                        self.kitty.prepare_preencoded_png_hashed(
+                            &prepared.png_bytes,
+                            *png_hash,
+                            prepared.source_width,
+                            prepared.source_height,
+                            cols,
+                            rows,
+                        )
+                    } else {
+                        None
+                    };
+                    MermaidRenderState::Ready {
+                        width: prepared.source_width,
+                        height: prepared.source_height,
+                        rows: rows.max(1),
+                        placement,
+                    }
+                }
+                MermaidCacheState::Ready(Err(_)) => MermaidRenderState::Unavailable,
+            };
+        }
+
+        if !self.graphics.borrow().is_enabled() {
+            return MermaidRenderState::Unavailable;
+        }
+
+        cache
+            .mermaid_diagrams
+            .insert(key, (MermaidCacheState::Pending, tick));
+        cache.evict_mermaid_if_needed(key);
+        drop(cache);
+
+        let id = graphics_worker::GraphicsJobId::MermaidDiagram {
+            content_hash,
+            theme_hash,
+            target_max_px,
+        };
+        self.graphics.borrow_mut().enqueue(
+            id.clone(),
+            graphics_worker::GraphicsRequest::MermaidDiagram {
+                id,
+                content_hash,
+                theme_hash,
+                target_max_px,
+                source: mermaid_source.to_string(),
+                theme: mermaid_theme,
+                custom_command: self.mermaid_command.clone(),
+            },
+        );
+        MermaidRenderState::Pending
+    }
+
+    pub(crate) fn prepare_markdown_mermaid_fence(
+        &self,
+        mermaid_source: &str,
+        max_cols: u16,
+        max_rows: u16,
+    ) -> Option<crate::kitty::PreparedPlacement> {
+        match self.lookup_or_enqueue_mermaid(mermaid_source, max_cols, max_rows, true) {
+            MermaidRenderState::Ready { placement, .. } => placement,
+            _ => None,
+        }
+    }
+
     pub(super) fn svg_preview_thread_rows(&self) -> Vec<DiffRow> {
         let mut rows = vec![DiffRow::EmptyNotice(String::new())];
         let Some(file) = self.active_file() else {
@@ -2404,10 +2611,14 @@ impl App {
 
     pub fn set_image_diff_mode(&mut self, mode: ImageDiffViewMode) {
         if let Some(meta) = self.active_binary_image_meta() {
-            if meta.has_both() {
-                self.image_diff_mode = mode;
+            let next = if meta.has_both() {
+                mode
             } else {
-                self.image_diff_mode = meta.effective_mode(mode);
+                meta.effective_mode(mode)
+            };
+            if self.image_diff_mode != next {
+                self.image_diff_mode = next;
+                self.image_viewport.reset();
             }
         }
     }
@@ -2418,6 +2629,7 @@ impl App {
         };
         if meta.has_both() {
             self.image_diff_mode = self.image_diff_mode.next();
+            self.image_viewport.reset();
         } else {
             self.show_status(
                 "Single image version; Compare and Pixel Diff require both Before and After."
@@ -2425,6 +2637,82 @@ impl App {
             );
         }
         true
+    }
+
+    fn handle_image_viewport_key(&mut self, key: KeyEvent) -> bool {
+        let no_cmd = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        if no_cmd {
+            match key.code {
+                KeyCode::Char('+' | '=') => {
+                    self.image_viewport.zoom_in();
+                    return true;
+                }
+                KeyCode::Char('-') => {
+                    self.image_viewport.zoom_out();
+                    return true;
+                }
+                KeyCode::Char('0') => {
+                    self.image_viewport.reset();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.image_viewport.is_zoomed()
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+        {
+            let step = self.image_viewport.pan_step();
+            match key.code {
+                KeyCode::Left | KeyCode::Char('b' | 'B') => {
+                    self.image_viewport.pan(-step, 0.0);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Char('f' | 'F') => {
+                    self.image_viewport.pan(step, 0.0);
+                    return true;
+                }
+                KeyCode::Up => {
+                    self.image_viewport.pan(0.0, -step);
+                    return true;
+                }
+                KeyCode::Down => {
+                    self.image_viewport.pan(0.0, step);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn handle_image_viewport_scroll(&mut self, modifiers: KeyModifiers, up: bool) -> bool {
+        if self.preview.is_some() || self.active_binary_image_meta().is_none() {
+            return false;
+        }
+        if modifiers.contains(KeyModifiers::ALT) {
+            if up {
+                self.image_viewport.zoom_in();
+            } else {
+                self.image_viewport.zoom_out();
+            }
+            return true;
+        }
+        if self.image_viewport.is_zoomed() {
+            let step = self.image_viewport.pan_step();
+            let dir = if up { -step } else { step };
+            if modifiers.contains(KeyModifiers::SHIFT) {
+                self.image_viewport.pan(dir, 0.0);
+            } else {
+                self.image_viewport.pan(0.0, dir);
+            }
+            return true;
+        }
+        false
     }
 
     fn outer_scope_descriptor(&self) -> String {
@@ -2699,6 +2987,9 @@ impl App {
         if self.raw_mode_active {
             self.refresh_cell_pixel_size();
         }
+        if self.kitty.is_supported() {
+            self.kitty.invalidate_uploads();
+        }
         if self.wraps_code() { self.code_offset = 0; }
         if let Some(line) = line {
             self.position_diff_cursor_at_line(line);
@@ -2708,7 +2999,7 @@ impl App {
         if self.rounds.as_ref().is_some_and(|p| p.has_detail()) {
             self.layout_round_detail(width);
         }
-        self.pr.resize(width, &self.theme);
+        self.resize_pr(width);
         if !self.is_rail_visible(width) && self.focus == Focus::FileRail {
             self.focus = Focus::Main;
         }
@@ -4233,8 +4524,18 @@ impl App {
             return;
         }
 
+        let key = if self.has_active_text_input() {
+            key
+        } else {
+            self.keymap.translate_key(key)
+        };
+
         self.display.drag = None;
-        self.display.scroll_margin = SCROLL_MARGIN;
+        self.display.scroll_margin = if self.config.diff.scrolloff > 0 {
+            self.config.diff.scrolloff
+        } else {
+            SCROLL_MARGIN
+        };
         if !matches!(key.code, KeyCode::Char('H' | 'L')) {
             self.display.wrap_offset = 0;
         }
@@ -4385,8 +4686,17 @@ impl App {
         if after_g {
             self.clear_status();
         }
-        let after_g_command = after_g.then(|| keymap::lookup(key, true)).flatten();
-        let command = after_g_command.or_else(|| keymap::lookup(key, false));
+
+        if !after_g
+            && self.preview.is_none()
+            && self.active_binary_image_meta().is_some()
+            && self.handle_image_viewport_key(key)
+        {
+            return;
+        }
+
+        let after_g_command = after_g.then(|| self.keymap.lookup(key, true)).flatten();
+        let command = after_g_command.or_else(|| self.keymap.lookup(key, false));
         // An unbound Ctrl or Alt combination must not act as the plain letter.
         if command.is_none() && keymap::has_command_modifier(key) {
             return;
@@ -4413,23 +4723,17 @@ impl App {
         }
 
         if self.preview.is_none() && self.svg_preview_active && self.is_active_file_svg() {
-            match key.code {
-                KeyCode::Char('m') | KeyCode::Esc if key.modifiers.is_empty() => {
-                    self.exit_svg_preview();
-                    return;
-                }
-                KeyCode::Tab if key.modifiers.is_empty() => {
-                    self.cycle_image_diff_mode();
-                    return;
-                }
-                _ => {}
+            if matches!(command, Some(keymap::Command::Preview | keymap::Command::Leave)) {
+                self.exit_svg_preview();
+                return;
+            }
+            if command == Some(keymap::Command::SwitchPane) {
+                self.cycle_image_diff_mode();
+                return;
             }
         }
 
-        if self.preview.is_none()
-            && key.code == KeyCode::Char('m')
-            && key.modifiers.is_empty()
-        {
+        if self.preview.is_none() && command == Some(keymap::Command::Preview) {
             if self.is_active_file_svg() {
                 self.toggle_svg_preview();
                 return;
@@ -4708,7 +5012,9 @@ impl App {
                     self.scroll_brief(-2);
                 } else if rail_area.is_some_and(|r| rect_contains(r, col, row)) {
                     self.scroll_rail(-1);
-                } else if main_area.is_some_and(|r| rect_contains(r, col, row)) {
+                } else if main_area.is_some_and(|r| rect_contains(r, col, row))
+                    && !self.handle_image_viewport_scroll(mouse.modifiers, true)
+                {
                     self.scroll_viewport(-3);
                 }
             }
@@ -4717,7 +5023,9 @@ impl App {
                     self.scroll_brief(2);
                 } else if rail_area.is_some_and(|r| rect_contains(r, col, row)) {
                     self.scroll_rail(1);
-                } else if main_area.is_some_and(|r| rect_contains(r, col, row)) {
+                } else if main_area.is_some_and(|r| rect_contains(r, col, row))
+                    && !self.handle_image_viewport_scroll(mouse.modifiers, false)
+                {
                     self.scroll_viewport(3);
                 }
             }
@@ -5649,6 +5957,7 @@ impl App {
         self.svg_preview_active = false;
         self.active_image_cache.borrow_mut().take();
         self.image_diff_mode = ImageDiffViewMode::Compare;
+        self.image_viewport.reset();
 
         self.file_lines_cache.insert(rel_path.to_string(), lines);
         self.file_highlights_cache
@@ -5699,6 +6008,7 @@ impl App {
         self.svg_preview_active = false;
         self.active_image_cache.borrow_mut().take();
         self.image_diff_mode = ImageDiffViewMode::Compare;
+        self.image_viewport.reset();
         self.transient_paths.insert(rel_path.to_string());
 
         let new_idx = self.diffs.len();
@@ -7494,6 +7804,7 @@ impl App {
         self.svg_preview_active = false;
         self.active_image_cache.borrow_mut().take();
         self.image_diff_mode = ImageDiffViewMode::Compare;
+        self.image_viewport.reset();
         self.active_file_idx = file_idx;
         self.code_offset = 0;
         self.diff_cursor = 0;
@@ -9007,8 +9318,11 @@ impl App {
         if !same_active_file_content || !self.is_active_file_svg() {
             self.svg_preview_active = false;
         }
-        if !same_active_file_content && self.kitty.cached_slot_count() > 0 {
-            self.kitty.evict_all();
+        if !same_active_file_content {
+            self.image_viewport.reset();
+            if self.kitty.cached_slot_count() > 0 {
+                self.kitty.evict_all();
+            }
         }
 
         let sym_len = self.active_file().map_or(0, |f| f.symbols.len());
@@ -10116,7 +10430,19 @@ fn prepare_app(
 
     let (init_cols, _) = crossterm::terminal::size().unwrap_or((100, 30));
     let mut app = App::from_view(repo, store, state, diffs, rex, init_cols, &launch);
-    if let Some(msg) = fallback_notice {
+    match crate::config::Config::load() {
+        Ok(cfg) => {
+            if let Err(err) = app.apply_config(cfg) {
+                app.show_warning(format!("config.toml ignored: {err}"));
+            }
+        }
+        Err(err) => {
+            app.show_warning(format!("config.toml ignored: {err}"));
+        }
+    }
+    if let Some(msg) = fallback_notice
+        && app.status_message.is_none()
+    {
         app.show_status(msg);
     }
 
@@ -10242,12 +10568,22 @@ pub fn run_tui(
                 };
                 execute!(terminal.backend_mut(), style)?;
             }
-            terminal.draw(|frame| {
-                render::draw(frame, &app);
-                if app.raw_mode_active {
-                    let _ = app.kitty.flush_to(&mut io::stdout());
-                }
-            })?;
+            let sync_kitty = app.raw_mode_active && app.kitty.is_supported();
+            if sync_kitty {
+                let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
+            }
+            let draw_result = terminal
+                .draw(|frame| {
+                    render::draw(frame, &app);
+                    if app.raw_mode_active {
+                        let _ = app.kitty.flush_to(&mut io::stdout());
+                    }
+                })
+                .map(|_| ());
+            if sync_kitty {
+                let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+            }
+            draw_result?;
 
             if app.should_quit {
                 break;
@@ -10293,6 +10629,9 @@ pub fn run_tui(
                     break;
                 }
                 let now = Instant::now();
+                if app.kitty.reap_lingering(now) > 0 && app.raw_mode_active {
+                    let _ = app.kitty.flush_to(&mut io::stdout());
+                }
                 if app.expire_status(now) {
                     break;
                 }
@@ -10304,12 +10643,14 @@ pub fn run_tui(
                 let pr_deadline = (app.overlay == Overlay::PullRequest)
                     .then(|| app.pr.poll_deadline())
                     .flatten();
-                let next_deadline = match (app.status_deadline, pr_deadline) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
+                let next_deadline = [
+                    app.status_deadline,
+                    pr_deadline,
+                    app.kitty.next_linger_deadline(),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
                 let timeout = next_deadline.map(|deadline| deadline.saturating_duration_since(now));
                 let wait = if polling {
                     let interval = Duration::from_millis(120);

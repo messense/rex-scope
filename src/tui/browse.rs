@@ -69,9 +69,9 @@ impl FileTree {
         self.natural_width = max_w as u16;
     }
 
-    fn start(&self, area: Rect) -> usize {
+    fn start(&self, area: Rect, scrolloff: usize) -> usize {
         let h = area.height.saturating_sub(1) as usize;
-        render::keep_visible(&self.top, self.selected, self.rows.len(), h)
+        render::keep_visible(&self.top, self.selected, self.rows.len(), h, scrolloff)
     }
 
     pub(super) fn shift(&mut self, delta: isize) {
@@ -124,7 +124,7 @@ impl FileTree {
             );
             return;
         }
-        let start = self.start(inner);
+        let start = self.start(inner, app.config.diff.scrolloff);
         let max_label_w = usize::from(inner.width).saturating_sub(1);
         for (i, row) in self
             .rows
@@ -251,13 +251,14 @@ impl App {
     }
 
     pub(super) fn browse_select_at_row(&mut self, row: u16, area: Rect) {
+        let scrolloff = self.config.diff.scrolloff;
         let Some(tree) = &mut self.browse.tree else {
             return;
         };
         if row <= area.y {
             return;
         }
-        let i = tree.start(area) + (row - area.y - 1) as usize;
+        let i = tree.start(area, scrolloff) + (row - area.y - 1) as usize;
         if i < tree.rows.len() {
             tree.selected = i;
             self.focus = Focus::FileRail;
@@ -266,6 +267,7 @@ impl App {
     }
 
     pub(super) fn browse_mouse(&mut self, mouse: MouseEvent, rail: Option<Rect>) -> bool {
+        let scrolloff = self.config.diff.scrolloff;
         let Some(tree) = &mut self.browse.tree else {
             return false;
         };
@@ -277,7 +279,7 @@ impl App {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if mouse.row > area.y => {
-                let i = tree.start(area) + (mouse.row - area.y - 1) as usize;
+                let i = tree.start(area, scrolloff) + (mouse.row - area.y - 1) as usize;
                 if i < tree.rows.len() {
                     tree.selected = i;
                     self.focus = Focus::FileRail;

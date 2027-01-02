@@ -359,7 +359,13 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16
     let visible = entries
         .iter()
         .enumerate()
-        .skip(keep_visible(&app.display.rail_top, app.rail_index, entries.len(), inner.height.into()))
+        .skip(keep_visible(
+            &app.display.rail_top,
+            app.rail_index,
+            entries.len(),
+            inner.height.into(),
+            app.config.diff.scrolloff,
+        ))
         .take(inner.height.into());
     app.hit_map.borrow_mut().active_rail_entry = entries.get(app.rail_index).cloned();
     let count_w = visible
@@ -948,6 +954,7 @@ fn wrap_styled_spans(
 pub(super) enum DeferredGraphicKind {
     LocalImage { target: String },
     SvgFence { source: String },
+    MermaidFence { source: String },
 }
 
 pub(super) struct DeferredMarkdownGraphic {
@@ -965,20 +972,11 @@ pub(super) struct MarkdownRenderContext<'a> {
     pub(super) max_image_rows: u16,
     pub(super) allow_kitty_graphics: bool,
     pub(super) allow_svg_fences: bool,
+    pub(super) allow_mermaid_fences: bool,
     pub(super) deferred: Option<&'a std::cell::RefCell<Vec<DeferredMarkdownGraphic>>>,
 }
 
-/// Renders multi-line Markdown (headings, bold/italic, inline code, links, lists, blockquotes,
-/// and syntax-highlighted fenced code blocks) wrapped cleanly to `total_w`.
-pub(crate) fn render_markdown_block(
-    md: &str,
-    total_w: usize,
-    t: &Theme,
-    base_style: Style,
-) -> Vec<Line<'static>> {
-    markdown_rows(md.lines(), total_w, t, base_style, |_| {})
-}
-
+#[cfg(test)]
 pub(super) fn markdown_rows<'a>(
     source: impl Iterator<Item = &'a str>,
     total_w: usize,
@@ -1129,16 +1127,164 @@ pub(super) fn markdown_rows_with_context<'a>(
     let mut in_fence = false;
     let mut fence_path = String::new();
     let mut svg_fence_buf: Option<String> = None;
+    let mut mermaid_fence: Option<(String, Vec<String>)> = None;
+
+    let emit_fenced_code_block = |fence_lang: &str,
+                                  body_lines: &[String],
+                                  closed: bool,
+                                  out: &mut Vec<Line<'static>>,
+                                  begin_line: &mut dyn FnMut(usize)| {
+        let f_path = crate::languages::fence_path(fence_lang);
+        let code_bg = opt_bg(t.surface_bg);
+        let code_budget = total_w.saturating_sub(5).max(10);
+        begin_line(out.len());
+        let header = if fence_lang.is_empty() {
+            "  ┌ code".to_string()
+        } else {
+            format!("  ┌ {fence_lang}")
+        };
+        out.push(Line::from(Span::styled(
+            header,
+            Style::default().fg(t.text_muted),
+        )));
+        for code_line in body_lines {
+            begin_line(out.len());
+            for wrapped_code in wrap_display_text(code_line, code_budget, code_budget) {
+                let mut spans = vec![Span::styled(
+                    "  │ ",
+                    with_opt_bg(Style::default().fg(t.text_muted), code_bg),
+                )];
+                let styled = highlight::highlight_fenced_line(&f_path, &wrapped_code);
+                spans.extend(styled_spans_to_ratatui(t, &styled, code_bg, None));
+                out.push(Line::from(spans));
+            }
+        }
+        if closed {
+            begin_line(out.len());
+        }
+        out.push(Line::from(Span::styled(
+            "  └",
+            Style::default().fg(t.text_muted),
+        )));
+    };
 
     for raw_line in source {
-        begin_line(out.len());
         let line = raw_line.trim_end_matches('\r');
         let trimmed = line.trim_start();
 
+        if let Some((_, body_lines)) = mermaid_fence.as_mut() {
+            if trimmed.starts_with("```") {
+                let (fence_lang, body_lines) = mermaid_fence.take().unwrap();
+                in_fence = false;
+                let mermaid_src = body_lines.join("\n");
+                let max_cols = (total_w as u16).saturating_sub(4).max(1);
+                let max_rows = ctx.map_or(14, |c| c.max_image_rows.max(1));
+                let defer_upload = ctx.is_some_and(|c| c.deferred.is_some());
+                let state = ctx.map_or(super::MermaidRenderState::Unavailable, |c| {
+                    c.app.lookup_or_enqueue_mermaid(
+                        &mermaid_src,
+                        max_cols,
+                        max_rows,
+                        !defer_upload,
+                    )
+                });
+                match state {
+                    super::MermaidRenderState::Ready {
+                        width,
+                        height,
+                        rows,
+                        placement,
+                    } => {
+                        let diagram_start = out.len();
+                        let caption = truncate_ellipsis(
+                            &format!("  ▪ Mermaid diagram ({width}×{height})"),
+                            total_w,
+                        );
+                        out.push(Line::from(Span::styled(
+                            caption,
+                            Style::default().fg(t.text_dim),
+                        )));
+                        let row_start = out.len();
+                        if let Some(deferred) = ctx.and_then(|c| c.deferred) {
+                            let placeholder_rows = usize::from(rows.max(1));
+                            for _ in 0..placeholder_rows {
+                                out.push(Line::default());
+                            }
+                            deferred.borrow_mut().push(DeferredMarkdownGraphic {
+                                row_start,
+                                max_cols,
+                                max_rows,
+                                placeholder_rows,
+                                kind: DeferredGraphicKind::MermaidFence {
+                                    source: mermaid_src,
+                                },
+                                uploaded_slot: None,
+                            });
+                        } else if let Some(placement) = placement {
+                            for pl in placement.placeholder_lines() {
+                                let mut spans = Vec::with_capacity(pl.spans.len() + 1);
+                                spans.push(Span::raw("  "));
+                                spans.extend(pl.spans);
+                                out.push(Line::from(spans));
+                            }
+                        }
+                        let diagram_end = out.len();
+                        // Map the opening fence to the caption row, the first diagram source line
+                        // to the placeholder block, and remaining lines to diagram_end so pressing
+                        // `c` anywhere on the diagram anchors to the diagram's source lines.
+                        begin_line(diagram_start);
+                        for (idx, _) in body_lines.iter().enumerate() {
+                            begin_line(if idx == 0 { row_start } else { diagram_end });
+                        }
+                        begin_line(diagram_end);
+                    }
+                    super::MermaidRenderState::Pending => {
+                        emit_fenced_code_block(
+                            &fence_lang,
+                            &body_lines,
+                            true,
+                            &mut out,
+                            &mut begin_line,
+                        );
+                        out.push(Line::from(Span::styled(
+                            "  ▪ Rendering Mermaid diagram…",
+                            Style::default().fg(t.text_muted),
+                        )));
+                    }
+                    super::MermaidRenderState::Unavailable => {
+                        emit_fenced_code_block(
+                            &fence_lang,
+                            &body_lines,
+                            true,
+                            &mut out,
+                            &mut begin_line,
+                        );
+                    }
+                }
+            } else {
+                body_lines.push(line.to_string());
+            }
+            continue;
+        }
+
         if let Some(after_fence) = trimmed.strip_prefix("```") {
             if !in_fence {
-                in_fence = true;
                 let fence_lang = after_fence.trim();
+                if fence_lang.eq_ignore_ascii_case("mermaid")
+                    && ctx.is_some_and(|c| {
+                        c.allow_mermaid_fences
+                            && c.allow_kitty_graphics
+                            && c.app.kitty.is_supported()
+                            && !t.uses_no_color()
+                            && crate::kitty::svg_preview_compiled()
+                    })
+                {
+                    in_fence = true;
+                    mermaid_fence = Some((fence_lang.to_string(), Vec::new()));
+                    continue;
+                }
+                begin_line(out.len());
+                in_fence = true;
                 fence_path = crate::languages::fence_path(fence_lang);
                 if fence_lang.eq_ignore_ascii_case("svg")
                     && ctx.is_some_and(|c| {
@@ -1160,6 +1306,7 @@ pub(super) fn markdown_rows_with_context<'a>(
                     Style::default().fg(t.text_muted),
                 )));
             } else {
+                begin_line(out.len());
                 in_fence = false;
                 out.push(Line::from(Span::styled(
                     "  └",
@@ -1225,6 +1372,8 @@ pub(super) fn markdown_rows_with_context<'a>(
             }
             continue;
         }
+
+        begin_line(out.len());
 
         if in_fence {
             if let Some(buf) = &mut svg_fence_buf {
@@ -1350,7 +1499,9 @@ pub(super) fn markdown_rows_with_context<'a>(
         ));
     }
 
-    if in_fence {
+    if let Some((fence_lang, body_lines)) = mermaid_fence.take() {
+        emit_fenced_code_block(&fence_lang, &body_lines, false, &mut out, &mut begin_line);
+    } else if in_fence {
         out.push(Line::from(Span::styled(
             "  └",
             Style::default().fg(t.text_muted),
@@ -1376,6 +1527,7 @@ fn build_expanded_brief_lines(
         max_image_rows: 8,
         allow_kitty_graphics: app.kitty.is_supported(),
         allow_svg_fences: true,
+        allow_mermaid_fences: true,
         deferred: None,
     };
     let mut lines = markdown_rows_with_context(
@@ -2331,7 +2483,16 @@ fn build_binary_image_card(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut pills: Vec<ImageModePill> = Vec::new();
 
-    let badge = format!(" {} · {}", meta.format.label(), binary_image_status_label(meta));
+    let badge = if app.image_viewport.is_zoomed() {
+        format!(
+            " {} · {} · {}%",
+            meta.format.label(),
+            binary_image_status_label(meta),
+            app.image_viewport.zoom_percent()
+        )
+    } else {
+        format!(" {} · {}", meta.format.label(), binary_image_status_label(meta))
+    };
     let badge_w = badge.width();
     let mut header_spans = vec![Span::styled(
         badge,
@@ -2583,7 +2744,7 @@ fn build_binary_image_card(
     let can_open_rex = app.can_open_rex_viewer();
     let can_mark_reviewed = !meta.transient && !app.diffs.is_empty();
     if rendered_visual {
-        let mut parts: Vec<&'static str> = Vec::with_capacity(5);
+        let mut parts: Vec<&'static str> = Vec::with_capacity(7);
         if meta.format == crate::kitty::ImageFormat::Svg {
             parts.push("m/Esc XML diff");
             if meta.has_both() {
@@ -2591,6 +2752,13 @@ fn build_binary_image_card(
             }
         } else if meta.has_both() {
             parts.push("m cycle view");
+        }
+        if app.image_viewport.is_zoomed() {
+            parts.push("+/- zoom");
+            parts.push("Alt+←→↑↓ pan");
+            parts.push("0 reset");
+        } else {
+            parts.push("+/- zoom");
         }
         if can_open_rex {
             parts.push("o Rex viewer");
@@ -4867,14 +5035,24 @@ pub(super) fn compute_scroll(selected: usize, total: usize, visible: usize) -> u
     (selected - visible / 2).min(total.saturating_sub(visible))
 }
 
-/// `compute_scroll` for lists with one-line rows that remember where they were scrolled to.
-pub(super) fn keep_visible(top: &Cell<usize>, selected: usize, total: usize, visible: usize) -> usize {
+/// `compute_scroll` for lists with one-line rows that remember where they were scrolled to,
+/// keeping up to `scrolloff` context rows above and below `selected` (clamped to `visible / 2`).
+pub(super) fn keep_visible(
+    top: &Cell<usize>,
+    selected: usize,
+    total: usize,
+    visible: usize,
+    scrolloff: usize,
+) -> usize {
     let start = if total <= visible {
         0
     } else {
-        top.get()
-            .clamp((selected + 1).saturating_sub(visible), selected)
-            .min(total - visible)
+        let off = scrolloff.min(visible / 2);
+        let min_top = (selected + 1 + off).saturating_sub(visible);
+        let max_top = selected.saturating_sub(off);
+        let lo = min_top.min(max_top);
+        let hi = min_top.max(max_top);
+        top.get().clamp(lo, hi).min(total - visible)
     };
     top.set(start);
     start
@@ -6974,6 +7152,9 @@ mod tests {
         let threads = app.state.threads.clone();
         for c in ('a'..='z').chain('A'..='Z').filter(|c| !"cdfgjkoptu".contains(c.to_ascii_lowercase())) {
             for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                if modifiers == KeyModifiers::ALT && c.eq_ignore_ascii_case(&'b') {
+                    continue;
+                }
                 app.handle_key(KeyEvent::new(KeyCode::Char(c), modifiers));
                 assert!(app.overlay == Overlay::None && app.composer.is_none(), "{c:?}");
             }
@@ -12981,5 +13162,246 @@ diff --git a/src/demo.rs b/src/demo.rs
                 "expected first visible hunk after scrolling past hunk 1 to display its symbol name:\n{scrolled}"
             );
         }
+    }
+
+    #[test]
+    fn image_pan_zoom_and_resize_invalidation_work_in_tui() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("assets/logo.png"), stub_png_header(160, 160, 4096)).unwrap();
+        git_commit_all(root, "initial");
+        fs::write(root.join("assets/logo.png"), stub_png_header(160, 160, 8192)).unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 130, &LaunchOptions::default());
+        app.focus = Focus::Main;
+        app.kitty = crate::kitty::KittySession::new(
+            true,
+            crate::kitty::CellPixelSize::new(8, 16).unwrap(),
+        );
+
+        let initial = render_to_string(&app, 130, 32);
+        assert!(!initial.contains("200%"), "{initial}");
+        let _ = app.kitty.take_pending_writes();
+
+        // Zoom in to 200% (+, =, +): 100 -> 125 -> 150 -> 200.
+        app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+        assert_eq!(app.image_viewport.zoom_percent(), 200);
+
+        let zoomed = render_to_string(&app, 130, 32);
+        assert!(zoomed.contains("200%"), "expected zoom badge in image header:\n{zoomed}");
+        assert!(zoomed.lines().last().unwrap_or("").contains("0 reset"), "{zoomed}");
+        #[cfg(feature = "kitty-images")]
+        {
+            let wire = app.kitty.take_pending_writes();
+            assert!(wire.len() < 4096, "zoom should emit <4 KiB crop update, got {}", wire.len());
+            let wire_str = String::from_utf8(wire).unwrap();
+            assert!(wire_str.contains("a=p,U=1,"), "{wire_str}");
+            assert!(!wire_str.contains("a=T"), "{wire_str}");
+        }
+
+        // Pan with Alt+b / Alt+f / Alt+Up / Alt+Down.
+        let before_pan_x = app.image_viewport.pan_x;
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert!(app.image_viewport.pan_x < before_pan_x);
+        let after_left = app.image_viewport.pan_x;
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert!(app.image_viewport.pan_x > after_left);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert!(app.image_viewport.pan_y < 0.5);
+
+        // Resize invalidates Kitty uploads without emitting stale deletes.
+        let gen_before = app.kitty.generation();
+        app.on_resize(120);
+        assert_eq!(app.kitty.generation(), gen_before + 1);
+        assert!(!app.kitty.has_pending_writes());
+
+        // Reset with `0`.
+        app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+        assert!(!app.image_viewport.is_zoomed());
+        let reset = render_to_string(&app, 120, 32);
+        assert!(!reset.contains("200%"), "{reset}");
+    }
+
+    #[test]
+    fn inline_mermaid_renders_async_in_markdown_and_brief_anchors_comments_and_falls_back() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_isolated_git_repo(root);
+        let md = "# Flow\n\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n\nTrailing note.\n";
+        fs::write(root.join("ARCH.md"), md).unwrap();
+        git_commit_all(root, "initial");
+        let md2 = "# Flow\n\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n\nTrailing note.\n";
+        fs::write(root.join("ARCH.md"), md2).unwrap();
+
+        let repo = vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(root.join(".state"));
+        let mut state = Store::fresh(root.to_str().unwrap(), repo.vcs, DiffScope::Uncommitted, None);
+        state.brief = Some(ReviewBrief {
+            summary: "Brief diagram:\n\n```mermaid\nflowchart LR\n  X --> Y\n```".into(),
+            steps: Vec::new(),
+            annotations: Vec::new(),
+            risks: Vec::new(),
+            checks_run: Vec::new(),
+            updated_at: 1,
+        });
+        let diffs = vcs::load_diffs(&repo, state.scope, None, None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 120, &LaunchOptions::default());
+        app.focus = Focus::Main;
+        app.kitty = crate::kitty::KittySession::new(
+            true,
+            crate::kitty::CellPixelSize::new(8, 16).unwrap(),
+        );
+        app.mermaid_command = Some(vec![
+            "sh".into(),
+            "-c".into(),
+            r#"cat >/dev/null; printf '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="80"><rect width="160" height="80" fill="var(--pele-surface,#eee)"/></svg>'"#.into(),
+        ]);
+        app.enable_async_graphics();
+
+        // Open Markdown preview (`m`).
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.preview.is_some());
+
+        let frame1 = render_to_string(&app, 120, 32);
+        #[cfg(feature = "svg-preview")]
+        {
+            assert!(
+                frame1.contains("Rendering Mermaid diagram…"),
+                "expected non-blocking loading indicator on first frame:\n{frame1}"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !app.poll_graphics() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+
+            let frame2 = render_to_string(&app, 120, 32);
+            assert!(
+                frame2.contains("Mermaid diagram (160×80)"),
+                "expected rendered Mermaid diagram after poll_graphics:\n{frame2}"
+            );
+            assert!(
+                frame2.contains(crate::kitty::PLACEHOLDER_CHAR),
+                "expected Kitty virtual placeholder cells:\n{frame2}"
+            );
+
+            // Move cursor onto the rendered diagram and press `c`: comment anchors to the
+            // diagram's source lines (line 3..=6 of ARCH.md).
+            app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+            let comp = app.composer.as_ref().expect("composer opened from diagram");
+            if let ComposerMode::NewThread { anchor, .. } = &comp.mode {
+                assert_eq!(anchor.file, "ARCH.md");
+                assert!(
+                    (3..=6).contains(&anchor.start_line),
+                    "expected comment anchored to mermaid source lines 3..=6, got {}",
+                    anchor.start_line
+                );
+            } else {
+                panic!("expected NewThread composer");
+            }
+            app.composer = None;
+
+            // NO_COLOR falls back to the fenced mermaid code block (preview stays open).
+            app.theme = Theme::no_color();
+            if app.preview.is_none() {
+                app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+            }
+            let no_color_frame = render_to_string(&app, 120, 32);
+            assert!(no_color_frame.contains("┌ mermaid"), "{no_color_frame}");
+            assert!(!no_color_frame.contains("Mermaid diagram ("), "{no_color_frame}");
+            app.theme = Theme::ansi_fallback();
+            app.close_markdown_preview();
+
+            // Expanded Brief also renders inline Mermaid diagrams asynchronously.
+            app.brief_expanded = true;
+            let brief1 = render_to_string(&app, 120, 32);
+            assert!(brief1.contains("Rendering Mermaid diagram…"), "{brief1}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !app.poll_graphics() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let brief2 = render_to_string(&app, 120, 32);
+            assert!(brief2.contains("Mermaid diagram (160×80)"), "{brief2}");
+        }
+        #[cfg(not(feature = "svg-preview"))]
+        {
+            assert!(frame1.contains("┌ mermaid"), "{frame1}");
+            assert!(!frame1.contains("Rendering Mermaid diagram…"), "{frame1}");
+        }
+    }
+
+    #[test]
+    fn config_rebinds_keys_updates_footer_and_help_translates_layout_and_applies_scrolloff() {
+        let (_tmp, mut app) = sample_app_with_source_file(120);
+        let cfg = crate::config::Config::parse_toml(
+            r#"
+[diff]
+scrolloff = 4
+
+[keys]
+comment = "ctrl+k"
+toggle_wrap = []
+
+[keys.layout]
+"йцукенгшщзхъфывапролджэячсмитьбю" = "qwertyuiop[]asdfghjkl;'zxcvbnm,."
+"#,
+        )
+        .unwrap();
+        app.apply_config(cfg).unwrap();
+        app.focus = Focus::Main;
+        app.view_mode = ViewMode::FullFileDiff;
+        app.diff_cursor = app
+            .diff_rows()
+            .iter()
+            .position(|r| matches!(r, DiffRow::Line { .. }))
+            .expect("diff line row");
+
+        // Footer shows rebound `Ctrl+K comment` and omits unbound `toggle_wrap`.
+        let screen = render_to_string(&app, 120, 28);
+        let footer = screen.lines().last().unwrap_or("");
+        assert!(footer.contains("Ctrl+K comment"), "expected rebound comment key in footer:\n{footer}");
+        assert!(!footer.contains("w unwrap"), "unbound toggle_wrap should not appear in footer:\n{footer}");
+
+        // Help reflects rebound `Ctrl+K` and unbound `—`.
+        app.overlay = Overlay::Help {
+            all: true,
+            scroll: 0,
+            filter: None,
+        };
+        let help = render_to_string(&app, 120, 40);
+        assert!(help.contains("Ctrl+K"), "expected rebound key in Help:\n{help}");
+        app.overlay = Overlay::None;
+
+        // Rebound Ctrl+K opens composer, and typing Cyrillic inside composer preserves raw Cyrillic!
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(app.composer.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('п'), KeyModifiers::NONE));
+        assert_eq!(app.composer.as_ref().unwrap().body, "п");
+        app.composer = None;
+
+        // Outside text inputs, Cyrillic `й` translates to `q` and quits.
+        assert!(!app.should_quit);
+        app.handle_key(KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE));
+        assert!(app.should_quit);
+
+        // `keep_visible` keeps scrolloff rows clamped to visible / 2.
+        let top = Cell::new(0);
+        assert_eq!(keep_visible(&top, 8, 40, 10, 4), 3);
+        // Excessive scrolloff clamps safely to visible / 2 = 5 without panicking.
+        let top2 = Cell::new(0);
+        let s = keep_visible(&top2, 20, 40, 10, 99);
+        assert!((15..=16).contains(&s), "expected centered scrolloff, got {s}");
     }
 }

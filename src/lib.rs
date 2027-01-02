@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod config;
 pub mod editor;
 pub mod forge;
 pub mod highlight;
@@ -6,6 +7,7 @@ pub mod install;
 pub mod kitty;
 mod languages;
 pub mod lsp;
+pub mod mermaid;
 pub mod model;
 pub mod protocol;
 pub mod rex;

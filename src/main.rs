@@ -102,6 +102,24 @@ enum Commands {
     /// Run the Rex 1.1 external block plugin host over REX_PLUGIN_PIPES
     #[command(name = "rex-block")]
     RexBlock(RexBlockArgs),
+    /// Inspect and validate user config.toml
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommands {
+    /// Print the resolved config.toml path
+    Path,
+    /// Print a commented [keys] reference table for config.toml
+    Keys,
+    /// Load and validate config.toml
+    Check {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1452,6 +1470,38 @@ fn cmd_skill(cmd: SkillCommands) -> Result<()> {
     }
 }
 
+fn cmd_config(cmd: ConfigCommands) -> Result<()> {
+    match cmd {
+        ConfigCommands::Path => {
+            let path = rex_scope::config::config_path()?;
+            write_stdout_line(&path.display().to_string())?;
+            Ok(())
+        }
+        ConfigCommands::Keys => {
+            write_stdout(&rex_scope::config::render_keys_template())?;
+            Ok(())
+        }
+        ConfigCommands::Check { path } => {
+            let resolved = match path {
+                Some(p) => p,
+                None => rex_scope::config::config_path()?,
+            };
+            let existed = resolved.exists();
+            let cfg = rex_scope::config::Config::load_from(&resolved)?;
+            cfg.validate()?;
+            if existed {
+                write_stdout_line(&format!("Config OK: {}", resolved.display()))?;
+            } else {
+                write_stdout_line(&format!(
+                    "Config OK (using defaults; {} does not exist yet)",
+                    resolved.display()
+                ))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -1473,6 +1523,7 @@ fn run() -> Result<()> {
         Some(Commands::Uninstall) => cmd_uninstall(),
         Some(Commands::Skill { command }) => cmd_skill(command),
         Some(Commands::RexBlock(args)) => rex_scope::rex_block::run_plugin_host(args.no_resume),
+        Some(Commands::Config { command }) => cmd_config(command),
     }
 }
 
@@ -1668,6 +1719,26 @@ mod tests {
         assert!(matches!(
             rex_block.command,
             Some(Commands::RexBlock(ref rb)) if rb.no_resume
+        ));
+
+        let cfg_path = Cli::try_parse_from(["rex-scope", "config", "path"]).unwrap();
+        assert!(matches!(
+            cfg_path.command,
+            Some(Commands::Config { command: ConfigCommands::Path })
+        ));
+        let cfg_keys = Cli::try_parse_from(["rex-scope", "config", "keys"]).unwrap();
+        assert!(matches!(
+            cfg_keys.command,
+            Some(Commands::Config { command: ConfigCommands::Keys })
+        ));
+        let cfg_check =
+            Cli::try_parse_from(["rex-scope", "config", "check", "--path", "/tmp/c.toml"])
+                .unwrap();
+        assert!(matches!(
+            cfg_check.command,
+            Some(Commands::Config {
+                command: ConfigCommands::Check { path: Some(_) }
+            })
         ));
     }
 

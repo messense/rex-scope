@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthChar;
 #[derive(Default)]
 struct Layout {
     width: u16,
-    kitty_state: (bool, crate::kitty::CellPixelSize, u64),
+    kitty_state: (bool, bool, bool, crate::kitty::CellPixelSize, u64, u64),
     lines: Vec<Line<'static>>,
     deferred_graphics: Vec<render::DeferredMarkdownGraphic>,
     // Each entry is the first visual row for the corresponding source line.
@@ -30,9 +30,9 @@ impl Layout {
             .max(1) as u32
     }
 
-    fn start(&self) -> usize {
+    fn start(&self, scrolloff: usize) -> usize {
         let height = self.body.height as usize;
-        render::keep_visible(&self.top, self.selected, self.lines.len(), height)
+        render::keep_visible(&self.top, self.selected, self.lines.len(), height, scrolloff)
     }
 
     fn shift(&mut self, by: isize) {
@@ -139,8 +139,11 @@ impl Preview {
         layout.body = Rect { height: inline.visible_rows() as u16, ..body };
         let kitty_state = (
             app.kitty.is_supported(),
+            app.theme.uses_no_color(),
+            app.theme.is_light,
             app.kitty.cell_pixel_size(),
             app.kitty.generation(),
+            app.mermaid_generation(),
         );
         if layout.width != body.width || layout.kitty_state != kitty_state || layout.starts.is_empty() {
             let line = if layout.starts.is_empty() {
@@ -158,6 +161,7 @@ impl Preview {
                 max_image_rows: 14,
                 allow_kitty_graphics: app.kitty.is_supported(),
                 allow_svg_fences: true,
+                allow_mermaid_fences: true,
                 deferred: Some(&deferred),
             };
             layout.lines = render::markdown_rows_with_context(
@@ -186,7 +190,7 @@ impl Preview {
             .borders(Borders::TOP)
             .border_style(Style::default().fg(t.border_active));
         frame.render_widget(block, area);
-        let start = layout.start();
+        let start = layout.start(app.config.diff.scrolloff);
         let visible_end = start.saturating_add(inline.visible_rows());
 
         // Stage Kitty placements lazily only for graphics intersecting the visible viewport so
@@ -221,6 +225,9 @@ impl Preview {
                     }
                     render::DeferredGraphicKind::SvgFence { source } => {
                         app.prepare_markdown_svg_fence(source, g.max_cols, g.max_rows)
+                    }
+                    render::DeferredGraphicKind::MermaidFence { source } => {
+                        app.prepare_markdown_mermaid_fence(source, g.max_cols, g.max_rows)
                     }
                 };
                 if let Some(placement) = placement {
@@ -374,6 +381,7 @@ impl App {
     }
 
     pub(super) fn markdown_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let scrolloff = self.config.diff.scrolloff;
         let Some(preview) = &mut self.preview else {
             return false;
         };
@@ -391,7 +399,7 @@ impl App {
             MouseEventKind::ScrollUp => layout.shift(-3),
             MouseEventKind::ScrollDown => layout.shift(3),
             MouseEventKind::Down(MouseButton::Left) => {
-                let i = layout.start() + (mouse.row - layout.body.y) as usize;
+                let i = layout.start(scrolloff) + (mouse.row - layout.body.y) as usize;
                 if i < layout.lines.len() {
                     layout.selected = i;
                     if let Some((_, _, url)) = layout

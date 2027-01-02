@@ -115,6 +115,143 @@ pub(super) enum Command {
     Quit,
 }
 
+impl Command {
+    pub(crate) const fn action_name(self) -> &'static str {
+        match self {
+            Self::MoveDown => "move_down",
+            Self::MoveUp => "move_up",
+            Self::PageDown => "page_down",
+            Self::PageUp => "page_up",
+            Self::HalfPageDown => "half_page_down",
+            Self::HalfPageUp => "half_page_up",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::NextHunk => "next_hunk",
+            Self::PreviousHunk => "previous_hunk",
+            Self::GoToLine => "go_to_line",
+            Self::Activate => "activate",
+            Self::Collapse => "collapse",
+            Self::Expand => "expand",
+            Self::SwitchPane => "switch_pane",
+            Self::Leave => "leave",
+
+            Self::NextFile => "next_file",
+            Self::PreviousFile => "previous_file",
+            Self::AllFiles => "all_files",
+            Self::ToggleRail => "toggle_rail",
+            Self::NarrowRail => "narrow_rail",
+            Self::WidenRail => "widen_rail",
+            Self::ToggleMuted => "toggle_muted",
+            Self::ToggleTests => "toggle_tests",
+            Self::FilterPaths => "filter_paths",
+            Self::ToggleFocusFiles => "toggle_focus_files",
+
+            Self::SymbolTree => "symbol_tree",
+            Self::SymbolDiff => "symbol_diff",
+            Self::FileDiff => "file_diff",
+            Self::OpenInFile => "open_in_file",
+            Self::ToggleUnchangedSymbols => "toggle_unchanged_symbols",
+
+            Self::ToggleLayout => "toggle_layout",
+            Self::FoldFile => "fold_file",
+            Self::ExpandGap => "expand_gap",
+            Self::ToggleContext => "toggle_context",
+            Self::ToggleWrap => "toggle_wrap",
+            Self::ResetLayout => "reset_layout",
+            Self::PanLeft => "pan_left",
+            Self::PanRight => "pan_right",
+            Self::PanReset => "pan_reset",
+            Self::Preview => "preview",
+
+            Self::MarkReviewed => "mark_reviewed",
+            Self::MarkFileReviewed => "mark_file_reviewed",
+            Self::NextUnreviewed => "next_unreviewed",
+            Self::PreviousUnreviewed => "previous_unreviewed",
+            Self::ToggleAutoAdvance => "toggle_auto_advance",
+            Self::ToggleHideReviewed => "toggle_hide_reviewed",
+
+            Self::Comment => "comment",
+            Self::Question => "question",
+            Self::Explain => "explain",
+            Self::CommentFile => "comment_file",
+            Self::ExtendDown => "extend_down",
+            Self::ExtendUp => "extend_up",
+            Self::NextThread => "next_thread",
+            Self::PreviousThread => "previous_thread",
+            Self::Threads => "threads",
+            Self::ToggleThreads => "toggle_threads",
+            Self::Resolve => "resolve",
+            Self::ApplySuggestion => "apply_suggestion",
+            Self::Reopen => "reopen",
+            Self::RecoverDraft => "recover_draft",
+            Self::PreviewBatch => "preview_batch",
+            Self::SendBatch => "send_batch",
+            Self::SubmitBatch => "submit_batch",
+            Self::CopyBatch => "copy_batch",
+
+            Self::ToggleBrief => "toggle_brief",
+            Self::BriefDown => "brief_down",
+            Self::BriefUp => "brief_up",
+            Self::NextStep => "next_step",
+            Self::PreviousStep => "previous_step",
+            Self::ToggleNotes => "toggle_notes",
+            Self::NextNote => "next_note",
+            Self::PreviousNote => "previous_note",
+            Self::AskNote => "ask_note",
+            Self::DismissNote => "dismiss_note",
+
+            Self::QuickOpen => "quick_open",
+            Self::SearchChanges => "search_changes",
+            Self::SearchWorktree => "search_worktree",
+            Self::FindInFile => "find_in_file",
+            Self::NextMatch => "next_match",
+            Self::PreviousMatch => "previous_match",
+            Self::Hover => "hover",
+            Self::Definition => "definition",
+            Self::JumpBack => "jump_back",
+            Self::JumpForward => "jump_forward",
+
+            Self::ScopeMenu => "scope_menu",
+            Self::PickBranch => "pick_branch",
+            Self::PickCommit => "pick_commit",
+            Self::CycleScope => "cycle_scope",
+            Self::Checkouts => "checkouts",
+            Self::PullRequest => "pull_request",
+            Self::Rounds => "rounds",
+
+            Self::PickAgent => "pick_agent",
+            Self::OpenViewer => "open_viewer",
+            Self::OpenEditor => "open_editor",
+            Self::ExternalDiff => "external_diff",
+            Self::Reload => "reload",
+            Self::Help => "help",
+            Self::Quit => "quit",
+        }
+    }
+}
+
+/// Public metadata for one bindable TUI action, derived directly from [`BINDINGS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionSpec {
+    pub name: &'static str,
+    pub group_title: &'static str,
+    pub default_keys: &'static [&'static str],
+    pub label: &'static str,
+}
+
+/// Returns every bindable action in display order from the canonical [`BINDINGS`] table.
+pub fn action_specs() -> Vec<ActionSpec> {
+    BINDINGS
+        .iter()
+        .map(|b| ActionSpec {
+            name: b.command.action_name(),
+            group_title: b.group.title(),
+            default_keys: b.keys,
+            label: b.label,
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Group {
     Move,
@@ -269,8 +406,8 @@ pub(super) const BINDINGS: &[Binding] = {
         bind(Search, NextMatch, &["}"], "Previous or next match"),
         bind(Search, Hover, &["K"], "Documentation and references"),
         bind(Search, Definition, &["gd", "F12"], "Go to definition"),
-        bind(Search, JumpBack, &["gb", "Ctrl+T", "Alt+Left"], "Jump back or forward"),
-        bind(Search, JumpForward, &["gF", "Alt+Right"], "Jump back or forward"),
+        bind(Search, JumpBack, &["gb", "Ctrl+T", "Alt+Left", "Alt+B"], "Jump back or forward"),
+        bind(Search, JumpForward, &["gF", "Alt+Right", "Alt+F"], "Jump back or forward"),
         bind(Scope, ScopeMenu, &["v"], "Choose what to review"),
         bind(Scope, CycleScope, &["Shift+Tab"], "Next scope"),
         bind(Scope, PickBranch, &["B"], "Compare with a branch"),
@@ -348,12 +485,110 @@ pub(super) const OTHER_KEYS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-/// The first key bound to `command`, for hints.
-pub(super) fn key_for(command: Command) -> &'static str {
-    BINDINGS
-        .iter()
-        .find(|b| b.command == command)
-        .map_or("", |b| b.keys[0])
+/// Runtime keymap combining default [`BINDINGS`] with user `[keys]` overrides and
+/// `[keys.layout]` non-Latin character translation.
+#[derive(Debug, Clone)]
+pub struct ResolvedKeymap {
+    bindings: Vec<Vec<String>>,
+    layout: HashMap<char, char>,
+}
+
+impl Default for ResolvedKeymap {
+    fn default() -> Self {
+        Self::default_keymap()
+    }
+}
+
+impl ResolvedKeymap {
+    pub fn default_keymap() -> Self {
+        Self {
+            bindings: BINDINGS
+                .iter()
+                .map(|b| b.keys.iter().map(|&k| k.to_string()).collect())
+                .collect(),
+            layout: HashMap::new(),
+        }
+    }
+
+    pub fn from_config(keys: &crate::config::KeysConfig) -> Result<Self> {
+        let layout = keys.layout_map()?;
+        let mut resolved = Self::default_keymap();
+        resolved.layout = layout;
+
+        let mut overridden_indices = HashSet::new();
+        let mut claimed_chords = HashSet::new();
+
+        for (action, spec) in &keys.overrides {
+            let Some(idx) = BINDINGS
+                .iter()
+                .position(|b| b.command.action_name() == action.as_str())
+            else {
+                anyhow::bail!("unknown key action `{action}`");
+            };
+            let mut normalized = Vec::new();
+            for raw in spec.chords() {
+                let chord = crate::config::parse_and_normalize_chord(raw)?;
+                claimed_chords.insert(chord.clone());
+                if !normalized.contains(&chord) {
+                    normalized.push(chord);
+                }
+            }
+            resolved.bindings[idx] = normalized;
+            overridden_indices.insert(idx);
+        }
+
+        // Remove chords explicitly claimed by user overrides from untouched default bindings so
+        // rebound keys are never shadowed by defaults.
+        for (idx, chords) in resolved.bindings.iter_mut().enumerate() {
+            if !overridden_indices.contains(&idx) {
+                chords.retain(|c| !claimed_chords.contains(c));
+            }
+        }
+
+        Ok(resolved)
+    }
+
+    /// Translates a non-Latin character event through `[keys.layout]` (used outside text inputs).
+    pub fn translate_key(&self, mut key: KeyEvent) -> KeyEvent {
+        if self.layout.is_empty() {
+            return key;
+        }
+        if let KeyCode::Char(ch) = key.code
+            && let Some(&mapped) = self.layout.get(&ch)
+        {
+            key.code = KeyCode::Char(mapped);
+        }
+        key
+    }
+
+    pub(super) fn lookup(&self, key: KeyEvent, after_g: bool) -> Option<Command> {
+        let name = chord(key)?;
+        let find = |needle: &str| {
+            BINDINGS
+                .iter()
+                .zip(&self.bindings)
+                .find(|(_, chords)| chords.iter().any(|c| c == needle))
+                .map(|(b, _)| b.command)
+        };
+        if after_g {
+            return find(&format!("g{name}"));
+        }
+        find(&name).or_else(|| find(name.strip_prefix("Shift+")?))
+    }
+
+    pub(super) fn keys_for(&self, command: Command) -> &[String] {
+        BINDINGS
+            .iter()
+            .position(|b| b.command == command)
+            .map_or(&[], |i| self.bindings[i].as_slice())
+    }
+
+    pub(super) fn primary_key(&self, command: Command) -> &str {
+        self.keys_for(command)
+            .first()
+            .map(String::as_str)
+            .unwrap_or("")
+    }
 }
 
 pub(super) fn has_command_modifier(key: KeyEvent) -> bool {
@@ -399,18 +634,9 @@ fn chord(key: KeyEvent) -> Option<String> {
     Some(name)
 }
 
+#[cfg(test)]
 pub(super) fn lookup(key: KeyEvent, after_g: bool) -> Option<Command> {
-    let name = chord(key)?;
-    let find = |name: &str| {
-        BINDINGS
-            .iter()
-            .find(|b| b.keys.contains(&name))
-            .map(|b| b.command)
-    };
-    if after_g {
-        return find(&format!("g{name}"));
-    }
-    find(&name).or_else(|| find(name.strip_prefix("Shift+")?))
+    ResolvedKeymap::default_keymap().lookup(key, after_g)
 }
 
 impl App {
@@ -758,5 +984,63 @@ mod tests {
         assert_eq!(press(KeyCode::PageDown, KeyModifiers::SHIFT), Some(Command::PageDown));
         assert_eq!(press(KeyCode::Char('d'), KeyModifiers::CONTROL), Some(Command::HalfPageDown));
         assert_eq!(press(KeyCode::Char('x'), KeyModifiers::CONTROL), None);
+        assert_eq!(press(KeyCode::Char('b'), KeyModifiers::ALT), Some(Command::JumpBack));
+        assert_eq!(press(KeyCode::Char('f'), KeyModifiers::ALT), Some(Command::JumpForward));
+    }
+
+    #[test]
+    fn action_names_are_unique_and_resolved_keymap_supports_rebind_unbind_and_layout() {
+        let mut names = HashSet::new();
+        for spec in action_specs() {
+            assert!(names.insert(spec.name), "duplicate action name {}", spec.name);
+        }
+
+        let cfg = crate::config::Config::parse_toml(
+            r#"
+[keys]
+next_file = "j"
+toggle_muted = []
+open_editor = ["alt+e", "ctrl+e"]
+
+[keys.layout]
+"йцукенгшщзхъфывапролджэячсмитьбю" = "qwertyuiop[]asdfghjkl;'zxcvbnm,."
+"#,
+        )
+        .unwrap();
+        let km = ResolvedKeymap::from_config(&cfg.keys).unwrap();
+
+        // Rebinding `j` to `next_file` strips `j` from `move_down` without losing `Down`.
+        assert_eq!(
+            km.lookup(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), false),
+            Some(Command::NextFile)
+        );
+        assert_eq!(
+            km.lookup(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), false),
+            Some(Command::MoveDown)
+        );
+        assert_eq!(km.primary_key(Command::NextFile), "j");
+        assert_eq!(km.primary_key(Command::MoveDown), "Down");
+
+        // Unbinding clears all chords.
+        assert_eq!(km.primary_key(Command::ToggleMuted), "");
+        assert_eq!(
+            km.lookup(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT), false),
+            None
+        );
+
+        // Multi-chord override.
+        assert_eq!(
+            km.lookup(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT), false),
+            Some(Command::OpenEditor)
+        );
+        assert_eq!(
+            km.lookup(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL), false),
+            Some(Command::OpenEditor)
+        );
+
+        // Non-Latin Cyrillic `й` translates to `q` (Quit).
+        let translated = km.translate_key(KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE));
+        assert_eq!(translated.code, KeyCode::Char('q'));
+        assert_eq!(km.lookup(translated, false), Some(Command::Quit));
     }
 }

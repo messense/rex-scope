@@ -4,7 +4,6 @@ use super::{
     App, ClickTarget, DiffLayout, DiffRow, Overlay, SplitRow, TextInput, apply_delta, render,
 };
 use crate::forge::{Check, Forge, GitHub, Location, PullRequest, PullRequestTarget};
-use crate::theme::Theme;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -106,7 +105,8 @@ fn extract_first_http_url(line: &Line<'_>) -> Option<String> {
 }
 
 impl Page {
-    fn layout(&mut self, width: u16, theme: &Theme) {
+    fn layout(&mut self, width: u16, app: &App) {
+        let theme = &app.theme;
         self.links.clear();
         self.urls.clear();
         self.lines.clear();
@@ -120,6 +120,15 @@ impl Page {
             render::wrap_display_text(s, width, width)
                 .into_iter()
                 .map(move |s| Line::styled(s, style))
+        };
+        let md_ctx = render::MarkdownRenderContext {
+            app,
+            base_doc_path: None,
+            max_image_rows: 10,
+            allow_kitty_graphics: app.kitty.is_supported() && !theme.uses_no_color(),
+            allow_svg_fences: true,
+            allow_mermaid_fences: true,
+            deferred: None,
         };
         let lines = &mut self.lines;
         let pr = match &self.data {
@@ -142,7 +151,14 @@ impl Page {
             lines.extend(wrapped(warning, Style::default().fg(theme.changed_fg)));
         }
         lines.push(Line::raw(""));
-        lines.extend(render::render_markdown_block(&pr.body, width, theme, text));
+        lines.extend(render::markdown_rows_with_context(
+            pr.body.lines(),
+            width,
+            theme,
+            text,
+            Some(&md_ctx),
+            |_| {},
+        ));
         lines.push(Line::raw(""));
         lines.push(Line::styled(format!("Checks  {}", pr.checks.len()), label));
         for check in &pr.checks {
@@ -186,11 +202,13 @@ impl Page {
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ));
-            lines.extend(render::render_markdown_block(
-                &comment.body,
+            lines.extend(render::markdown_rows_with_context(
+                comment.body.lines(),
                 width,
                 theme,
                 text,
+                Some(&md_ctx),
+                |_| {},
             ));
             if let Some(loc) = &comment.location {
                 self.links.push((start..lines.len(), loc.clone()));
@@ -242,7 +260,7 @@ impl Panel {
         self.lookup.is_some()
     }
 
-    pub(super) fn resize(&mut self, width: u16, theme: &Theme) {
+    pub(super) fn resize(&mut self, width: u16, app: &App) {
         if width >= 40
             && let Response::Ready(page) = &mut self.response
         {
@@ -250,7 +268,7 @@ impl Panel {
                 .links
                 .iter()
                 .position(|(rows, _)| rows.contains(&page.cursor));
-            page.layout(width, theme);
+            page.layout(width, app);
             if let Some(index) = selected
                 && let Some((rows, _)) = page.links.get(index)
             {
@@ -358,6 +376,12 @@ impl App {
         });
     }
 
+    pub(super) fn resize_pr(&mut self, width: u16) {
+        let mut pr = std::mem::take(&mut self.pr);
+        pr.resize(width, self);
+        self.pr = pr;
+    }
+
     pub(super) fn poll_pr(&mut self) -> bool {
         self.poll_pr_at(Instant::now())
     }
@@ -383,7 +407,7 @@ impl App {
                 urls: Vec::new(),
                 notice: None,
             }));
-            self.pr.resize(self.last_width, &self.theme);
+            self.resize_pr(self.last_width);
             self.pr.schedule_ci_poll(now);
             return true;
         }
@@ -403,18 +427,22 @@ impl App {
                 }
                 Ok(Ok(pr)) => {
                     self.pr.refreshing = None;
-                    let mut changed = false;
+                    let mut saved_cursor = None;
                     if let Response::Ready(page) = &mut self.pr.response
                         && page.data.as_ref().ok() != Some(&pr)
                     {
-                        let saved_cursor = page.cursor;
+                        saved_cursor = Some(page.cursor);
                         page.data = Ok(pr);
-                        if self.last_width >= 40 {
-                            page.layout(self.last_width, &self.theme);
-                        }
-                        page.cursor = saved_cursor.min(page.lines.len().saturating_sub(1));
-                        changed = true;
                     }
+                    let changed = if let Some(cursor) = saved_cursor {
+                        self.resize_pr(self.last_width);
+                        if let Response::Ready(page) = &mut self.pr.response {
+                            page.cursor = cursor.min(page.lines.len().saturating_sub(1));
+                        }
+                        true
+                    } else {
+                        false
+                    };
                     self.pr.schedule_ci_poll(now);
                     return changed;
                 }

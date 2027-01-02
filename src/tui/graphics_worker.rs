@@ -1,5 +1,6 @@
 use super::{BinaryImageCacheKey, CachedPixelDiff, CachedSvgRaster};
 use crate::kitty::{CellPixelSize, PixelDiffSummary, PreparedPng};
+use crate::mermaid::MermaidTheme;
 use std::collections::HashSet;
 use std::sync::mpsc;
 
@@ -19,6 +20,11 @@ pub(super) enum GraphicsJobId {
         hash: [u8; 32],
         cols: u16,
         rows: u16,
+    },
+    MermaidDiagram {
+        content_hash: [u8; 32],
+        theme_hash: u64,
+        target_max_px: (u32, u32),
     },
 }
 
@@ -47,11 +53,20 @@ pub(super) enum GraphicsRequest {
         cell_px: CellPixelSize,
         source_bytes: Vec<u8>,
     },
+    MermaidDiagram {
+        id: GraphicsJobId,
+        content_hash: [u8; 32],
+        theme_hash: u64,
+        target_max_px: (u32, u32),
+        source: String,
+        theme: MermaidTheme,
+        custom_command: Option<Vec<String>>,
+    },
 }
 
 pub(super) struct GraphicsResponse {
     pub(super) id: GraphicsJobId,
-    pub(super) key: BinaryImageCacheKey,
+    pub(super) key: Option<BinaryImageCacheKey>,
     pub(super) payload: GraphicsPayload,
 }
 
@@ -68,6 +83,12 @@ pub(super) enum GraphicsPayload {
         cols: u16,
         rows: u16,
         result: Result<PreparedPng, String>,
+    },
+    MermaidDiagram {
+        content_hash: [u8; 32],
+        theme_hash: u64,
+        target_max_px: (u32, u32),
+        result: Result<(PreparedPng, [u8; 32]), String>,
     },
 }
 
@@ -162,7 +183,7 @@ fn run_request(req: GraphicsRequest) -> GraphicsResponse {
                 .map_err(|e| e.to_string());
             GraphicsResponse {
                 id,
-                key,
+                key: Some(key),
                 payload: GraphicsPayload::SvgRaster {
                     after,
                     cached: CachedSvgRaster {
@@ -209,7 +230,7 @@ fn run_request(req: GraphicsRequest) -> GraphicsResponse {
             };
             GraphicsResponse {
                 id,
-                key,
+                key: Some(key),
                 payload: GraphicsPayload::PixelDiff {
                     cached: CachedPixelDiff {
                         target_max_px,
@@ -231,11 +252,42 @@ fn run_request(req: GraphicsRequest) -> GraphicsResponse {
                 .map_err(|e| e.to_string());
             GraphicsResponse {
                 id,
-                key,
+                key: Some(key),
                 payload: GraphicsPayload::RasterResize {
                     hash,
                     cols,
                     rows,
+                    result,
+                },
+            }
+        }
+        GraphicsRequest::MermaidDiagram {
+            id,
+            content_hash,
+            theme_hash,
+            target_max_px,
+            source,
+            theme,
+            custom_command,
+        } => {
+            let result = crate::mermaid::render_mermaid_to_png(
+                &source,
+                &theme,
+                target_max_px,
+                custom_command.as_deref(),
+            )
+            .map(|p| {
+                let hash = crate::kitty::hash_bytes(&p.png_bytes);
+                (p, hash)
+            })
+            .map_err(|e| e.to_string());
+            GraphicsResponse {
+                id,
+                key: None,
+                payload: GraphicsPayload::MermaidDiagram {
+                    content_hash,
+                    theme_hash,
+                    target_max_px,
                     result,
                 },
             }
