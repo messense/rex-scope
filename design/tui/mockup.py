@@ -113,7 +113,7 @@ def counts(added, deleted, gap=" "):
 # Parts that every screen shares.
 
 
-def header(s, who, state, tab, right, done=None):
+def header(s, who, state, tab, right, done=None, file_index=0):
     wide = s.w >= 96
     icon, name, ink = who
     s.spans(2, 0, (icon + " ", ink), (name, ink, True), (state, "text"))
@@ -134,7 +134,7 @@ def header(s, who, state, tab, right, done=None):
     )
     s.rule(0, 2, s.w)
     files = len(SCENARIO["files"])
-    tabs = ["Symbols", "Symbol diff", "File diff"] if wide else [f"Files 1/{files}", "Symbols", "Diff"]
+    tabs = ["Symbols", "Symbol diff", "File diff"] if wide else [f"Files {file_index + 1}/{files}", "Symbols", "Diff"]
     x = 2
     for name in tabs:
         open_ = name == (tab if wide else tab.replace("File diff", "Diff"))
@@ -157,7 +157,7 @@ def footer(s, hints, more=True):
     s.spans(2, s.h - 1, *keys(shown + ([("?", "more")] if more else [])))
 
 
-def rail(s, icons=False, done=False):
+def rail(s, icons=False, done=False, file_index=0):
     """The file list. Returns the column where the review starts."""
     s.bottom = s.h - 1
     if s.w < 96:
@@ -184,7 +184,7 @@ def rail(s, icons=False, done=False):
         for path in paths:
             y += 1
             f = files[path]
-            opened = path == SCENARIO["files"][0]["path"]
+            opened = path == SCENARIO["files"][file_index]["path"]
             seen = done or f.get("reviewed")
             if opened:
                 s.fill(0, y, line, "unfocused")
@@ -202,20 +202,20 @@ def rail(s, icons=False, done=False):
     return line + 2
 
 
-def brief(s, x):
+def brief(s, x, file_index=0):
     """What the agent says it did, then the open file. Returns the next row."""
     text, steps = SCENARIO["brief"]["summary"], SCENARIO["brief"]["steps"]
     s.spans(x, 4, (AGENT + " ", "agent"), (f"{NAME}’s brief", "agent", True))
-    s.right(s.w - 2, 4, (f"step 1 of {len(steps)}  b open", "dim"))
+    s.right(s.w - 2, 4, (f"step {file_index + 1} of {len(steps)}  b open", "dim"))
     y = 5
     for line in textwrap.wrap(text, s.w - 2 - x - 5):
         s.put(x + 3, y, line)
         y += 1
-    opened = SCENARIO["files"][0]
+    opened = SCENARIO["files"][file_index]
     folder, name = opened["path"].rsplit("/", 1)
     s.spans(x, y + 1, (folder + "/", "dim"), (name, "text", True), ("  ", "text"),
             *counts(opened["added"], opened["deleted"]))
-    s.spans(x, y + 2, ("Start here", "agent", True), ("  " + steps[0]["note"], "dim"))
+    s.spans(x, y + 2, ("Start here", "agent", True), ("  " + steps[file_index]["note"], "dim"))
     return y + 4
 
 
@@ -252,14 +252,17 @@ def code_line(s, x, y, number, line, selected=False):
     return y
 
 
-def hunk_header(s, x, y, hunk):
-    name = hunk_name(hunk)
+def hunk_header(s, x, y, hunk, name=None, show_name=True):
+    label = (hunk_name(hunk) if name is None else name) if show_name else ""
     start = int(re.search(r"\+(\d+)", hunk["header"])[1])
     signs = [(l if isinstance(l, str) else l[0])[0] for l in hunk["lines"]]
     right = counts(signs.count("+"), signs.count("-")) + [(f"  line {start}", "dim")]
     size = sum(cells(r[0]) for r in right)
-    end = s.put(x, y, name, "text", True)
-    s.rule(end + 1, y, s.w - 3 - size)
+    if label:
+        end = s.put(x, y, label, "text", True)
+        s.rule(end + 1, y, s.w - 3 - size)
+    else:
+        s.rule(x, y, s.w - 3 - size)
     s.right(s.w - 2, y, *right)
 
 
@@ -319,12 +322,14 @@ def composer(s, x, y):
 
 def diff(s, x, y, after):
     """The open file. `after` draws what belongs below a line, and returns the next row."""
-    hunks, last = SCENARIO["open"]["hunks"], 0
+    hunks, last, prev_name = SCENARIO["open"]["hunks"], 0, None
     s.bottom = s.h - 2
     for hunk in hunks:
         old, new = map(int, re.findall(r"[-+](\d+),", hunk["header"]))
         s.put(x + GUTTER, y, f"⋯  {new - last - 1} unchanged lines", "dim")
-        hunk_header(s, x, y + 2, hunk)
+        name = hunk_name(hunk)
+        hunk_header(s, x, y + 2, hunk, name=name, show_name=name != prev_name)
+        prev_name = name or None
         y += 3
         for line in hunk["lines"]:
             sign = (line if isinstance(line, str) else line[0])[0]
@@ -364,37 +369,74 @@ def review(s, draft=False):
 
 def symbols(s):
     wide = s.w >= 96
-    header(s, (YOU, "Your turn", "you"), f", {NAME} is linked", "Symbols", [])
-    x = rail(s)
-    y = brief(s, x)
-    for i, symbol in enumerate(SCENARIO["open"]["symbols"]):
-        if i == 0:
+    data = SCENARIO["symbols_open"]
+    file_index = data["file_index"]
+    header(s, (YOU, "Your turn", "you"), f", {NAME} is linked", "Symbols", [], file_index=file_index)
+    x = rail(s, file_index=file_index)
+    y = brief(s, x, file_index=file_index)
+    syms = data["symbols"]
+    selected = data["selected_symbol"]
+    kind_by_depth = {}
+    for sym in syms:
+        d = sym.get("depth", 0)
+        kind_by_depth[d] = max(kind_by_depth.get(d, 0), len(sym["kind"]) + 1)
+    add_w = max((len(f"+{sym['added']}") for sym in syms if sym["added"]), default=0)
+    del_w = max((len(f"−{sym['deleted']}") for sym in syms if sym["deleted"]), default=0)
+    del_slot = del_w + (1 if add_w and del_w else 0)
+    span_w = max(len(f"{sym['start_line']}–{sym['end_line']}") for sym in syms)
+    for i, symbol in enumerate(syms):
+        if i == selected:
             s.fill(x, y, s.w - 2 - x, "selected")
-        place = f"  {symbol['start_line']}–{symbol['end_line']}" if wide else ""
+        span = f"{symbol['start_line']}–{symbol['end_line']}"
+        place = f"  {span:>{span_w}}" if wide else ""
         end = s.w - 2 - len(place)
         s.put(end, y, place, "dim")
-        s.right(end - 4, y, *counts(symbol["added"], 0))
-        s.right(end, y, *counts(0, symbol["deleted"]))
-        room = end - 9 - (x + 8)
+        if del_slot:
+            s.right(end, y, *counts(0, symbol["deleted"]))
+        if add_w:
+            s.right(end - del_slot, y, *counts(symbol["added"], 0))
+        depth = symbol.get("depth", 0)
+        indent = "  " * depth
+        kind_w = kind_by_depth[depth]
+        right_w = 1 + add_w + del_slot + len(place)
+        room = (s.w - 2 - x) - (2 + len(indent) + kind_w + right_w)
         name = symbol["name"]
         rest = symbol["signature"].split(name, 1)[1]
         cut = len(name + rest) > room
-        at = s.spans(x, y, ("· ", "dim"), (symbol["kind"].ljust(6), "text"), (name, "text", True))
-        for piece in re.findall(r"->|&|[^&-]+", rest[: room - len(name) - 1] if cut else rest):
-            at = s.put(at, y, piece, "dim" if piece in ("&", "->") else "text")
+        at = s.spans(x, y, ("· ", "dim"), (indent, "text"), (symbol["kind"].ljust(kind_w), "text"), (name, "text", True))
+        for piece in re.findall(r"->|&|\b(?:mut|self)\b|[A-Za-z_]\w*|[^&\w-]+|.", rest[: room - len(name) - 1] if cut else rest):
+            if piece in ("&", "->"):
+                at = s.put(at, y, piece, "dim")
+            elif piece in ("mut", "self"):
+                at = s.put(at, y, piece, "text", True)
+            else:
+                at = s.put(at, y, piece, "text")
         if cut:
             s.put(at, y, "…", "muted")
         y += 1
-    s.put(x + 2, y, f"{SCENARIO['open']['unchanged_symbols']} unchanged symbols", "dim")
+    s.put(x + 2, y, f"{data['unchanged_symbols']} unchanged symbols", "dim")
     if wide:
-        hunk = SCENARIO["open"]["hunks"][0]
-        hunk_header(s, x, y + 2, hunk)
-        y += 3
-        old, new = map(int, re.findall(r"[-+](\d+),", hunk["header"]))
-        for line in hunk["lines"]:
-            sign = (line if isinstance(line, str) else line[0])[0]
-            y = code_line(s, x, y, old if sign == "-" else new, line)
-            old, new = old + (sign != "+"), new + (sign != "-")
+        sym = syms[selected]
+        label = f"{sym['kind']} {sym['name']}"
+        y += 2
+        s.bottom = s.h - 2
+        prev_name, prev_end = None, None
+        for hunk in data["hunks"]:
+            old, new = map(int, re.findall(r"[-+](\d+),", hunk["header"]))
+            if not (sym["start_line"] <= new <= sym["end_line"]):
+                continue
+            if prev_end is not None and new > prev_end + 1:
+                s.put(x + GUTTER, y, f"⋯  {new - prev_end - 1} unchanged lines", "dim")
+                y += 1
+            hunk_header(s, x, y, hunk, name=label, show_name=label != prev_name)
+            prev_name = label
+            y += 1
+            for line in hunk["lines"]:
+                sign = (line if isinstance(line, str) else line[0])[0]
+                y = code_line(s, x, y, old if sign == "-" else new, line)
+                if sign != "-":
+                    prev_end = new
+                old, new = old + (sign != "+"), new + (sign != "-")
     footer(s, [("Enter", "expand"), ("Space", "reviewed"), ("Z", "fold file"), ("f", "diff"), ("z", "files")])
 
 
@@ -456,7 +498,9 @@ def finish(s):
     x = rail(s, done=True)
     threads = SCENARIO["threads"]
     s.put(x, 4, "That’s everything.", "text", True)
-    s.put(x, 5, "16 changes in 9 files", "dim")
+    rest = [f for f in SCENARIO["files"] if not f.get("muted")][1:]
+    total = len(SCENARIO["open"]["symbols"]) + sum(f.get("changes", 1) for f in rest)
+    s.put(x, 5, f"{total} changes in {len(rest) + 1} files", "dim")
     s.spans(x, 7, (YOU + " ", "you"), ("You".ljust(7), "you", True),
             (f"left {len(threads)} comments, both resolved", "text"))
     s.spans(x, 8, (AGENT + " ", "agent"), (NAME.ljust(7), "agent", True),

@@ -1,19 +1,19 @@
 # text
-  🧑 Your turn, Codex is linked          ━─────  3 of 16
-  Files 1/10   Symbols   Diff              Uncommitted ▾
+  🧑 Your turn, Codex is linked          ━─────  3 of 14
+  Files 2/10   Symbols   Diff              Uncommitted ▾
 ───────────────━━━━━━━────────────────────────────────────
 
-  🤖 Codex’s brief                   step 1 of 2  b open
+  🤖 Codex’s brief                   step 2 of 2  b open
      Delete acts like Backspace. ← and → switch panes
      when there is nothing left to fold.
 
-  src/tui/keymap.rs  +3 −2
-  Start here  New keys for folding and switching panes
+  src/tui/mod.rs  +27 −5
+  Start here  Left and Right move focus
 
-  · const BINDINGS: &[Binding]                    +2  −2
-  · fn    chord(key: KeyEvent) -> Option<Strin…   +1
-    13 unchanged symbols
-
+  · impl App                                      +27 −5
+  ·   fn handle_left(&mut self)                    +8 −2
+  ·   fn handle_right(&mut self)                  +19 −3
+    364 unchanged symbols
 
 
 
@@ -55,13 +55,13 @@ rrrrrrrrrrrrrrrtttttttrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
      tttttt tttt tttt tttttttttt t ttt t tttttt ttttt
      tttt ttttt tt ttttttt tttt tt ttttt
 
-  ddddddddTTTTTTTTT  gg xx
-  AAAAA AAAA  ddd dddd ddd ddddddd ddd ddddddddd ddddd
+  ddddddddTTTTTT  ggg xx
+  AAAAA AAAA  dddd ddd ddddd dddd ddddd
 
-  d ttttt TTTTTTTTt dttttttttt                    gg  xx
-  d tt    TTTTTttttt ttttttttt dd ttttttttttttm   gg
-    dd ddddddddd ddddddd
-
+  d tttt TTT                                      ggg xx
+  d   tt TTTTTTTTTTTtdTTT TTTTt                    gg xx
+  d   tt TTTTTTTTTTTTtdTTT TTTTt                  ggg xx
+    ddd ddddddddd ddddddd
 
 
 
@@ -106,8 +106,8 @@ rrrrrrrrrrrrrrrtttttttrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
 ..........................................................
 ..........................................................
 ..........................................................
-..ssssssssssssssssssssssssssssssssssssssssssssssssssssss..
 ..........................................................
+..ssssssssssssssssssssssssssssssssssssssssssssssssssssss..
 ..........................................................
 ..........................................................
 ..........................................................

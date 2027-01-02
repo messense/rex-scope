@@ -15,7 +15,7 @@
   },
   "files": [
     {"path": "src/tui/keymap.rs", "added": 3, "deleted": 2},
-    {"path": "src/tui/mod.rs", "added": 27, "deleted": 5, "changes": 5},
+    {"path": "src/tui/mod.rs", "added": 27, "deleted": 5, "changes": 3},
     {"path": "src/tui/browse.rs", "added": 12, "deleted": 2, "changes": 2},
     {"path": "src/tui/folds.rs", "added": 5, "deleted": 1, "reviewed": true},
     {"path": "src/tui/render.rs", "added": 59, "deleted": 0, "changes": 2},
@@ -50,6 +50,63 @@
           "     | KeyCode::Backspace",
           "+    | KeyCode::Delete",
           "     | KeyCode::Left"
+        ]
+      }
+    ]
+  },
+  "symbols_open": {
+    "file_index": 1,
+    "line_count": 8800,
+    "unchanged_symbols": 364,
+    "selected_symbol": 1,
+    "symbols": [
+      {"kind": "impl", "name": "App", "signature": "impl App", "start_line": 1454, "end_line": 8751, "depth": 0, "added": 27, "deleted": 5},
+      {"kind": "fn", "name": "handle_left", "signature": "fn handle_left(&mut self)", "start_line": 6600, "end_line": 6674, "depth": 1, "added": 8, "deleted": 2},
+      {"kind": "fn", "name": "handle_right", "signature": "fn handle_right(&mut self)", "start_line": 6676, "end_line": 6727, "depth": 1, "added": 19, "deleted": 3}
+    ],
+    "hunks": [
+      {
+        "header": "@@ -6639,7 +6639,9 @@ impl App {",
+        "lines": [
+          "         }",
+          "     }",
+          "     Focus::Main if self.view_mode != ViewMode::SymbolTree => {",
+          ["-        self.fold_at_cursor(Fold::Collapse);", ";"],
+          ["+        if !self.fold_at_cursor(Fold::Collapse) && self.is_rail_visible(self.last_width) {", "if !", " && self.is_rail_visible(self.last_width) {"],
+          "+            self.focus = Focus::FileRail;",
+          "+        }",
+          "     }",
+          "     Focus::Main => {",
+          "         let rows = self.symbol_tree_rows();"
+        ]
+      },
+      {
+        "header": "@@ -6661,7 +6663,11 @@ impl App {",
+        "lines": [
+          "                 let idx = *sym_idx;",
+          "                 self.collapse_symbol_and_focus_header(idx);",
+          "             }",
+          ["-            _ => {}", "}"],
+          "+            _ => {",
+          "+                if self.is_rail_visible(self.last_width) {",
+          "+                    self.focus = Focus::FileRail;",
+          "+                }",
+          "+            }",
+          "         }",
+          "     }",
+          " }"
+        ]
+      },
+      {
+        "header": "@@ -6672,11 +6678,24 @@ impl App {",
+        "lines": [
+          "     Focus::FileRail => {",
+          "         let entries = self.rail_entries();",
+          "         match entries.get(self.rail_index).cloned() {",
+          "-            Some(RailEntry::Folder { key, .. }) => {",
+          "+            Some(RailEntry::Folder { key, collapsed: true, .. }) => {",
+          "                 self.toggle_folder_collapsed(&key);",
+          "             }"
         ]
       }
     ]

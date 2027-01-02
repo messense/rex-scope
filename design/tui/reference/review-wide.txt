@@ -1,5 +1,5 @@
 # text
-  🤖 Codex replied, 2 to check                                                       round 2   ━━──────────  3 of 16
+  🤖 Codex replied, 2 to check                                                       round 2   ━━━─────────  3 of 14
   Symbols   Symbol diff   File diff                                              2 threads   unified   Uncommitted ▾
 ──────────────────────────━━━━┯━━━━───────────────────────────────────────────────────────────────────────────────────
                               │
@@ -35,7 +35,7 @@
                               │
   c comment   n next reply   ( / ) hunk   Esc symbols   [ / ] file   ? more
 # ink
-  aa AAAAA AAAAAAAt t tt ttttt                                                       ddddd d   ggrrrrrrrrrr  t tt tt
+  aa AAAAA AAAAAAAt t tt ttttt                                                       ddddd d   gggrrrrrrrrr  t tt tt
   ddddddd   dddddd dddd   TTTT TTTT                                              d ddddddd   ddddddd   ttttttttttt t
 rrrrrrrrrrrrrrrrrrrrrrrrrrtttttttttrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
                               r

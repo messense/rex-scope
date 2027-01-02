@@ -1,10 +1,10 @@
 # text
-  ✓ All reviewed                                                                    round 2   ━━━━━━━━━━━━  16 of 16
+  ✓ All reviewed                                                                    round 2   ━━━━━━━━━━━━  14 of 14
   Symbols   Symbol diff   File diff                                                          unified   Uncommitted ▾
 ──────────────────────────━┯━━━━━━━───────────────────────────────────────────────────────────────────────────────────
                            │
   Start here               │ That’s everything.
-  ✓ tui/keymap.rs   +3  −2 │ 16 changes in 9 files
+  ✓ tui/keymap.rs   +3  −2 │ 14 changes in 9 files
   ✓ tui/mod.rs     +27  −5 │
                            │ 🧑 You    left 2 comments, both resolved
   Then                     │ 🤖 Codex  replied 2 times in 2 rounds

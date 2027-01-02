@@ -700,11 +700,6 @@ impl SymbolNode {
     pub fn is_removed(&self) -> bool {
         self.change == SymbolChange::Removed
     }
-
-    /// The side of a diff line that this symbol's range counts in.
-    pub fn line_of(&self, old: Option<u32>, new: Option<u32>) -> Option<u32> {
-        if self.is_removed() { old } else { new.or(old) }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

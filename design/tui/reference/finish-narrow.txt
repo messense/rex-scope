@@ -1,10 +1,10 @@
 # text
-  ✓ All reviewed                        ━━━━━━  16 of 16
+  ✓ All reviewed                        ━━━━━━  14 of 14
   Files 1/10   Symbols   Diff    unified   Uncommitted ▾
 ─────────────────────────━━━━─────────────────────────────
 
   That’s everything.
-  16 changes in 9 files
+  14 changes in 9 files
 
   🧑 You    left 2 comments, both resolved
   🤖 Codex  replied 2 times in 2 rounds

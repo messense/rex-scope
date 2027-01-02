@@ -131,6 +131,25 @@ fn counts(t: &Theme, added: usize, deleted: usize, width: usize) -> [Span<'stati
     })
 }
 
+fn count_width(count: usize) -> usize {
+    if count > 0 { decimal_digits(count) + 1 } else { 0 }
+}
+
+/// `+added` and `−deleted`, each right-aligned to its own column with one space between them.
+fn counts_aligned(t: &Theme, added: usize, deleted: usize, add_w: usize, del_w: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::with_capacity(2);
+    if add_w > 0 {
+        let text = if added > 0 { format!("+{added}") } else { String::new() };
+        out.push(Span::styled(format!("{text:>add_w$}"), Style::default().fg(t.added_fg)));
+    }
+    if del_w > 0 {
+        let slot = del_w + usize::from(add_w > 0);
+        let text = if deleted > 0 { format!("−{deleted}") } else { String::new() };
+        out.push(Span::styled(format!("{text:>slot$}"), Style::default().fg(t.deleted_fg)));
+    }
+    out
+}
+
 pub(super) fn counts_width(added: usize, deleted: usize) -> usize {
     (decimal_digits(added.max(deleted)) + 1).max(4)
 }
@@ -1888,12 +1907,16 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
     let scroll = notes.scroll(app, 0, cursor, &mut row_heights, scroll_budget);
 
     // Columns line up across the symbols on screen.
-    let (mut kind_w, mut count_w, mut span_w) = (6, 4, 0);
+    let mut kind_w_by_depth: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
+    let (mut add_w, mut del_w, mut span_w) = (0, 0, 0);
     for row in rows.iter().skip(scroll).take(visible_height) {
         if let SymbolTreeRow::SymbolHeader { sym_idx, .. } = row {
             let sym = &file.symbols[*sym_idx];
-            kind_w = kind_w.max(sym.kind.width() + 1);
-            count_w = count_w.max(counts_width(sym.added, sym.deleted));
+            let entry = kind_w_by_depth.entry(sym.depth).or_insert(0);
+            *entry = (*entry).max(sym.kind.width() + 1);
+            add_w = add_w.max(count_width(sym.added));
+            del_w = del_w.max(count_width(sym.deleted));
             span_w = span_w.max(line_span(sym).width());
         }
     }
@@ -1931,12 +1954,17 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 let skim = app
                     .symbol_salience(&file.path, &sym.id)
                     .is_some_and(|(p, _)| p == ReviewSalience::Low);
+                let indent = "  ".repeat(sym.depth);
+                let kind_w = kind_w_by_depth
+                    .get(&sym.depth)
+                    .copied()
+                    .unwrap_or_else(|| sym.kind.width() + 1);
                 {
                     let (row_idx, sym_idx) = (row_idx, *sym_idx);
                     let mut map = app.hit_map.borrow_mut();
                     map.push(row_rect, ClickTarget::SymbolSelectHeader { row_idx, sym_idx });
                     map.push(
-                        Rect::new(row_rect.x + 2, row_y, kind_w as u16, 1),
+                        Rect::new(row_rect.x + 2, row_y, (indent.len() + kind_w) as u16, 1),
                         ClickTarget::SymbolToggleExpand { row_idx, sym_idx },
                     );
                     map.push(
@@ -1957,7 +1985,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 if let Some(icon) = thread_icon(app.threads_for_symbol(file, sym).into_iter()) {
                     right.extend([icon, Span::raw(" ")]);
                 }
-                right.extend(counts(t, sym.added, sym.deleted, count_w));
+                right.extend(counts_aligned(t, sym.added, sym.deleted, add_w, del_w));
                 if total_w >= 72 {
                     right.push(Span::styled(format!("  {:>span_w$}", line_span(sym)), dim));
                 }
@@ -1968,8 +1996,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 } else {
                     review_mark(t, reviewed, sym.change.code())
                 };
-                let indent = "  ".repeat(sym.depth);
-                let used = 2 + kind_w + indent.len() + right_w;
+                let used = 2 + indent.len() + kind_w + right_w;
                 let signature = truncate_ellipsis(
                     &clean_symbol_signature(&sym.kind, &sym.name, &sym.signature),
                     total_w.saturating_sub(used).max(8),
@@ -1978,11 +2005,11 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 let mut spans = vec![
                     mark,
                     Span::raw(" "),
+                    Span::raw(indent),
                     Span::styled(
                         format!("{:<kind_w$}", sym.kind),
                         if sym.kind == LOOSE_KIND || skim { dim } else { t.token_style(TokenKind::Keyword).remove_modifier(Modifier::BOLD) },
                     ),
-                    Span::raw(indent),
                 ];
                 spans.extend(render_symbol_signature_spans(
                     t,
@@ -2814,6 +2841,7 @@ fn hunk_header(
     text: &str,
     target: Option<(Rect, usize)>,
     width: usize,
+    last_name: &mut Option<String>,
 ) -> Line<'static> {
     let t = &app.theme;
     let dim = Style::default().fg(t.text_dim);
@@ -2828,7 +2856,12 @@ fn hunk_header(
     let mut right = vec![Span::raw(" ")];
     let mut name = String::new();
     if let Some(hunk) = app.active_file().and_then(|f| f.hunks.get(hunk_idx)) {
-        name = hunk_name(app, hunk, text);
+        let resolved = hunk_name(app, hunk, text);
+        let repeat = !resolved.is_empty() && last_name.as_deref() == Some(resolved.as_str());
+        *last_name = (!resolved.is_empty()).then_some(resolved.clone());
+        if !repeat {
+            name = resolved;
+        }
         let (_, added, deleted) = hunk.change();
         for count in counts(t, added, deleted, 0) {
             if !count.content.is_empty() {
@@ -2913,6 +2946,7 @@ fn draw_diff_row_slice(
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
     let mut range_bar_rendered = app.composer.is_some();
+    let mut last_hunk_name: Option<String> = None;
 
     for (idx, row) in rows.iter().enumerate().skip(scroll) {
         let row_idx = first + idx;
@@ -2944,7 +2978,14 @@ fn draw_diff_row_slice(
 
         match row {
             DiffRow::HunkHeader { hunk_idx, text } => {
-                let line = hunk_header(app, *hunk_idx, text, record_hits.then_some((row_rect, row_idx)), total_w);
+                let line = hunk_header(
+                    app,
+                    *hunk_idx,
+                    text,
+                    record_hits.then_some((row_rect, row_idx)),
+                    total_w,
+                    &mut last_hunk_name,
+                );
                 items.push(
                     ListItem::new(line).style(list_selection_style(t, selected, focused)),
                 );
@@ -3119,6 +3160,7 @@ fn draw_split_diff_rows(
     let mut items: Vec<ListItem<'_>> = Vec::with_capacity(visible_height.min(rows.len() + 1));
     let mut screen_row: usize = 0;
     let mut range_bar_rendered = app.composer.is_some();
+    let mut last_hunk_name: Option<String> = None;
 
     for (idx, row) in rows.iter().enumerate().skip(scroll) {
         let row_idx = first + idx;
@@ -3151,7 +3193,14 @@ fn draw_split_diff_rows(
         match row {
             SplitRow::Full(inner_row) => match inner_row {
                 DiffRow::HunkHeader { hunk_idx, text } => {
-                    let line = hunk_header(app, *hunk_idx, text, Some((row_rect, row_idx)), total_w);
+                    let line = hunk_header(
+                        app,
+                        *hunk_idx,
+                        text,
+                        Some((row_rect, row_idx)),
+                        total_w,
+                        &mut last_hunk_name,
+                    );
                     items.push(
                         ListItem::new(line).style(list_selection_style(t, selected, focused)),
                     );
@@ -6193,10 +6242,10 @@ mod tests {
             "expected symbol row or preview:\n{screen}"
         );
         assert!(
-            screen.lines().any(|line| line.contains("verify_token") && line.contains("+1  −1")),
+            screen.lines().any(|line| line.contains("verify_token") && line.contains("+1 −1")),
             "expected change counts next to the symbol:\n{screen}"
         );
-        assert!(screen.contains("🤖   +1"), "expected a reply mark:\n{screen}");
+        assert!(screen.contains("🤖 +1"), "expected a reply mark:\n{screen}");
     }
 
     #[test]
@@ -6686,9 +6735,9 @@ mod tests {
         app.view_mode = ViewMode::SymbolTree;
         app.diffs[0].symbols[0].added = 7;
         for (change, marker) in [
-            (SymbolChange::Added, "A fn    b"),
-            (SymbolChange::Changed, "· fn    b"),
-            (SymbolChange::Removed, "D fn    b"),
+            (SymbolChange::Added, "A fn b"),
+            (SymbolChange::Changed, "· fn b"),
+            (SymbolChange::Removed, "D fn b"),
         ] {
             app.diffs[0].symbols[0].change = change;
             let screen = render_to_string(&app, 140, 36);
@@ -12790,5 +12839,121 @@ EOF\n",
         disk.rex.agent_block_id = Some("block:new".into());
         app.reconcile_batch(&disk);
         assert!(!app.linked_agent_gone);
+    }
+
+    #[test]
+    fn symbol_diff_does_not_leak_shifted_next_hunk_and_deduplicates_consecutive_hunk_names() {
+        let (_tmp, mut app) = sample_app(120);
+        app.state.threads.clear();
+        app.state.brief = None;
+        let patch = "\
+diff --git a/src/demo.rs b/src/demo.rs
+--- a/src/demo.rs
++++ b/src/demo.rs
+@@ -6639,5 +6639,7 @@ impl App {
+     }
+-    old_one();
++    new_one();
++    new_two();
++    new_three();
+     tail_one();
+@@ -6661,4 +6663,8 @@ impl App {
+     mid_ctx();
+-    old_two();
++    new_four();
++    new_five();
++    new_six();
++    new_seven();
++    new_eight();
+     end_left();
+@@ -6672,5 +6678,7 @@ impl App {
+     start_right();
+     right_ctx();
+-    leaked_from_right();
++    updated_right_a();
++    updated_right_b();
++    updated_right_c();
+     after_right();
+@@ -6691,4 +6699,6 @@ impl App {
+     late_right();
+-    old_late();
++    new_late_a();
++    new_late_b();
++    new_late_c();
+     done_right();
+";
+        app.diffs = vcs::parse_unified_diff(patch);
+        let make_sym = |id: &str, kind: &str, name: &str, sig: &str, start: u32, end: u32, depth: usize, added: usize, deleted: usize| {
+            crate::model::SymbolNode {
+                id: id.into(),
+                kind: kind.into(),
+                name: name.into(),
+                signature: sig.into(),
+                start_line: start,
+                end_line: end,
+                depth,
+                change: SymbolChange::Changed,
+                added,
+                deleted,
+                span_hash: id.into(),
+            }
+        };
+        app.diffs[0].symbols = vec![
+            make_sym("App", "impl", "App", "impl App", 1454, 8751, 0, 27, 5),
+            make_sym("App::handle_left", "fn", "handle_left", "fn handle_left(&mut self)", 6600, 6674, 1, 8, 2),
+            make_sym("App::handle_right", "fn", "handle_right", "fn handle_right(&mut self)", 6676, 6727, 1, 19, 3),
+        ];
+        app.active_file_idx = 0;
+        app.focus = Focus::Main;
+
+        // Symbol tree: nested `fn` is indented under `impl` and stat counts use a single-space gap.
+        app.view_mode = ViewMode::SymbolTree;
+        app.symbol_index = 1;
+        app.sync_symbol_row_cursor_to_symbol();
+        let tree_screen = render_to_string(&app, 120, 42);
+        assert!(tree_screen.contains("· impl App"), "missing impl row:\n{tree_screen}");
+        assert!(tree_screen.contains("·   fn handle_left(&mut self)"), "expected indented fn:\n{tree_screen}");
+        assert!(tree_screen.contains("·   fn handle_right(&mut self)"), "expected indented fn:\n{tree_screen}");
+        assert!(tree_screen.contains("+27 −5") && tree_screen.contains(" +8 −2") && tree_screen.contains("+19 −3"),
+            "expected tight single-space stat columns:\n{tree_screen}");
+        assert!(!tree_screen.contains("leaked_from_right") && !tree_screen.contains("line 6678"),
+            "adjacent handle_right hunk leaked into handle_left preview:\n{tree_screen}");
+        assert_eq!(
+            tree_screen.matches("fn handle_left ─").count(),
+            1,
+            "second hunk in handle_left should not repeat symbol name:\n{tree_screen}"
+        );
+        assert!(tree_screen.contains("── +5 −1  line 6663"), "expected unnamed rule on second hunk:\n{tree_screen}");
+
+        // SymbolDiff: same guarantee without leaking handle_right.
+        app.view_mode = ViewMode::SymbolDiff;
+        app.diff_cursor = 0;
+        let sym_diff = render_to_string(&app, 120, 36);
+        assert!(!sym_diff.contains("leaked_from_right") && !sym_diff.contains("line 6678"),
+            "adjacent handle_right hunk leaked into handle_left SymbolDiff:\n{sym_diff}");
+        assert_eq!(sym_diff.matches("fn handle_left ─").count(), 1, "{sym_diff}");
+        assert!(sym_diff.contains("── +5 −1  line 6663"), "{sym_diff}");
+
+        // FullFileDiff (unified and split): deduplicates consecutive hunks per symbol,
+        // and re-shows the symbol name once the earlier hunk scrolls out of view.
+        app.view_mode = ViewMode::FullFileDiff;
+        for layout in [DiffLayout::Unified, DiffLayout::Split] {
+            app.diff_layout = layout;
+            app.diff_cursor = 0;
+            let full = render_to_string(&app, 140, 50);
+            assert_eq!(full.matches("fn handle_left ─").count(), 1, "{full}");
+            assert!(full.contains("── +5 −1  line 6663"), "{full}");
+            assert_eq!(full.matches("fn handle_right ─").count(), 1, "{full}");
+            assert!(full.contains("── +3 −1  line 6699"), "{full}");
+
+            // Scroll so hunk 1 (line 6639) is above the viewport and hunk 2 (line 6663) is first visible.
+            let headers = app.hunk_headers();
+            app.diff_cursor = headers[1].0 + 4;
+            let scrolled = render_to_string(&app, 140, 14);
+            assert!(
+                scrolled.contains("fn handle_left ─") && scrolled.contains("line 6663"),
+                "expected first visible hunk after scrolling past hunk 1 to display its symbol name:\n{scrolled}"
+            );
+        }
     }
 }

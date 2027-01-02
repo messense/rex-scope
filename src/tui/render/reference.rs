@@ -126,23 +126,30 @@ fn files(scenario: &Value) -> Vec<FileDiff> {
                 .collect(),
         })
         .collect();
-    let open = &scenario["open"];
-    files[0].hunks = hunks(open);
-    for s in open["symbols"].as_array().unwrap() {
-        files[0].symbols.push(SymbolNode {
-            kind: s["kind"].as_str().unwrap().into(),
-            signature: s["signature"].as_str().unwrap().into(),
-            start_line: count(s, "start_line") as u32,
-            end_line: count(s, "end_line") as u32,
-            added: count(s, "added"),
-            deleted: count(s, "deleted"),
-            ..symbol(s["name"].as_str().unwrap(), SymbolChange::Changed)
-        });
-    }
-    files[0].symbols.extend(
-        (0..count(open, "unchanged_symbols"))
-            .map(|i| symbol(&format!("same{i}"), SymbolChange::Unchanged)),
-    );
+    let populate = |file: &mut FileDiff, open: &Value| {
+        file.hunks = hunks(open);
+        file.symbols.clear();
+        for s in open["symbols"].as_array().unwrap() {
+            file.symbols.push(SymbolNode {
+                kind: s["kind"].as_str().unwrap().into(),
+                signature: s["signature"].as_str().unwrap().into(),
+                start_line: count(s, "start_line") as u32,
+                end_line: count(s, "end_line") as u32,
+                depth: s["depth"].as_u64().unwrap_or(0) as usize,
+                added: count(s, "added"),
+                deleted: count(s, "deleted"),
+                ..symbol(s["name"].as_str().unwrap(), SymbolChange::Changed)
+            });
+        }
+        file.symbols.extend(
+            (0..count(open, "unchanged_symbols"))
+                .map(|i| symbol(&format!("same{i}"), SymbolChange::Unchanged)),
+        );
+    };
+    populate(&mut files[0], &scenario["open"]);
+    let symbols_open = &scenario["symbols_open"];
+    let sym_file_idx = count(symbols_open, "file_index");
+    populate(&mut files[sym_file_idx], symbols_open);
     files
 }
 
@@ -153,14 +160,20 @@ fn scenario_app(screen: &str, width: u16) -> (TempDir, App) {
     let diffs = files(&scenario);
 
     // Only the lines of the hunks matter, and how many lines are around them.
-    let mut source = vec![String::new(); scenario["open"]["line_count"].as_u64().unwrap() as usize];
-    for line in diffs[0].hunks.iter().flat_map(|h| &h.lines) {
-        if let Some(n) = line.new_line {
-            source[n as usize - 1] = line.text.clone();
-        }
-    }
     fs::create_dir_all(tmp.path().join("src/tui")).unwrap();
-    fs::write(tmp.path().join(&diffs[0].path), source.join("\n") + "\n").unwrap();
+    let write_source = |file: &FileDiff, open: &Value| {
+        let mut source = vec![String::new(); open["line_count"].as_u64().unwrap() as usize];
+        for line in file.hunks.iter().flat_map(|h| &h.lines) {
+            if let Some(n) = line.new_line {
+                source[n as usize - 1] = line.text.clone();
+            }
+        }
+        fs::write(tmp.path().join(&file.path), source.join("\n") + "\n").unwrap();
+    };
+    write_source(&diffs[0], &scenario["open"]);
+    let symbols_open = &scenario["symbols_open"];
+    let sym_file_idx = symbols_open["file_index"].as_u64().unwrap() as usize;
+    write_source(&diffs[sym_file_idx], symbols_open);
 
     let now = unix_now();
     let draft = matches!(screen, "send");
@@ -258,6 +271,11 @@ fn press(app: &mut App, code: KeyCode) {
 fn open(app: &mut App, screen: &str) {
     if screen == "symbols" {
         press(app, KeyCode::Char('1'));
+        press(app, KeyCode::Char(']'));
+        press(app, KeyCode::Char('j'));
+        app.guidance.step = Some(1);
+        app.status_message = None;
+        app.history = Default::default();
         return;
     }
     press(app, KeyCode::Char('3'));

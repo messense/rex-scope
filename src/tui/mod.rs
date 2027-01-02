@@ -3783,12 +3783,23 @@ impl App {
                 hunk.lines.iter().filter_map(|l| l.new_line).collect()
             };
 
+            let mut next_new = hunk_initial_new_line(hunk);
             for (line_idx, line) in hunk.lines.iter().enumerate() {
+                let sym_line = symbol_filter.and_then(|sym| {
+                    if sym.is_removed() {
+                        line.old_line
+                    } else {
+                        Some(line.new_line.unwrap_or(next_new))
+                    }
+                });
+                if let Some(n) = line.new_line {
+                    next_new = n + 1;
+                }
                 if let Some(sym) = symbol_filter {
                     let margin = 2u32;
                     let lo = sym.start_line.saturating_sub(margin);
                     let hi = sym.end_line.saturating_add(margin);
-                    if !sym.line_of(line.old_line, line.new_line).is_some_and(|n| (lo..=hi).contains(&n)) {
+                    if !sym_line.is_some_and(|n| (lo..=hi).contains(&n)) {
                         continue;
                     }
                     if let Some(n) = line.new_line {
@@ -8998,11 +9009,17 @@ fn build_expanded_symbol_lines(
             if !hunk_overlaps_symbol(hunk, sym) {
                 continue;
             }
+            let mut next_new = hunk_initial_new_line(hunk);
             for line in &hunk.lines {
-                if !sym
-                    .line_of(line.old_line, line.new_line)
-                    .is_some_and(|n| (sym.start_line..=sym.end_line).contains(&n))
-                {
+                let sym_line = if sym.is_removed() {
+                    line.old_line
+                } else {
+                    Some(line.new_line.unwrap_or(next_new))
+                };
+                if let Some(n) = line.new_line {
+                    next_new = n + 1;
+                }
+                if !sym_line.is_some_and(|n| (sym.start_line..=sym.end_line).contains(&n)) {
                     continue;
                 }
                 out.push(BuiltCodeLine {
@@ -9364,23 +9381,64 @@ pub fn apply_harvested_replies(
     applied
 }
 
-fn hunk_overlaps_symbol(hunk: &DiffHunk, sym: &SymbolNode) -> bool {
-    let new_start = hunk.new_start;
-    let new_end = hunk
-        .new_start
-        .saturating_add(hunk.new_count.saturating_sub(1));
-    if !sym.is_removed()
-        && hunk.new_count > 0
-        && new_start <= sym.end_line
-        && new_end >= sym.start_line
-    {
-        return true;
+fn hunk_initial_new_line(hunk: &DiffHunk) -> u32 {
+    if hunk.new_count == 0 {
+        hunk.new_start.saturating_add(1)
+    } else {
+        hunk.new_start.max(1)
     }
-    let old_start = hunk.old_start;
-    let old_end = hunk
-        .old_start
-        .saturating_add(hunk.old_count.saturating_sub(1));
-    hunk.old_count > 0 && old_start <= sym.end_line && old_end >= sym.start_line
+}
+
+fn hunk_overlaps_symbol(hunk: &DiffHunk, sym: &SymbolNode) -> bool {
+    if sym.is_removed() {
+        if hunk.lines.is_empty() {
+            let old_end = hunk
+                .old_start
+                .saturating_add(hunk.old_count.saturating_sub(1));
+            return hunk.old_count > 0
+                && hunk.old_start <= sym.end_line
+                && old_end >= sym.start_line;
+        }
+        return hunk.lines.iter().any(|line| {
+            line.kind == DiffLineKind::Delete
+                && line
+                    .old_line
+                    .is_some_and(|o| (sym.start_line..=sym.end_line).contains(&o))
+        });
+    }
+
+    if hunk.lines.is_empty() {
+        let new_end = hunk
+            .new_start
+            .saturating_add(hunk.new_count.saturating_sub(1));
+        return hunk.new_count > 0
+            && hunk.new_start <= sym.end_line
+            && new_end >= sym.start_line;
+    }
+
+    let mut next_new = hunk_initial_new_line(hunk);
+    for line in &hunk.lines {
+        match line.kind {
+            DiffLineKind::Add => {
+                let new_ln = line.new_line.unwrap_or(next_new);
+                if (sym.start_line..=sym.end_line).contains(&new_ln) {
+                    return true;
+                }
+                next_new = new_ln + 1;
+            }
+            DiffLineKind::Delete => {
+                if sym.start_line < next_new && next_new <= sym.end_line {
+                    return true;
+                }
+            }
+            DiffLineKind::Context => {
+                if let Some(new_ln) = line.new_line {
+                    next_new = new_ln + 1;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn find_containing_symbol(file: &FileDiff, line: u32, kind: DiffLineKind) -> Option<&SymbolNode> {
