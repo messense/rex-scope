@@ -12422,4 +12422,73 @@ EOF\n",
             }
         }
     }
+
+    #[test]
+    fn footer_shows_e_context_only_when_cursor_is_on_context_gap() {
+        for layout in [DiffLayout::Unified, DiffLayout::Split] {
+            let (_tmp, mut app) = sample_app_with_source_file(130);
+            app.view_mode = ViewMode::FullFileDiff;
+            app.diff_layout = layout;
+            app.focus = Focus::Main;
+
+            let (gap_idx, code_idx, hunk_idx) = match layout {
+                DiffLayout::Unified => {
+                    let rows = app.diff_rows();
+                    let gap = rows
+                        .iter()
+                        .position(|r| matches!(r, DiffRow::ContextGap { .. }))
+                        .expect("unified context gap");
+                    let hunk = rows
+                        .iter()
+                        .position(|r| matches!(r, DiffRow::HunkHeader { .. }))
+                        .expect("unified hunk header");
+                    let code = rows
+                        .iter()
+                        .position(|r| matches!(r, DiffRow::Line { .. }))
+                        .expect("unified code line");
+                    (gap, code, hunk)
+                }
+                DiffLayout::Split => {
+                    let rows = app.split_diff_rows();
+                    let gap = rows
+                        .iter()
+                        .position(|r| matches!(r, SplitRow::Full(DiffRow::ContextGap { .. })))
+                        .expect("split context gap");
+                    let hunk = rows
+                        .iter()
+                        .position(|r| matches!(r, SplitRow::Full(DiffRow::HunkHeader { .. })))
+                        .expect("split hunk header");
+                    let code = rows
+                        .iter()
+                        .position(|r| matches!(r, SplitRow::Pair { .. }))
+                        .expect("split code line");
+                    (gap, code, hunk)
+                }
+            };
+
+            app.diff_cursor = gap_idx;
+            let on_gap = render_to_string(&app, 140, 28);
+            let gap_footer = on_gap.lines().last().unwrap_or("");
+            assert!(
+                gap_footer.contains("e context"),
+                "expected `e context` on ContextGap in {layout:?}, got: {gap_footer}"
+            );
+
+            app.diff_cursor = code_idx;
+            let on_code = render_to_string(&app, 140, 28);
+            let code_footer = on_code.lines().last().unwrap_or("");
+            assert!(
+                !code_footer.contains("e context"),
+                "unexpected `e context` on regular code row in {layout:?}, got: {code_footer}"
+            );
+
+            app.diff_cursor = hunk_idx;
+            let on_hunk = render_to_string(&app, 140, 28);
+            let hunk_footer = on_hunk.lines().last().unwrap_or("");
+            assert!(
+                !hunk_footer.contains("e context"),
+                "unexpected `e context` on hunk header in {layout:?}, got: {hunk_footer}"
+            );
+        }
+    }
 }

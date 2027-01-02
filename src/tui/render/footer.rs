@@ -1,9 +1,9 @@
-use super::super::input;
+use super::super::{UiHitMap, input};
 use super::*;
 
 type Hint = (&'static str, &'static str);
 
-fn actions(app: &App, area: Rect) -> [Hint; 4] {
+fn actions(app: &App, hits: &UiHitMap, area: Rect, is_image_view: bool) -> [Hint; 4] {
     let rail_visible = app.is_rail_visible(area.width);
     match (app.focus, app.view_mode, rail_visible) {
         (Focus::FileRail, _, true) if app.browse.tree.is_some() => [
@@ -15,22 +15,33 @@ fn actions(app: &App, area: Rect) -> [Hint; 4] {
         (Focus::FileRail, _, true) => [
             ("Enter", "open"), ("Space", "reviewed"), ("Tab", "code"), ("[ / ]", "file"),
         ],
-        _ if app.hit_map.borrow().note_outdated => [
+        _ if hits.note_outdated => [
             ("gx", "dismiss"), ("gn", "next note"), ("ga", "hide"), ("gN", "previous"),
         ],
-        _ if app.hit_map.borrow().active_note.is_some() => [
+        _ if hits.active_note.is_some() => [
             ("gq", "ask"), ("gx", "dismiss"), ("gn", "next note"), ("ga", "hide"),
+        ],
+        _ if app.svg_preview_active && app.is_active_file_svg() => [
+            ("m", "XML diff"), ("Tab", "mode"), ("c", "comment"), ("[ / ]", "file"),
+        ],
+        _ if is_image_view => [
+            ("m", "mode"), ("c", "comment"), ("Space", "reviewed"), ("[ / ]", "file"),
         ],
         (_, ViewMode::SymbolTree, _) => [
             ("Enter", "expand"), ("Z", "fold file"), ("f", "diff"), ("z", "files"),
         ],
-        _ if app.hit_map.borrow().regions.iter().any(|(_, target)| {
+        _ if hits.regions.iter().any(|(_, target)| {
             matches!(target, ClickTarget::ToggleHunkFold { row_idx } if *row_idx == app.diff_cursor)
         }) => [
             ("c", "comment"), ("Enter", "toggle hunk"), ("Z", "fold file"), ("( / )", "hunk"),
         ],
+        _ if hits.regions.iter().any(|(_, target)| {
+            matches!(target, ClickTarget::DiffContextGap { row_idx, .. } if *row_idx == app.diff_cursor)
+        }) => [
+            ("e", "context"), ("Enter", "expand gap"), ("Esc", "symbols"), ("[ / ]", "file"),
+        ],
         _ => [
-            ("c", "comment"), ("e", "context"), ("Esc", "symbols"), ("[ / ]", "file"),
+            ("c", "comment"), ("( / )", "hunk"), ("Esc", "symbols"), ("[ / ]", "file"),
         ],
     }
 }
@@ -182,8 +193,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let status = truncate_ellipsis(status, budget.saturating_sub(marker.width()));
     let left = Line::styled(format!("{marker}{status}"), Style::default().fg(color));
     let room = width.saturating_sub(left.width() + 3);
+    let is_image_view = app.active_binary_image_meta().is_some();
     let hits = app.hit_map.borrow();
-    let pan = if app.display.wrap_offset > 0 || hits.wrap_extra > 0 {
+    let pan = if is_image_view {
+        None
+    } else if app.display.wrap_offset > 0 || hits.wrap_extra > 0 {
         Some(("H/L", "scroll line"))
     } else if app.wraps_code() {
         Some(("w", "unwrap"))
@@ -209,7 +223,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .chain(matches)
         .chain(pan)
         .chain(preview)
-        .chain(actions(app, area))
+        .chain(actions(app, &hits, area, is_image_view))
         .take(4);
     frame.render_widget(left, row);
     frame.render_widget(hints(t, choices, room, true).right_aligned(), row);
