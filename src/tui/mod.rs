@@ -351,7 +351,7 @@ pub enum SymbolTreeRow {
         new_line: Option<u32>,
         text: String,
         hunk_hash: String,
-        emphasis: Option<Range<usize>>,
+        emphasis: Vec<Range<usize>>,
     },
     ThreadHeader {
         sym_idx: usize,
@@ -423,7 +423,7 @@ pub enum DiffRow {
         old_line: Option<u32>,
         new_line: Option<u32>,
         text: String,
-        emphasis: Option<Range<usize>>,
+        emphasis: Vec<Range<usize>>,
     },
     ThreadHeader {
         thread_id: String,
@@ -463,7 +463,7 @@ pub struct SplitSide {
     pub line_no: Option<u32>,
     pub text: String,
     pub hunk_hash: String,
-    pub emphasis: Option<Range<usize>>,
+    pub emphasis: Vec<Range<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -942,6 +942,7 @@ pub struct App {
     pub diffs: Vec<FileDiff>,
     pending_hashes: HashSet<String>,
     progress: OnceCell<(usize, usize, u8)>,
+    aligned_blocks: highlight::AlignedBlocks,
     pub rex: Option<RexClient>,
     pub linked_agent_label: Option<String>,
     pub pending_paste_submit: Option<PendingPasteSubmit>,
@@ -1074,6 +1075,7 @@ impl App {
             diffs,
             pending_hashes,
             progress: OnceCell::new(),
+            aligned_blocks: Default::default(),
             rex,
             linked_agent_label: None,
             pending_paste_submit: None,
@@ -2382,7 +2384,7 @@ impl App {
             rows.push(SymbolTreeRow::SymbolHeader { sym_idx, expanded });
 
             if expanded {
-                let code_lines = build_expanded_symbol_lines(file, sym, cached_lines);
+                let code_lines = build_expanded_symbol_lines(&self.aligned_blocks, file, sym, cached_lines);
                 let sym_threads = self.inline_threads_for(file, Some(sym));
                 let mut placed_threads: Vec<&str> = Vec::new();
                 let new_lines_present: BTreeSet<u32> =
@@ -2803,7 +2805,7 @@ impl App {
 
     pub fn split_diff_rows(&self) -> Vec<SplitRow> {
         let unified = self.diff_rows();
-        build_split_rows(&unified)
+        build_split_rows(&self.aligned_blocks, &unified)
     }
 
     // A whole-file addition or deletion has one header followed by one row
@@ -3001,8 +3003,7 @@ impl App {
             }
 
             // Compute intra-line emphasis on hunk lines before filtering / interleaving threads.
-            let mut hunk_emphases: Vec<Option<Range<usize>>> = vec![None; hunk.lines.len()];
-            compute_emphasis_for_diff_lines(&hunk.lines, &mut hunk_emphases);
+            let hunk_emphases = line_emphasis(&self.aligned_blocks, hunk.lines.iter().map(|l| (l.kind, l.text.as_str())));
             let hunk_new_lines: BTreeSet<u32> = if matching_threads.is_empty() {
                 BTreeSet::new()
             } else {
@@ -3091,7 +3092,7 @@ impl App {
                         old_line: Some(ln),
                         new_line: Some(ln),
                         text: line_text.clone(),
-                        emphasis: None,
+                        emphasis: Vec::new(),
                     });
                     for thread in &matching_threads {
                         if !placed_thread_ids.contains(&thread.id.as_str())
@@ -3184,7 +3185,7 @@ impl App {
                 old_line: old_ln,
                 new_line: Some(new_ln),
                 text,
-                emphasis: None,
+                emphasis: Vec::new(),
             });
             for thread in matching_threads {
                 if !placed_thread_ids.contains(&thread.id.as_str())
@@ -7740,6 +7741,7 @@ impl App {
 
         match vcs::load_view_diffs(&self.repo, &self.state, self.state.scope, &mut self.diffs) {
             Ok(view) => {
+                self.aligned_blocks.clear();
                 self.diffs = view.files;
                 self.pending_hashes = view.pending_hashes;
             }
@@ -7953,10 +7955,18 @@ struct BuiltCodeLine {
     new_line: Option<u32>,
     text: String,
     hunk_hash: String,
-    emphasis: Option<Range<usize>>,
+    emphasis: Vec<Range<usize>>,
+}
+
+fn emphasize_built_lines(blocks: &highlight::AlignedBlocks, lines: &mut [BuiltCodeLine]) {
+    let emphasis = line_emphasis(blocks, lines.iter().map(|l| (l.kind, l.text.as_str())));
+    for (line, emphasis) in lines.iter_mut().zip(emphasis) {
+        line.emphasis = emphasis;
+    }
 }
 
 fn build_expanded_symbol_lines(
+    blocks: &highlight::AlignedBlocks,
     file: &FileDiff,
     sym: &SymbolNode,
     cached_lines: Option<&[String]>,
@@ -7981,11 +7991,11 @@ fn build_expanded_symbol_lines(
                     new_line: line.new_line,
                     text: line.text.clone(),
                     hunk_hash: hunk.hash.clone(),
-                    emphasis: None,
+                    emphasis: Vec::new(),
                 });
             }
         }
-        compute_emphasis_for_built_lines(&mut out);
+        emphasize_built_lines(blocks, &mut out);
         return out;
     }
 
@@ -8064,7 +8074,7 @@ fn build_expanded_symbol_lines(
                     new_line: None,
                     text,
                     hunk_hash,
-                    emphasis: None,
+                    emphasis: Vec::new(),
                 });
             }
         }
@@ -8076,7 +8086,7 @@ fn build_expanded_symbol_lines(
                 new_line: Some(ln),
                 text,
                 hunk_hash,
-                emphasis: None,
+                emphasis: Vec::new(),
             });
         } else if let Some(src_line) = file_lines.get((ln.saturating_sub(1)) as usize) {
             out.push(BuiltCodeLine {
@@ -8085,7 +8095,7 @@ fn build_expanded_symbol_lines(
                 new_line: Some(ln),
                 text: src_line.clone(),
                 hunk_hash: sym.span_hash.clone(),
-                emphasis: None,
+                emphasis: Vec::new(),
             });
         }
     }
@@ -8098,12 +8108,12 @@ fn build_expanded_symbol_lines(
                 new_line: None,
                 text,
                 hunk_hash,
-                emphasis: None,
+                emphasis: Vec::new(),
             });
         }
     }
 
-    compute_emphasis_for_built_lines(&mut out);
+    emphasize_built_lines(blocks, &mut out);
     out
 }
 
@@ -8126,61 +8136,36 @@ fn estimate_old_line(file: &FileDiff, new_line: u32) -> Option<u32> {
     u32::try_from(candidate).ok().filter(|&v| v > 0)
 }
 
-fn compute_emphasis_for_built_lines(lines: &mut [BuiltCodeLine]) {
-    let mut i = 0usize;
+/// Word-level emphasis for each line, comparing every block of deletions with the additions after it.
+fn line_emphasis<'a>(
+    blocks: &highlight::AlignedBlocks,
+    lines: impl Iterator<Item = (DiffLineKind, &'a str)>,
+) -> Vec<Vec<Range<usize>>> {
+    let lines: Vec<_> = lines.collect();
+    let mut out = vec![Vec::new(); lines.len()];
+    let run_end = |start: usize, kind| {
+        start + lines[start..].iter().take_while(|(k, _)| *k == kind).count()
+    };
+    let mut i = 0;
     while i < lines.len() {
-        if lines[i].kind != DiffLineKind::Delete {
-            i += 1;
+        let adds = run_end(i, DiffLineKind::Delete);
+        let end = run_end(adds, DiffLineKind::Add);
+        if adds == i || end == adds {
+            i = end.max(i + 1);
             continue;
         }
-        let del_start = i;
-        while i < lines.len() && lines[i].kind == DiffLineKind::Delete {
-            i += 1;
+        let text = |range: Range<usize>| lines[range].iter().map(|(_, t)| *t).collect::<Vec<_>>();
+        for pair in blocks.align(&text(i..adds), &text(adds..end)).iter() {
+            if let Some(old) = pair.old {
+                out[i + old] = pair.old_changes.clone();
+            }
+            if let Some(new) = pair.new {
+                out[adds + new] = pair.new_changes.clone();
+            }
         }
-        let del_end = i;
-        let add_start = i;
-        while i < lines.len() && lines[i].kind == DiffLineKind::Add {
-            i += 1;
-        }
-        let add_end = i;
-        let pair_count = (del_end - del_start).min(add_end - add_start);
-        for k in 0..pair_count {
-            let (old_em, new_em) =
-                highlight::inline_diff_ranges(&lines[del_start + k].text, &lines[add_start + k].text);
-            lines[del_start + k].emphasis = old_em;
-            lines[add_start + k].emphasis = new_em;
-        }
+        i = end;
     }
-}
-
-fn compute_emphasis_for_diff_lines(
-    lines: &[crate::model::DiffLine],
-    out: &mut [Option<Range<usize>>],
-) {
-    let mut i = 0usize;
-    while i < lines.len() {
-        if lines[i].kind != DiffLineKind::Delete {
-            i += 1;
-            continue;
-        }
-        let del_start = i;
-        while i < lines.len() && lines[i].kind == DiffLineKind::Delete {
-            i += 1;
-        }
-        let del_end = i;
-        let add_start = i;
-        while i < lines.len() && lines[i].kind == DiffLineKind::Add {
-            i += 1;
-        }
-        let add_end = i;
-        let pair_count = (del_end - del_start).min(add_end - add_start);
-        for k in 0..pair_count {
-            let (old_em, new_em) =
-                highlight::inline_diff_ranges(&lines[del_start + k].text, &lines[add_start + k].text);
-            out[del_start + k] = old_em;
-            out[add_start + k] = new_em;
-        }
-    }
+    out
 }
 
 fn is_thread_diff_row(row: &DiffRow) -> bool {
@@ -8193,7 +8178,7 @@ fn is_thread_diff_row(row: &DiffRow) -> bool {
     )
 }
 
-fn build_split_rows(unified: &[DiffRow]) -> Vec<SplitRow> {
+fn build_split_rows(blocks: &highlight::AlignedBlocks, unified: &[DiffRow]) -> Vec<SplitRow> {
     let mut out = Vec::new();
     let mut i = 0usize;
 
@@ -8213,14 +8198,14 @@ fn build_split_rows(unified: &[DiffRow]) -> Vec<SplitRow> {
                         line_no: *old_line,
                         text: text.clone(),
                         hunk_hash: hunk_hash.clone(),
-                        emphasis: None,
+                        emphasis: Vec::new(),
                     }),
                     right: Some(SplitSide {
                         kind: DiffLineKind::Context,
                         line_no: *new_line,
                         text: text.clone(),
                         hunk_hash: hunk_hash.clone(),
-                        emphasis: None,
+                        emphasis: Vec::new(),
                     }),
                 });
                 i += 1;
@@ -8245,7 +8230,7 @@ fn build_split_rows(unified: &[DiffRow]) -> Vec<SplitRow> {
                             line_no: *old_line,
                             text: text.clone(),
                             hunk_hash: hunk_hash.clone(),
-                            emphasis: None,
+                            emphasis: Vec::new(),
                         };
                         i += 1;
                         let mut attached = Vec::new();
@@ -8274,7 +8259,7 @@ fn build_split_rows(unified: &[DiffRow]) -> Vec<SplitRow> {
                             line_no: *new_line,
                             text: text.clone(),
                             hunk_hash: hunk_hash.clone(),
-                            emphasis: None,
+                            emphasis: Vec::new(),
                         };
                         i += 1;
                         let mut attached = Vec::new();
@@ -8288,25 +8273,20 @@ fn build_split_rows(unified: &[DiffRow]) -> Vec<SplitRow> {
                     }
                 }
 
-                let pair_len = dels.len().max(adds.len());
-                for k in 0..pair_len {
-                    let mut left = dels.get(k).map(|(s, _)| s.clone());
-                    let mut right = adds.get(k).map(|(s, _)| s.clone());
-                    if let (Some(l), Some(r)) = (left.as_mut(), right.as_mut()) {
-                        let (l_em, r_em) = highlight::inline_diff_ranges(&l.text, &r.text);
-                        l.emphasis = l_em;
-                        r.emphasis = r_em;
-                    }
+                fn texts(sides: &[(SplitSide, Vec<DiffRow>)]) -> Vec<&str> {
+                    sides.iter().map(|(side, _)| side.text.as_str()).collect()
+                }
+                for pair in blocks.align(&texts(&dels), &texts(&adds)).iter() {
+                    let old = pair.old.map(|i| &dels[i]);
+                    let new = pair.new.map(|i| &adds[i]);
+                    let side = |from: Option<&(SplitSide, Vec<DiffRow>)>, changes: &[Range<usize>]| {
+                        from.map(|(side, _)| SplitSide { emphasis: changes.to_vec(), ..side.clone() })
+                    };
+                    let left = side(old, &pair.old_changes);
+                    let right = side(new, &pair.new_changes);
                     out.push(SplitRow::Pair { left, right });
-                    if let Some((_, threads)) = dels.get(k) {
-                        for tr in threads {
-                            out.push(SplitRow::Full(tr.clone()));
-                        }
-                    }
-                    if let Some((_, threads)) = adds.get(k) {
-                        for tr in threads {
-                            out.push(SplitRow::Full(tr.clone()));
-                        }
+                    for (_, threads) in old.into_iter().chain(new) {
+                        out.extend(threads.iter().cloned().map(SplitRow::Full));
                     }
                 }
             }

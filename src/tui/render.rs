@@ -2380,7 +2380,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     *old_line,
                     *new_line,
                     text,
-                    emphasis.clone(),
+                    emphasis,
                     selected,
                     in_range,
                     focused,
@@ -2574,7 +2574,7 @@ fn draw_diff_rows(
                 old_line: line.old_line,
                 new_line: line.new_line,
                 text: line.text.clone(),
-                emphasis: None,
+                emphasis: Vec::new(),
             }
         }).collect();
         (first, rows)
@@ -2582,7 +2582,7 @@ fn draw_diff_rows(
         (0, app.diff_rows())
     };
     if app.effective_diff_layout(frame_width) == DiffLayout::Split {
-        let split_rows = super::build_split_rows(&rows);
+        let split_rows = super::build_split_rows(&app.aligned_blocks, &rows);
         let cursor = app
             .diff_cursor
             .min(first + split_rows.len().saturating_sub(1));
@@ -3405,7 +3405,7 @@ fn draw_diff_row_slice(
                     *old_line,
                     *new_line,
                     text,
-                    emphasis.clone(),
+                    emphasis,
                     selected,
                     in_range,
                     focused,
@@ -3839,7 +3839,7 @@ fn render_unified_code_line(
     old_line: Option<u32>,
     new_line: Option<u32>,
     text: &str,
-    emphasis: Option<Range<usize>>,
+    emphasis: &[Range<usize>],
     selected: bool,
     in_range: bool,
     focused: bool,
@@ -4031,7 +4031,7 @@ fn render_split_side(
         s.kind,
         line_for_hl,
         &s.text,
-        s.emphasis.clone(),
+        &s.emphasis,
     );
     let code_spans = styled_spans_to_ratatui(t, &styled, base_bg, emph_bg);
 
@@ -4122,7 +4122,7 @@ fn highlight_code_line(
     kind: DiffLineKind,
     new_line: Option<u32>,
     text: &str,
-    emphasis: Option<Range<usize>>,
+    emphasis: &[Range<usize>],
 ) -> Vec<StyledSpan> {
     if text.len() > highlight::MAX_HIGHLIGHT_LINE_BYTES {
         // Include one pan step beyond the viewport so the scroll limit can
@@ -7979,7 +7979,7 @@ mod tests {
         let spans = hl.highlight_line(
             Some(10),
             "pub fn verify_token(tok: &str) -> bool {",
-            None,
+            &[],
             "src/auth.rs",
         );
         assert!(spans.iter().any(|s| s.kind == TokenKind::Keyword && s.text == "fn"));

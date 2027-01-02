@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Highlight each changed word instead of one span per line, and pair deleted and added lines by similarity so an inserted line no longer shifts the ones after it.
 - List functions and other symbols deleted from a file that still exists, marked `D` where they used to be. They count toward review progress and appear in `review outline` as `removed`.
 - Read Git diffs the same way whatever `diff.external`, `diff.mnemonicPrefix`, or `diff.noprefix` is set to, and show file names with non-ASCII characters correctly.
 

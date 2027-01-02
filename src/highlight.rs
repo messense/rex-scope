@@ -1,6 +1,9 @@
 use crate::languages::{LangKind, detect_lang, ts_language};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use tree_sitter::{Node, Parser};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +78,7 @@ impl FileHighlights {
         &self,
         line_number_1based: Option<u32>,
         text: &str,
-        emphasis: Option<Range<usize>>,
+        emphasis: &[Range<usize>],
         path: &str,
     ) -> Vec<StyledSpan> {
         if let Some(tokens) = line_number_1based
@@ -92,7 +95,7 @@ impl FileHighlights {
 pub fn highlight_standalone_line(
     path: &str,
     text: &str,
-    emphasis: Option<Range<usize>>,
+    emphasis: &[Range<usize>],
 ) -> Vec<StyledSpan> {
     if text.len() > MAX_HIGHLIGHT_LINE_BYTES || !is_recognized_code_path(path) {
         return materialize_spans(text, &[], emphasis);
@@ -102,7 +105,7 @@ pub fn highlight_standalone_line(
 
 pub(crate) fn highlight_fenced_line(path: &str, text: &str) -> Vec<StyledSpan> {
     // Even an untagged Markdown fence explicitly denotes code.
-    materialize_spans(text, &lex_fallback_line(path, text), None)
+    materialize_spans(text, &lex_fallback_line(path, text), &[])
 }
 
 /// Highlights a symbol signature for the Symbols hierarchy list.
@@ -162,7 +165,7 @@ pub fn highlight_symbol_signature(path: &str, sym_kind: &str, sig: &str) -> Vec<
         }
     }
 
-    let mut spans = materialize_spans(core, &tokens, None);
+    let mut spans = materialize_spans(core, &tokens, &[]);
     if has_ellipsis {
         spans.push(StyledSpan {
             text: "…".to_string(),
@@ -177,36 +180,237 @@ fn is_recognized_code_path(path: &str) -> bool {
     detect_lang(path).is_some()
 }
 
-/// Computes changed byte ranges `(old_range, new_range)` between a paired deleted and added line
-/// using UTF-8 character-safe common prefix/suffix trimming.
-pub fn inline_diff_ranges(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
+/// Longer token runs are marked as changed as a whole instead of being compared.
+const MAX_WORD_DIFF_CELLS: usize = 250_000;
+/// Larger replaced blocks pair their lines by position.
+const MAX_PAIRED_LINE_CELLS: usize = 40_000;
+
+/// Splits a line into words and single characters for everything else, so re-indenting a line only
+/// marks the indent that was added. Scripts written without spaces get one token per character.
+fn word_tokens(line: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    let mut in_word = false;
+    for (i, c) in line.char_indices() {
+        let spaceless = matches!(c,
+            '\u{0E00}'..='\u{0E7F}' | '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+                | '\u{20000}'..='\u{2FA1F}');
+        let word = (c.is_alphanumeric() || c == '_') && !spaceless;
+        if i > 0 && !(word && in_word) {
+            tokens.push(&line[start..i]);
+            start = i;
+        }
+        in_word = word;
+    }
+    if !line.is_empty() {
+        tokens.push(&line[start..]);
+    }
+    tokens
+}
+
+/// Marks the tokens of each side that belong to their longest common subsequence.
+fn common_tokens(old: &[&str], new: &[&str]) -> (Vec<bool>, Vec<bool>) {
+    let (mut kept_old, mut kept_new) = (vec![false; old.len()], vec![false; new.len()]);
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    for i in 0..prefix {
+        (kept_old[i], kept_new[i]) = (true, true);
+    }
+    for i in 1..=suffix {
+        (kept_old[old.len() - i], kept_new[new.len() - i]) = (true, true);
+    }
+    let a = &old[prefix..old.len() - suffix];
+    let b = &new[prefix..new.len() - suffix];
+    let width = b.len() + 1;
+    if (a.len() + 1) * width > MAX_WORD_DIFF_CELLS {
+        return (kept_old, kept_new);
+    }
+    // `length[i * width + j]` is the common length of `a[i..]` and `b[j..]`.
+    let mut length = vec![0u32; (a.len() + 1) * width];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            length[i * width + j] = if a[i] == b[j] {
+                length[(i + 1) * width + j + 1] + 1
+            } else {
+                length[(i + 1) * width + j].max(length[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            (kept_old[prefix + i], kept_new[prefix + j]) = (true, true);
+            i += 1;
+            j += 1;
+        } else if length[(i + 1) * width + j] >= length[i * width + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    (kept_old, kept_new)
+}
+
+/// Byte ranges of the tokens that are not kept, joined across the whitespace between them.
+fn changed_ranges(tokens: &[&str], kept: &[bool]) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut offset = 0;
+    let mut joins_last = false;
+    for (token, &kept) in tokens.iter().zip(kept) {
+        let end = offset + token.len();
+        if kept {
+            joins_last &= token.trim().is_empty();
+        } else {
+            match ranges.last_mut() {
+                Some(last) if joins_last => last.end = end,
+                _ => ranges.push(offset..end),
+            }
+            joins_last = true;
+        }
+        offset = end;
+    }
+    ranges
+}
+
+/// Computes the changed byte ranges `(old, new)` between a paired deleted and added line, word by
+/// word. Both are empty when the lines share too little for the ranges to say more than the line
+/// color already does.
+pub fn inline_diff_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     if old.len().max(new.len()) > MAX_HIGHLIGHT_LINE_BYTES || old == new {
-        return (None, None);
+        return Default::default();
+    }
+    let (a, b) = (word_tokens(old), word_tokens(new));
+    let (kept_a, kept_b) = common_tokens(&a, &b);
+    let visible = |line: &str| line.chars().filter(|c| !c.is_whitespace()).map(char::len_utf8).sum::<usize>();
+    let shared: usize = a.iter().zip(&kept_a).filter(|(_, kept)| **kept).map(|(t, _)| visible(t)).sum();
+    if shared * 3 < visible(old).min(visible(new)).max(1) {
+        return Default::default();
+    }
+    (changed_ranges(&a, &kept_a), changed_ranges(&b, &kept_b))
+}
+
+/// The visible tokens of a line in sorted order, for comparing lines regardless of token order.
+fn sorted_words(line: &str) -> Vec<&str> {
+    if line.len() > MAX_HIGHLIGHT_LINE_BYTES {
+        return Vec::new();
+    }
+    let mut words = word_tokens(line);
+    words.retain(|word| !word.trim().is_empty());
+    words.sort_unstable();
+    words
+}
+
+/// The bytes two lines share, or zero when that is less than half of them.
+fn line_similarity(old: &[&str], new: &[&str]) -> usize {
+    let (mut i, mut j, mut shared) = (0, 0, 0);
+    while i < old.len() && j < new.len() {
+        match old[i].cmp(new[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += old[i].len();
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let total: usize = old.iter().chain(new).map(|word| word.len()).sum();
+    if shared * 4 >= total { shared } else { 0 }
+}
+
+/// Pairs a block of deleted lines with the added lines that replaced it. Similar lines match first,
+/// keeping their order, and the lines between two matches pair up by position.
+pub fn pair_lines(old: &[&str], new: &[&str]) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut matches = Vec::new();
+    if (1..=MAX_PAIRED_LINE_CELLS).contains(&(old.len() * new.len())) {
+        let a: Vec<_> = old.iter().map(|line| sorted_words(line)).collect();
+        let b: Vec<_> = new.iter().map(|line| sorted_words(line)).collect();
+        let width = new.len() + 1;
+        let mut score = vec![0usize; old.len() * new.len()];
+        // `best[i * width + j]` is the highest total for `old[i..]` and `new[j..]`.
+        let mut best = vec![0usize; (old.len() + 1) * width];
+        for i in (0..old.len()).rev() {
+            for j in (0..new.len()).rev() {
+                let here = line_similarity(&a[i], &b[j]);
+                score[i * new.len() + j] = here;
+                let matched = if here > 0 { best[(i + 1) * width + j + 1] + here } else { 0 };
+                best[i * width + j] = matched.max(best[(i + 1) * width + j]).max(best[i * width + j + 1]);
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() && j < new.len() {
+            let here = score[i * new.len() + j];
+            if here > 0 && best[i * width + j] == best[(i + 1) * width + j + 1] + here {
+                matches.push((i, j));
+                i += 1;
+                j += 1;
+            } else if best[(i + 1) * width + j] >= best[i * width + j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
     }
 
-    let mut common = 0;
-    let mut start = 0;
-    for (a, b) in old.chars().zip(new.chars()) {
-        if a != b {
-            break;
+    let mut pairs = Vec::with_capacity(old.len().max(new.len()));
+    let (mut i, mut j) = (0, 0);
+    for (next_i, next_j) in matches.into_iter().chain([(old.len(), new.len())]) {
+        for k in 0..(next_i - i).max(next_j - j) {
+            pairs.push(((i + k < next_i).then_some(i + k), (j + k < next_j).then_some(j + k)));
         }
-        start += a.len_utf8();
-        common += 1;
-    }
-    let mut suffix = 0;
-    for (a, b) in old[start..].chars().rev().zip(new[start..].chars().rev()) {
-        if a != b {
-            break;
+        if next_i < old.len() {
+            pairs.push((Some(next_i), Some(next_j)));
         }
-        suffix += a.len_utf8();
-        common += 1;
+        (i, j) = (next_i + 1, next_j + 1);
     }
-    // Avoid highlighting the entire line when almost nothing matches.
-    if common < 3 {
-        return (None, None);
+    pairs
+}
+
+/// A deleted line, an added line, or both side by side, with the words that differ between them.
+pub struct LinePair {
+    pub old: Option<usize>,
+    pub new: Option<usize>,
+    pub old_changes: Vec<Range<usize>>,
+    pub new_changes: Vec<Range<usize>>,
+}
+
+fn compare_lines(old: &[&str], new: &[&str]) -> Rc<[LinePair]> {
+    pair_lines(old, new)
+        .into_iter()
+        .map(|(i, j)| {
+            let (old_changes, new_changes) = match (i, j) {
+                (Some(i), Some(j)) => inline_diff_ranges(old[i], new[j]),
+                _ => Default::default(),
+            };
+            LinePair { old: i, new: j, old_changes, new_changes }
+        })
+        .collect()
+}
+
+/// Remembers aligned blocks, because diff rows are rebuilt on every key press and frame.
+#[derive(Default)]
+pub struct AlignedBlocks(RefCell<HashMap<String, Rc<[LinePair]>>>);
+
+impl AlignedBlocks {
+    /// Aligns a block of deleted lines with the added lines that replaced it.
+    pub fn align(&self, old: &[&str], new: &[&str]) -> Rc<[LinePair]> {
+        // A one-sided block has nothing to compare, and can be a whole file.
+        if old.is_empty() || new.is_empty() {
+            return compare_lines(old, new);
+        }
+        // Lines hold no newlines, so an empty line between the sides keeps keys unique.
+        let key = format!("{}\n\n{}", old.join("\n"), new.join("\n"));
+        self.0.borrow_mut().entry(key).or_insert_with(|| compare_lines(old, new)).clone()
     }
-    let changed = |end| (start < end).then_some(start..end);
-    (changed(old.len() - suffix), changed(new.len() - suffix))
+
+    pub fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
 }
 
 fn classify_ts_node(lang: LangKind, node: Node<'_>, source: &str) -> TokenKind {
@@ -667,13 +871,13 @@ fn is_common_keyword(word: &str) -> bool {
 fn materialize_spans(
     text: &str,
     tokens: &[(Range<usize>, TokenKind)],
-    emphasis: Option<Range<usize>>,
+    emphasis: &[Range<usize>],
 ) -> Vec<StyledSpan> {
     if text.is_empty() {
         return Vec::new();
     }
 
-    if tokens.is_empty() && emphasis.is_none() {
+    if tokens.is_empty() && emphasis.is_empty() {
         return vec![StyledSpan {
             text: text.to_string(),
             kind: TokenKind::Plain,
@@ -691,7 +895,7 @@ fn materialize_spans(
             cuts.push(e);
         }
     }
-    if let Some(ref em) = emphasis {
+    for em in emphasis {
         let s = em.start.min(text.len());
         let e = em.end.min(text.len());
         if s < e && text.is_char_boundary(s) && text.is_char_boundary(e) {
@@ -718,9 +922,7 @@ fn materialize_spans(
             .filter(|(r, _)| r.start <= s && e <= r.end)
             .map(|(_, k)| *k)
             .unwrap_or(TokenKind::Plain);
-        let emphasized = emphasis
-            .as_ref()
-            .is_some_and(|em| em.start <= s && e <= em.end);
+        let emphasized = emphasis.iter().any(|em| em.start <= s && e <= em.end);
         let slice = &text[s..e];
         if let Some(last) = spans.last_mut()
             && last.kind == kind
@@ -747,11 +949,11 @@ mod tests {
         let text = "fn example(123)";
         let hl = FileHighlights::build("demo.ipynb", text);
         assert!(hl.lines.is_empty());
-        let spans = hl.highlight_line(Some(1), text, Some(3..10), "demo.ipynb");
+        let spans = hl.highlight_line(Some(1), text, std::slice::from_ref(&(3..10)), "demo.ipynb");
         assert!(spans.iter().all(|span| span.kind == TokenKind::Plain));
         assert_eq!(spans[1].text, "example");
         assert!(spans[1].emphasized);
-        let deleted = highlight_standalone_line("demo.ipynb", text, None);
+        let deleted = highlight_standalone_line("demo.ipynb", text, &[]);
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0].text, text);
         assert_eq!(deleted[0].kind, TokenKind::Plain);
@@ -764,7 +966,7 @@ mod tests {
             ("run.zsh", "# comment", TokenKind::Comment),
         ] {
             let hl = FileHighlights::build(path, text);
-            let spans = hl.highlight_line(Some(1), text, None, path);
+            let spans = hl.highlight_line(Some(1), text, &[], path);
             assert_eq!(spans[0].kind, expected);
         }
         let path = crate::languages::fence_path("");
@@ -778,27 +980,16 @@ mod tests {
         let source = format!("{line}\n{}", "// hi\n".repeat(180_000));
         let hl = FileHighlights::build("test.rs", &source);
         assert!(hl.lines.is_empty());
-        let spans = hl.highlight_line(Some(1), line, None, "test.rs");
+        let spans = hl.highlight_line(Some(1), line, &[], "test.rs");
         assert_eq!(spans[0].kind, TokenKind::Keyword);
         let long = "123 ".repeat(5000);
         let hl = FileHighlights::build("test.rs", &long);
         assert!(hl.lines.is_empty());
-        let spans = hl.highlight_line(Some(1), &long, None, "test.rs");
+        let spans = hl.highlight_line(Some(1), &long, &[], "test.rs");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].kind, TokenKind::Plain);
         assert_eq!(spans[0].text, long);
-        assert_eq!(inline_diff_ranges(&long, "123 4"), (None, None));
-    }
-
-    #[test]
-    fn inline_ranges_use_utf8_boundaries_and_non_overlapping_character_counts() {
-        assert_eq!(inline_diff_ranges("甲乙丙", "甲☀乙丙"), (None, Some(3..6)));
-        assert_eq!(inline_diff_ranges("😃ab", "👋ab"), (None, None));
-        assert_eq!(inline_diff_ranges("aaaa", "aaa"), (Some(3..4), None));
-        assert_eq!(
-            inline_diff_ranges("a甲bc", "a😊bc"),
-            (Some(1..4), Some(1..5))
-        );
+        assert_eq!(inline_diff_ranges(&long, "123 4"), Default::default());
     }
 
     #[cfg(feature = "extra-languages")]
@@ -808,7 +999,7 @@ mod tests {
         let hl = FileHighlights::build("main.tf", source);
         let mut spans = Vec::new();
         for (idx, line) in source.lines().enumerate() {
-            spans.extend(hl.highlight_line(Some(idx as u32 + 1), line, None, "main.tf"));
+            spans.extend(hl.highlight_line(Some(idx as u32 + 1), line, &[], "main.tf"));
         }
         for (text, kind) in [
             ("resource", TokenKind::Keyword),
@@ -830,7 +1021,7 @@ mod tests {
     fn cuda_fence_highlights_kernel_qualifier_without_a_parser() {
         let path = crate::languages::fence_path("cuda");
         let sig = "__global__ void add()";
-        let spans = highlight_standalone_line(&path, sig, None);
+        let spans = highlight_standalone_line(&path, sig, &[]);
         assert_eq!(spans.first().unwrap().kind, TokenKind::Keyword);
         let spans = highlight_symbol_signature(&path, "function", sig);
         assert_eq!(spans.first().unwrap().kind, TokenKind::Keyword);
@@ -839,7 +1030,7 @@ mod tests {
     #[test]
     fn terraform_fence_supports_hcl_comments_without_a_parser() {
         let path = crate::languages::fence_path("terraform");
-        let spans = highlight_standalone_line(&path, "resource \"x\" \"y\" { # note", None);
+        let spans = highlight_standalone_line(&path, "resource \"x\" \"y\" { # note", &[]);
         assert_eq!(spans.first().unwrap().kind, TokenKind::Keyword);
         assert_eq!(spans.last().unwrap().kind, TokenKind::Comment);
     }
@@ -872,7 +1063,7 @@ mod tests {
             ("app.json", r#"{"title": "你好"}"#, "\"你好\"", String),
         ] {
             let hl = FileHighlights::build(path, source);
-            let spans = hl.highlight_line(Some(1), source, None, path);
+            let spans = hl.highlight_line(Some(1), source, &[], path);
             assert_eq!(
                 spans
                     .iter()
@@ -891,27 +1082,75 @@ mod tests {
     fn tree_sitter_highlights_rust_keywords_types_and_strings() {
         let src = "pub fn verify(tok: &str) -> bool {\n    // check\n    tok == \"ok\"\n}\n";
         let hl = FileHighlights::build("src/auth.rs", src);
-        let line1 = hl.highlight_line(Some(1), "pub fn verify(tok: &str) -> bool {", None, "src/auth.rs");
+        let line1 = hl.highlight_line(Some(1), "pub fn verify(tok: &str) -> bool {", &[], "src/auth.rs");
         assert!(line1.iter().any(|s| s.text == "fn" && s.kind == TokenKind::Keyword));
         assert!(line1.iter().any(|s| s.text == "verify" && s.kind == TokenKind::Function));
 
-        let line3 = hl.highlight_line(Some(3), "    tok == \"ok\"", None, "src/auth.rs");
+        let line3 = hl.highlight_line(Some(3), "    tok == \"ok\"", &[], "src/auth.rs");
         assert!(line3.iter().any(|s| s.text == "\"ok\"" && s.kind == TokenKind::String));
     }
 
     #[test]
-    fn inline_diff_ranges_isolates_changed_middle_span() {
-        let old = "    if self.ttl_secs <= 0 {";
-        let new = "    if self.is_expired(now) {";
-        let (old_r, new_r) = inline_diff_ranges(old, new);
-        assert_eq!(old_r.map(|r| &old[r]), Some("ttl_secs <= 0"));
-        assert_eq!(new_r.map(|r| &new[r]), Some("is_expired(now)"));
+    fn inline_diff_ranges_mark_each_changed_word() {
+        fn marked(old: &str, new: &str) -> (Vec<String>, Vec<String>) {
+            let (a, b) = inline_diff_ranges(old, new);
+            let slice = |line: &str, ranges: Vec<Range<usize>>| {
+                ranges.into_iter().map(|r| line[r].to_string()).collect()
+            };
+            (slice(old, a), slice(new, b))
+        }
+        let cases: [(&str, &str, &[&str], &[&str]); 10] = [
+            // Wrapping an expression leaves the expression alone.
+            ("    fill.mix(accent)", "    Some(fill.mix(accent))", &[], &["Some(", ")"]),
+            ("rows[code + 3] && rows[code + 3]", "rows[code + 6] && rows[code + 6]", &["3", "3"], &["6", "6"]),
+            // Words change as a whole, and neighbors separated by a space join.
+            ("if ttl_secs <= 0 {", "if ttl_millis <= 0 {", &["ttl_secs"], &["ttl_millis"]),
+            ("let a = old value;", "let a = brand new;", &["old value"], &["brand new"]),
+            ("a甲bc 甲乙丙", "a甲bc 甲☀乙丙", &[], &["☀"]),
+            ("x = 1", "x  =  1", &[], &[" ", " "]),
+            ("        muted: false,", "            muted: false,", &[], &["    "]),
+            ("    return x", "return x", &["    "], &[]),
+            // Too little is shared for word ranges to help.
+            ("alpha beta();", "gamma delta();", &[], &[]),
+            ("same", "same", &[], &[]),
+        ];
+        for (old, new, removed, added) in cases {
+            let (a, b) = marked(old, new);
+            assert_eq!((a, b), (removed.to_vec().iter().map(|s| s.to_string()).collect(),
+                added.to_vec().iter().map(|s| s.to_string()).collect()), "{old:?} -> {new:?}");
+        }
+    }
+
+    #[test]
+    fn pair_lines_follows_similar_lines_and_falls_back_to_position() {
+        let both = |i, j| (Some(i), Some(j));
+        // An inserted line must not shift the pairs that follow it.
+        assert_eq!(
+            pair_lines(
+                &["let total = count(items);", "print(total);"],
+                &["let items = load();", "let total = count(&items);", "println!(total);"],
+            ),
+            [(None, Some(0)), both(0, 1), both(1, 2)]
+        );
+        // A removed line stays alone.
+        assert_eq!(
+            pair_lines(&["// obsolete note", "run(fast);"], &["run(slow);"]),
+            [(Some(0), None), both(1, 0)]
+        );
+        // Lines with nothing in common keep their positions.
+        assert_eq!(pair_lines(&["one", "two"], &["three"]), [both(0, 0), (Some(1), None)]);
+        // Matches never cross, so the larger of two swapped lines wins.
+        assert_eq!(
+            pair_lines(&["alpha(1);", "a_longer_name(2);"], &["a_longer_name(2, x);", "alpha(1, x);"]),
+            [(Some(0), None), both(1, 0), (None, Some(1))]
+        );
+        assert_eq!(pair_lines(&[], &["new"]), [(None, Some(0))]);
     }
 
     #[test]
     fn lua_highlights_keywords_and_comments() {
         let hl = FileHighlights::build("lua/rex_scope.lua", "local x = 1 -- note\n");
-        let spans = hl.highlight_line(Some(1), "local x = 1 -- note", None, "lua/rex_scope.lua");
+        let spans = hl.highlight_line(Some(1), "local x = 1 -- note", &[], "lua/rex_scope.lua");
         assert!(spans.iter().any(|s| s.text == "local" && s.kind == TokenKind::Keyword));
         assert!(spans.iter().any(|s| s.text == "-- note" && s.kind == TokenKind::Comment));
     }
@@ -959,15 +1198,15 @@ mod tests {
     fn zsh_highlights_comments_and_functions_via_centralized_language_detection() {
         let source = "# setup\nrun_job() {\n  echo ok\n}\n";
         let hl = FileHighlights::build("scripts/deploy.zsh", source);
-        let comment = hl.highlight_line(Some(1), "# setup", None, "scripts/deploy.zsh");
+        let comment = hl.highlight_line(Some(1), "# setup", &[], "scripts/deploy.zsh");
         assert_eq!(comment[0].kind, TokenKind::Comment);
 
-        let standalone = highlight_standalone_line("scripts/deploy.zsh", "# inline note", None);
+        let standalone = highlight_standalone_line("scripts/deploy.zsh", "# inline note", &[]);
         assert_eq!(standalone[0].kind, TokenKind::Comment);
 
         #[cfg(feature = "extra-languages")]
         {
-            let fn_line = hl.highlight_line(Some(2), "run_job() {", None, "scripts/deploy.zsh");
+            let fn_line = hl.highlight_line(Some(2), "run_job() {", &[], "scripts/deploy.zsh");
             assert!(
                 fn_line
                     .iter()
