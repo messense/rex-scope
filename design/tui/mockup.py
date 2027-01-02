@@ -145,8 +145,9 @@ def header(s, who, state, tab, right, done=None, file_index=0):
     s.right(s.w - 2, 1, *[(r + "   ", "dim") for r in right], ("Uncommitted ▾", "text"))
 
 
-def footer(s, hints, more=True):
-    room = s.w - 4 - (9 if more else 0)
+def footer(s, hints, more=True, status=None):
+    right_w = (cells(status[0]) + 3) if status else 0
+    room = s.w - 4 - right_w - (9 if more else 0)
     shown = []
     for key, label in hints:
         size = (3 if shown else 0) + cells(key) + 1 + len(label)
@@ -155,6 +156,8 @@ def footer(s, hints, more=True):
             room -= size
     s.bottom = s.h
     s.spans(2, s.h - 1, *keys(shown + ([("?", "more")] if more else [])))
+    if status:
+        s.right(s.w - 2, s.h - 1, status)
 
 
 def rail(s, icons=False, done=False, file_index=0):

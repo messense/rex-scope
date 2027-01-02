@@ -8907,26 +8907,52 @@ while True:
             terminal.backend().buffer().clone()
         };
 
-        // Routine status text uses the secondary foreground without a severity marker.
-        app.show_status("No agent brief attached yet.".into());
-        let buf_info = render_footer_buf(&app);
         let footer_y = 23u16;
-        assert_eq!(buf_info[(2, footer_y)].symbol(), "N");
-        assert_eq!(buf_info[(2, footer_y)].fg, app.theme.text_dim);
+        let row_right = 110u16 - 2;
 
-        // Warning message uses changed_fg.
-        app.show_warning("Agent busy; queued thread.".into());
+        // Baseline hints on the left stay anchored when a status message appears on the right.
+        app.clear_status();
+        let baseline_footer = render_to_string(&app, 110, 24)
+            .lines()
+            .last()
+            .unwrap()
+            .to_owned();
+        let baseline_hints = baseline_footer.trim_end();
+
+        // Routine status text renders on the right in secondary foreground without a severity marker.
+        let info = "No agent brief attached yet.";
+        app.show_status(info.into());
+        let with_info_footer = render_to_string(&app, 110, 24)
+            .lines()
+            .last()
+            .unwrap()
+            .to_owned();
+        assert!(
+            with_info_footer.starts_with(baseline_hints),
+            "action hints shifted when status appeared:\n{baseline_footer}\n{with_info_footer}"
+        );
+        let buf_info = render_footer_buf(&app);
+        let info_x = row_right - info.len() as u16;
+        assert_eq!(buf_info[(info_x, footer_y)].symbol(), "N");
+        assert_eq!(buf_info[(info_x, footer_y)].fg, app.theme.text_dim);
+
+        // Warning message uses changed_fg on the right.
+        let warn = "Agent busy; queued thread.";
+        app.show_warning(warn.into());
         let buf_warn = render_footer_buf(&app);
-        assert_eq!(buf_warn[(2, footer_y)].symbol(), "!");
-        assert_eq!(buf_warn[(2, footer_y)].fg, app.theme.changed_fg);
-        assert_eq!(buf_warn[(5, footer_y)].fg, app.theme.changed_fg);
+        let warn_x = row_right - (3 + warn.len() as u16);
+        assert_eq!(buf_warn[(warn_x, footer_y)].symbol(), "!");
+        assert_eq!(buf_warn[(warn_x, footer_y)].fg, app.theme.changed_fg);
+        assert_eq!(buf_warn[(warn_x + 3, footer_y)].fg, app.theme.changed_fg);
 
-        // Error message uses deleted_fg.
-        app.show_error("Diff reload error: failed".into());
+        // Error message uses deleted_fg on the right.
+        let err = "Diff reload error: failed";
+        app.show_error(err.into());
         let buf_err = render_footer_buf(&app);
-        assert_eq!(buf_err[(2, footer_y)].symbol(), "✕");
-        assert_eq!(buf_err[(2, footer_y)].fg, app.theme.deleted_fg);
-        assert_eq!(buf_err[(5, footer_y)].fg, app.theme.deleted_fg);
+        let err_x = row_right - (3 + err.len() as u16);
+        assert_eq!(buf_err[(err_x, footer_y)].symbol(), "✕");
+        assert_eq!(buf_err[(err_x, footer_y)].fg, app.theme.deleted_fg);
+        assert_eq!(buf_err[(err_x + 3, footer_y)].fg, app.theme.deleted_fg);
     }
 
     #[test]
@@ -9214,8 +9240,8 @@ while True:
         app.show_error(format!("Cannot load {}", "路径".repeat(30)));
         let screen = render_to_string(&app, 40, 10);
         let footer = screen.lines().last().unwrap();
-        assert!(footer.contains("Cannot load") && footer.contains('…'), "{screen}");
-        assert!(footer.trim_end().ends_with("? more"), "{screen}");
+        assert!(footer.trim_start().starts_with("? more"), "{screen}");
+        assert!(footer.contains("Cannot load") && footer.trim_end().ends_with('…'), "{screen}");
 
         for ch in ['g', '/'] {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));

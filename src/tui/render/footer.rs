@@ -325,10 +325,13 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         keys.push(("Shift+Enter", "new line"));
         if comp.needs_text && comp.body.trim().is_empty() {
-            let warning = "!  Write something first";
-            frame.render_widget(Line::styled(warning, Style::default().fg(t.changed_fg)), row);
+            let warning = truncate_ellipsis("!  Write something first", width);
             let room = width.saturating_sub(warning.width() + 3);
-            frame.render_widget(hints(t, keys, room, false).right_aligned(), row);
+            frame.render_widget(hints(t, keys, room, false), row);
+            frame.render_widget(
+                Line::styled(warning, Style::default().fg(t.changed_fg)).right_aligned(),
+                row,
+            );
         } else {
             frame.render_widget(hints(t, keys, width, false), row);
         }
@@ -397,7 +400,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    let left = app.status_message.as_deref().map(|message| {
+    let status = app.status_message.as_deref().map(|message| {
         let (marker, color) = match app.status_severity {
             StatusSeverity::Error => ("✕  ", t.deleted_fg),
             StatusSeverity::Warning => ("!  ", t.changed_fg),
@@ -406,7 +409,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let message = truncate_ellipsis(message, width.saturating_sub(9 + marker.width()));
         Line::styled(format!("{marker}{message}"), Style::default().fg(color))
     });
-    let room = width.saturating_sub(left.as_ref().map_or(0, |line| line.width() + 3));
+    let room = width.saturating_sub(status.as_ref().map_or(0, |line| line.width() + 3));
     let image_meta = app.active_binary_image_meta();
     let is_image_view = image_meta.is_some();
     let hits = app.hit_map.borrow();
@@ -444,10 +447,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .chain(unwrap)
         .take(5);
     let hints = hints(t, choices, room, true);
-    if let Some(left) = left {
-        frame.render_widget(left, row);
-        frame.render_widget(hints.right_aligned(), row);
-    } else {
-        frame.render_widget(hints, row);
+    frame.render_widget(hints, row);
+    if let Some(status) = status {
+        frame.render_widget(status.right_aligned(), row);
     }
 }
