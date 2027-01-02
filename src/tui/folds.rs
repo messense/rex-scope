@@ -135,13 +135,13 @@ impl App {
         if self.whole_file_hunk().is_some() {
             return vec![(0, 0)];
         }
-        let header = |i, row| match row {
-            DiffRow::HunkHeader { hunk_idx, .. } => Some((i, hunk_idx)),
+        let header = |i, row: &DiffRow| match row {
+            DiffRow::HunkHeader { hunk_idx, .. } => Some((i, *hunk_idx)),
             _ => None,
         };
         if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
             self.split_diff_rows()
-                .into_iter()
+                .iter()
                 .enumerate()
                 .filter_map(|(i, r)| match r {
                     SplitRow::Full(row) => header(i, row),
@@ -150,7 +150,7 @@ impl App {
                 .collect()
         } else {
             self.diff_rows()
-                .into_iter()
+                .iter()
                 .enumerate()
                 .filter_map(|(i, r)| header(i, r))
                 .collect()

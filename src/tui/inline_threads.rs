@@ -10,6 +10,19 @@ impl InlineThreads {
     pub(super) fn folded(&self, thread: &ReviewThread) -> bool {
         thread.status == ThreadStatus::Resolved && !self.expanded.contains(thread.id.as_str())
     }
+
+    pub(super) fn hash_into(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.hidden.hash(h);
+        self.expanded.len().hash(h);
+        let mut xor = 0u64;
+        for id in &self.expanded {
+            let mut item = std::collections::hash_map::DefaultHasher::new();
+            id.hash(&mut item);
+            xor ^= std::hash::Hasher::finish(&item);
+        }
+        xor.hash(h);
+    }
 }
 
 // Thread rows are inserted between source rows. Keep both ends of a selection on

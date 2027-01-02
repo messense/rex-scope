@@ -32,6 +32,14 @@ impl ReviewNav {
         }
         !includes || matched
     }
+
+    pub(super) fn hash_into(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.query().hash(h);
+        self.hide_reviewed.hash(h);
+        self.hide_tests.hash(h);
+        self.revealed_test.hash(h);
+    }
 }
 
 impl App {
@@ -90,9 +98,9 @@ impl App {
         self.browse.tree = None;
         let visible: Vec<_> = self
             .rail_entries()
-            .into_iter()
+            .iter()
             .filter_map(|e| match e {
-                RailEntry::File { file_idx, .. } => Some(file_idx),
+                RailEntry::File { file_idx, .. } => Some(*file_idx),
                 _ => None,
             })
             .collect();

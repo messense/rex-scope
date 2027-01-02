@@ -389,14 +389,11 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
     if app.is_rail_visible(area.width) {
-        let entries = app.browse.tree.is_none().then(|| app.rail_entries());
-        let natural = match &entries {
-            Some(entries) => app.natural_rail_width_for_entries(entries),
-            None => app
-                .browse
-                .tree
-                .as_ref()
-                .map_or(0, |tree| tree.natural_width()),
+        let (entries, natural) = if let Some(tree) = &app.browse.tree {
+            (None, tree.natural_width())
+        } else {
+            let (entries, natural) = app.cached_rail_entries_and_width();
+            (Some(entries), natural)
         };
         app.display.set_natural_width(natural);
         let rail_width = app.display.rail_width(area.width);
@@ -2697,42 +2694,49 @@ fn draw_diff_rows(
 
     let is_split = app.effective_diff_layout(frame_width) == DiffLayout::Split;
     // One screen on either side preserves centering and end-of-file backfill.
-    let (first, rows) = if let Some(hunk) = app.whole_file_hunk() {
+    if let Some(hunk) = app.whole_file_hunk() {
         let cursor = app.diff_cursor.min(hunk.lines.len());
         let height = area.height as usize;
         let first = cursor.saturating_sub(height);
         let end = (cursor + height + 1).min(hunk.lines.len() + 1);
-        let rows = (first..end).map(|idx| {
-            if idx == 0 {
-                return DiffRow::HunkHeader { hunk_idx: 0, text: hunk.header.clone() };
-            }
-            let line = &hunk.lines[idx - 1];
-            DiffRow::Line {
-                hunk_idx: Some(0),
-                hunk_hash: hunk.hash.clone(),
-                kind: line.kind,
-                old_line: line.old_line,
-                new_line: line.new_line,
-                text: line.text.clone(),
-                emphasis: Vec::new(),
-            }
-        }).collect();
-        (first, rows)
+        let rows: Vec<DiffRow> = (first..end)
+            .map(|idx| {
+                if idx == 0 {
+                    return DiffRow::HunkHeader {
+                        hunk_idx: 0,
+                        text: hunk.header.clone(),
+                    };
+                }
+                let line = &hunk.lines[idx - 1];
+                DiffRow::Line {
+                    hunk_idx: Some(0),
+                    hunk_hash: hunk.hash.clone(),
+                    kind: line.kind,
+                    old_line: line.old_line,
+                    new_line: line.new_line,
+                    text: line.text.clone(),
+                    emphasis: Vec::new(),
+                }
+            })
+            .collect();
+        if is_split {
+            let split_rows = super::build_split_rows(&app.aligned_blocks, &rows);
+            let cursor = app
+                .diff_cursor
+                .min(first + split_rows.len().saturating_sub(1));
+            draw_split_diff_rows(frame, area, app, &split_rows, cursor, focused, first);
+        } else {
+            let cursor = app.diff_cursor.min(first + rows.len().saturating_sub(1));
+            draw_diff_row_slice(frame, area, app, &rows, Some(cursor), focused, first);
+        }
     } else if is_split {
-        // Split view computes its own line alignment; skip unified emphasis to avoid double work.
-        (0, app.diff_rows_without_emphasis())
+        let split_rows = app.split_diff_rows();
+        let cursor = app.diff_cursor.min(split_rows.len().saturating_sub(1));
+        draw_split_diff_rows(frame, area, app, &split_rows, cursor, focused, 0);
     } else {
-        (0, app.diff_rows())
-    };
-    if is_split {
-        let split_rows = super::build_split_rows(&app.aligned_blocks, &rows);
-        let cursor = app
-            .diff_cursor
-            .min(first + split_rows.len().saturating_sub(1));
-        draw_split_diff_rows(frame, area, app, &split_rows, cursor, focused, first);
-    } else {
-        let cursor = app.diff_cursor.min(first + rows.len().saturating_sub(1));
-        draw_diff_row_slice(frame, area, app, &rows, Some(cursor), focused, first);
+        let rows = app.diff_rows();
+        let cursor = app.diff_cursor.min(rows.len().saturating_sub(1));
+        draw_diff_row_slice(frame, area, app, &rows, Some(cursor), focused, 0);
     }
 }
 
@@ -3187,7 +3191,7 @@ fn draw_binary_image_view(
 ) {
     let t = &app.theme;
     let rows = if meta.format == crate::kitty::ImageFormat::Svg {
-        app.svg_preview_thread_rows()
+        std::rc::Rc::from(app.svg_preview_thread_rows())
     } else {
         app.diff_rows()
     };
@@ -7640,11 +7644,11 @@ mod tests {
         app.expanded_symbols.insert("demo.rs::gone".into());
         app.ensure_active_file_cached();
 
-        let code: Vec<_> = app
-            .symbol_tree_rows()
-            .into_iter()
+        let rows = app.symbol_tree_rows();
+        let code: Vec<_> = rows
+            .iter()
             .filter_map(|r| match r {
-                SymbolTreeRow::CodeLine { text, .. } => Some(text),
+                SymbolTreeRow::CodeLine { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();

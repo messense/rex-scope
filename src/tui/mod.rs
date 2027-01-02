@@ -58,10 +58,13 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use std::cell::{OnceCell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -554,6 +557,48 @@ impl BinaryImageMeta {
 const MAX_FILE_TEXT_CACHE: usize = 64;
 const MAX_TRANSIENT_FILES: usize = 32;
 
+struct DerivedViewCache {
+    rail_fp: Option<u64>,
+    rail_entries: Rc<[RailEntry]>,
+    rail_natural_width: u16,
+    diff_fp: Option<u64>,
+    diff_rows: Rc<[DiffRow]>,
+    split_fp: Option<u64>,
+    split_rows: Rc<[SplitRow]>,
+    symbol_fp: Option<u64>,
+    symbol_rows: Rc<[SymbolTreeRow]>,
+}
+
+impl Default for DerivedViewCache {
+    fn default() -> Self {
+        Self {
+            rail_fp: None,
+            rail_entries: Rc::from([]),
+            rail_natural_width: 0,
+            diff_fp: None,
+            diff_rows: Rc::from([]),
+            split_fp: None,
+            split_rows: Rc::from([]),
+            symbol_fp: None,
+            symbol_rows: Rc::from([]),
+        }
+    }
+}
+
+impl DerivedViewCache {
+    fn clear(&mut self) {
+        self.rail_fp = None;
+        self.rail_entries = Rc::from([]);
+        self.rail_natural_width = 0;
+        self.diff_fp = None;
+        self.diff_rows = Rc::from([]);
+        self.split_fp = None;
+        self.split_rows = Rc::from([]);
+        self.symbol_fp = None;
+        self.symbol_rows = Rc::from([]);
+    }
+}
+
 #[derive(Default)]
 struct QuickSearchCache {
     file_key: Option<(String, usize, usize, usize)>,
@@ -1023,6 +1068,7 @@ pub struct App {
     pub file_lines_cache: HashMap<String, Vec<String>>,
     pub file_highlights_cache: HashMap<String, FileHighlights>,
     quick_search_cache: RefCell<QuickSearchCache>,
+    derived_cache: RefCell<DerivedViewCache>,
     browse: browse::Browser,
     checkout: Option<checkout::Picker>,
     pending_checkout: Option<std::path::PathBuf>,
@@ -1156,6 +1202,7 @@ impl App {
             file_lines_cache: HashMap::new(),
             file_highlights_cache: HashMap::new(),
             quick_search_cache: RefCell::new(QuickSearchCache::default()),
+            derived_cache: RefCell::new(DerivedViewCache::default()),
             browse: browse::Browser::default(),
             checkout: None,
             pending_checkout: None,
@@ -2511,7 +2558,199 @@ impl App {
         }
     }
 
-    pub fn symbol_tree_rows(&self) -> Vec<SymbolTreeRow> {
+    fn hash_file_threads(&self, path: &str, h: &mut DefaultHasher) {
+        self.inline_threads.hash_into(h);
+        for t in &self.state.threads {
+            if t.anchor.file == path {
+                t.id.hash(h);
+                std::mem::discriminant(&t.status).hash(h);
+                std::mem::discriminant(&t.intent).hash(h);
+                std::mem::discriminant(&t.anchor.kind).hash(h);
+                t.anchor.hunk_hash.hash(h);
+                t.anchor.symbol_path.hash(h);
+                t.anchor.start_line.hash(h);
+                t.anchor.end_line.hash(h);
+                t.body.hash(h);
+                t.suggestion.hash(h);
+                t.drift.map(|d| std::mem::discriminant(&d)).hash(h);
+                t.replies.len().hash(h);
+                for r in &t.replies {
+                    r.round.hash(h);
+                    r.body.hash(h);
+                }
+            }
+        }
+    }
+
+    fn symbol_tree_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.active_file_idx.hash(&mut h);
+        self.show_unchanged_symbols.hash(&mut h);
+        if let Some(file) = self.active_file() {
+            file.path.hash(&mut h);
+            std::mem::discriminant(&file.status).hash(&mut h);
+            file.file_sha.hash(&mut h);
+            file.hunks.len().hash(&mut h);
+            for hunk in &file.hunks {
+                hunk.hash.hash(&mut h);
+                hunk.lines.len().hash(&mut h);
+            }
+            file.symbols.len().hash(&mut h);
+            for sym in &file.symbols {
+                sym.id.hash(&mut h);
+                sym.start_line.hash(&mut h);
+                sym.end_line.hash(&mut h);
+                std::mem::discriminant(&sym.change).hash(&mut h);
+                sym.added.hash(&mut h);
+                sym.deleted.hash(&mut h);
+                sym.span_hash.hash(&mut h);
+            }
+            let prefix = format!("{}::", file.path);
+            for key in self.expanded_symbols.range(prefix.clone()..) {
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                key.hash(&mut h);
+            }
+            self.file_lines_cache
+                .get(&file.path)
+                .map(|lines| {
+                    (
+                        lines.len(),
+                        lines.first().map(String::len),
+                        lines.last().map(String::len),
+                    )
+                })
+                .hash(&mut h);
+            self.hash_file_threads(&file.path, &mut h);
+        }
+        h.finish()
+    }
+
+    fn diff_rows_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.active_file_idx.hash(&mut h);
+        std::mem::discriminant(&self.view_mode).hash(&mut h);
+        self.symbol_index.hash(&mut h);
+        self.expand_all_context.hash(&mut h);
+        std::mem::discriminant(&self.state.scope).hash(&mut h);
+        self.state.base_ref.hash(&mut h);
+        self.state.commit_ref.hash(&mut h);
+        if let Some(file) = self.active_file() {
+            file.path.hash(&mut h);
+            std::mem::discriminant(&file.status).hash(&mut h);
+            file.binary.hash(&mut h);
+            file.file_sha.hash(&mut h);
+            file.hunks.len().hash(&mut h);
+            for hunk in &file.hunks {
+                hunk.hash.hash(&mut h);
+                hunk.old_start.hash(&mut h);
+                hunk.old_count.hash(&mut h);
+                hunk.new_start.hash(&mut h);
+                hunk.new_count.hash(&mut h);
+                hunk.lines.len().hash(&mut h);
+            }
+            if self.view_mode == ViewMode::SymbolDiff
+                && let Some(sym) = file.symbols.get(self.symbol_index)
+            {
+                sym.id.hash(&mut h);
+                sym.start_line.hash(&mut h);
+                sym.end_line.hash(&mut h);
+                std::mem::discriminant(&sym.change).hash(&mut h);
+                sym.span_hash.hash(&mut h);
+            }
+            if let Some(folded) = self.folded_hunks.get(&file.path) {
+                folded.len().hash(&mut h);
+                for f in folded {
+                    f.hash(&mut h);
+                }
+            }
+            let gap_prefix = format!("{}::", file.path);
+            for (k, v) in self.expanded_gaps.range(gap_prefix.clone()..) {
+                if !k.starts_with(&gap_prefix) {
+                    break;
+                }
+                k.hash(&mut h);
+                v.hash(&mut h);
+            }
+            self.file_lines_cache
+                .get(&file.path)
+                .map(|lines| {
+                    (
+                        lines.len(),
+                        lines.first().map(String::len),
+                        lines.last().map(String::len),
+                    )
+                })
+                .hash(&mut h);
+            self.hash_file_threads(&file.path, &mut h);
+        }
+        h.finish()
+    }
+
+    fn rail_entries_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.diffs.len().hash(&mut h);
+        for d in &self.diffs {
+            d.path.hash(&mut h);
+            std::mem::discriminant(&d.status).hash(&mut h);
+            d.added.hash(&mut h);
+            d.deleted.hash(&mut h);
+            d.muted.hash(&mut h);
+            d.file_sha.hash(&mut h);
+            d.symbols.len().hash(&mut h);
+        }
+        self.show_muted.hash(&mut h);
+        self.focus_only.hash(&mut h);
+        self.nav.hash_into(&mut h);
+        self.collapsed_folders.len().hash(&mut h);
+        for k in &self.collapsed_folders {
+            k.hash(&mut h);
+        }
+        self.transient_paths.len().hash(&mut h);
+        let mut txor = 0u64;
+        for p in &self.transient_paths {
+            let mut item = DefaultHasher::new();
+            p.hash(&mut item);
+            txor ^= item.finish();
+        }
+        txor.hash(&mut h);
+        self.state.reviewed_hashes.len().hash(&mut h);
+        for (k, v) in &self.state.reviewed_hashes {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        self.state.threads.len().hash(&mut h);
+        for t in &self.state.threads {
+            t.anchor.file.hash(&mut h);
+            std::mem::discriminant(&t.status).hash(&mut h);
+        }
+        if let Some(brief) = &self.state.brief {
+            brief.annotations.len().hash(&mut h);
+            for ann in &brief.annotations {
+                ann.file.hash(&mut h);
+                std::mem::discriminant(&ann.priority).hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    pub fn symbol_tree_rows(&self) -> Rc<[SymbolTreeRow]> {
+        let fp = self.symbol_tree_fingerprint();
+        {
+            let cache = self.derived_cache.borrow();
+            if cache.symbol_fp == Some(fp) {
+                return Rc::clone(&cache.symbol_rows);
+            }
+        }
+        let rows: Rc<[SymbolTreeRow]> = self.build_symbol_tree_rows().into();
+        let mut cache = self.derived_cache.borrow_mut();
+        cache.symbol_fp = Some(fp);
+        cache.symbol_rows = Rc::clone(&rows);
+        rows
+    }
+
+    fn build_symbol_tree_rows(&self) -> Vec<SymbolTreeRow> {
         let Some(file) = self.active_file() else {
             return Vec::new();
         };
@@ -2607,8 +2846,26 @@ impl App {
         self.build_diff_rows_for(file, Some(sym), true)
     }
 
-    pub fn rail_entries(&self) -> Vec<RailEntry> {
-        self.build_rail_entries(false)
+    pub fn rail_entries(&self) -> Rc<[RailEntry]> {
+        self.cached_rail_entries_and_width().0
+    }
+
+    pub(super) fn cached_rail_entries_and_width(&self) -> (Rc<[RailEntry]>, u16) {
+        let fp = self.rail_entries_fingerprint();
+        {
+            let cache = self.derived_cache.borrow();
+            if cache.rail_fp == Some(fp) {
+                return (Rc::clone(&cache.rail_entries), cache.rail_natural_width);
+            }
+        }
+        let built = self.build_rail_entries(false);
+        let natural = self.natural_rail_width_for_entries(&built);
+        let entries: Rc<[RailEntry]> = built.into();
+        let mut cache = self.derived_cache.borrow_mut();
+        cache.rail_fp = Some(fp);
+        cache.rail_entries = Rc::clone(&entries);
+        cache.rail_natural_width = natural;
+        (entries, natural)
     }
 
     pub(super) fn has_multiple_visible_files(&self) -> bool {
@@ -2665,7 +2922,7 @@ impl App {
         let w = if let Some(tree) = &self.browse.tree {
             tree.natural_width()
         } else {
-            self.natural_rail_width_for_entries(&self.rail_entries())
+            self.cached_rail_entries_and_width().1
         };
         self.display.set_natural_width(w);
     }
@@ -2975,8 +3232,19 @@ impl App {
         }
     }
 
-    pub fn diff_rows(&self) -> Vec<DiffRow> {
-        self.diff_rows_inner(true)
+    pub fn diff_rows(&self) -> Rc<[DiffRow]> {
+        let fp = self.diff_rows_fingerprint();
+        {
+            let cache = self.derived_cache.borrow();
+            if cache.diff_fp == Some(fp) {
+                return Rc::clone(&cache.diff_rows);
+            }
+        }
+        let rows: Rc<[DiffRow]> = self.diff_rows_inner(true).into();
+        let mut cache = self.derived_cache.borrow_mut();
+        cache.diff_fp = Some(fp);
+        cache.diff_rows = Rc::clone(&rows);
+        rows
     }
 
     pub(super) fn diff_rows_without_emphasis(&self) -> Vec<DiffRow> {
@@ -2999,9 +3267,20 @@ impl App {
         self.build_diff_rows_for(file, symbol_filter, compute_emphasis)
     }
 
-    pub fn split_diff_rows(&self) -> Vec<SplitRow> {
+    pub fn split_diff_rows(&self) -> Rc<[SplitRow]> {
+        let fp = self.diff_rows_fingerprint();
+        {
+            let cache = self.derived_cache.borrow();
+            if cache.split_fp == Some(fp) {
+                return Rc::clone(&cache.split_rows);
+            }
+        }
         let unified = self.diff_rows_without_emphasis();
-        build_split_rows(&self.aligned_blocks, &unified)
+        let rows: Rc<[SplitRow]> = build_split_rows(&self.aligned_blocks, &unified).into();
+        let mut cache = self.derived_cache.borrow_mut();
+        cache.split_fp = Some(fp);
+        cache.split_rows = Rc::clone(&rows);
+        rows
     }
 
     // A whole-file addition or deletion has one header followed by one row
@@ -3040,7 +3319,7 @@ impl App {
         if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
             self.split_diff_rows().len()
         } else {
-            self.diff_rows_without_emphasis().len()
+            self.diff_rows().len()
         }
     }
 
@@ -5980,10 +6259,10 @@ impl App {
         self.reveal_line(target_line);
         // If the target line lives inside a collapsed context gap, auto-expand that gap.
         if self.whole_file_hunk().is_none()
-            && let Some(gap_id) = self.diff_rows().into_iter().find_map(|r| match r {
+            && let Some(gap_id) = self.diff_rows().iter().find_map(|r| match r {
                 DiffRow::ContextGap { gap_id, new_start, line_count, .. }
-                    if target_line >= new_start
-                        && target_line < new_start.saturating_add(line_count as u32) => Some(gap_id),
+                    if target_line >= *new_start
+                        && target_line < new_start.saturating_add(*line_count as u32) => Some(gap_id.clone()),
                 _ => None,
             })
         {
@@ -6783,13 +7062,13 @@ impl App {
     }
 
     fn step_active_file(&mut self, delta: isize) {
-        let file_index = |entry| match entry {
-            RailEntry::File { file_idx, .. } => Some(file_idx),
+        let file_index = |entry: &RailEntry| match entry {
+            RailEntry::File { file_idx, .. } => Some(*file_idx),
             _ => None,
         };
         let visible: Vec<_> = self
             .rail_entries()
-            .into_iter()
+            .iter()
             .filter_map(file_index)
             .collect();
         if visible.is_empty() {
@@ -6803,7 +7082,7 @@ impl App {
             // a filter hides it. Use its unfiltered position as the anchor.
             let ordered: Vec<_> = self
                 .build_rail_entries(true)
-                .into_iter()
+                .iter()
                 .filter_map(file_index)
                 .collect();
             let Some(pos) = ordered.iter().position(|&idx| idx == self.active_file_idx) else {
@@ -8088,6 +8367,7 @@ impl App {
         self.file_lines_cache.clear();
         self.file_highlights_cache.clear();
         self.quick_search_cache.borrow_mut().clear();
+        self.derived_cache.borrow_mut().clear();
         self.active_image_cache.borrow_mut().take();
         self.markdown_image_cache.borrow_mut().clear();
         self.transient_paths.clear();
