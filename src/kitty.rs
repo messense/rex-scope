@@ -347,7 +347,11 @@ pub const fn svg_preview_compiled() -> bool {
 }
 
 /// Extracts natural `(width, height)` pixel dimensions for an SVG document.
+/// Tries the fast 4 KiB header parser first and only parses the full DOM when needed.
 pub fn probe_svg_dimensions(svg_bytes: &[u8]) -> Option<(u32, u32)> {
+    if let Some(dims) = probe_svg_dimensions_header(svg_bytes) {
+        return Some(dims);
+    }
     #[cfg(feature = "svg-preview")]
     {
         let opts = resvg::usvg::Options::default();
@@ -358,7 +362,7 @@ pub fn probe_svg_dimensions(svg_bytes: &[u8]) -> Option<(u32, u32)> {
             return non_zero_dims(w, h);
         }
     }
-    probe_svg_dimensions_header(svg_bytes)
+    None
 }
 
 fn probe_svg_dimensions_header(svg_bytes: &[u8]) -> Option<(u32, u32)> {
@@ -757,12 +761,15 @@ pub fn prepare_display_png(
 }
 
 #[cfg(feature = "kitty-images")]
-fn decode_and_resize_png(source_bytes: &[u8], target_w: u32, target_h: u32) -> Result<PreparedPng> {
+fn resize_decoded_to_png(
+    decoded: image::DynamicImage,
+    target_w: u32,
+    target_h: u32,
+) -> Result<PreparedPng> {
     use image::GenericImageView as _;
     use image::imageops::FilterType;
     use std::io::Cursor;
 
-    let decoded = image::load_from_memory(source_bytes)?;
     let (source_width, source_height) = decoded.dimensions();
     let final_img = if source_width > target_w || source_height > target_h {
         decoded.resize(target_w, target_h, FilterType::Triangle)
@@ -783,6 +790,12 @@ fn decode_and_resize_png(source_bytes: &[u8], target_w: u32, target_h: u32) -> R
     })
 }
 
+#[cfg(feature = "kitty-images")]
+fn decode_and_resize_png(source_bytes: &[u8], target_w: u32, target_h: u32) -> Result<PreparedPng> {
+    let decoded = image::load_from_memory(source_bytes)?;
+    resize_decoded_to_png(decoded, target_w, target_h)
+}
+
 #[cfg(not(feature = "kitty-images"))]
 fn decode_and_resize_png(
     _source_bytes: &[u8],
@@ -791,6 +804,9 @@ fn decode_and_resize_png(
 ) -> Result<PreparedPng> {
     bail!("kitty-images Cargo feature is disabled; cannot decode or downscale raster image")
 }
+
+/// Maximum pixel count allowed in an uncompressed RGBA pixel-diff canvas (4096×4096 = 64 MiB).
+const MAX_PIXEL_DIFF_PIXELS: u64 = 4096 * 4096;
 
 /// Builds an RGBA pixel-diff PNG comparing `old_bytes` and `new_bytes`, dimming unchanged
 /// pixels to 30% luminance over a subtle checkerboard and highlighting changed pixels in
@@ -805,12 +821,29 @@ pub fn build_pixel_diff_png(
     use image::{DynamicImage, Rgba, RgbaImage};
     use std::io::Cursor;
 
+    if let (Some((ow, oh)), Some((nw, nh))) = (
+        probe_image_dimensions(old_bytes),
+        probe_image_dimensions(new_bytes),
+    ) {
+        let total = u64::from(ow.max(nw)) * u64::from(oh.max(nh));
+        if total > MAX_PIXEL_DIFF_PIXELS {
+            bail!(
+                "image dimensions ({}×{}) exceed pixel-diff limit",
+                ow.max(nw),
+                oh.max(nh)
+            );
+        }
+    }
+
     let old_img = image::load_from_memory(old_bytes)?.to_rgba8();
     let new_img = image::load_from_memory(new_bytes)?.to_rgba8();
 
     let width = old_img.width().max(new_img.width());
     let height = old_img.height().max(new_img.height());
     let total_pixels = u64::from(width) * u64::from(height);
+    if total_pixels > MAX_PIXEL_DIFF_PIXELS {
+        bail!("image dimensions ({width}×{height}) exceed pixel-diff limit");
+    }
 
     let mut diff_img = RgbaImage::new(width, height);
     let mut changed_pixels: u64 = 0;
@@ -1120,9 +1153,8 @@ impl KittySession {
         }
         if inner.supported && !supported {
             encode_delete_all(&mut inner.pending_writes);
-            for entry in inner.entries.values_mut() {
-                entry.uploaded = false;
-            }
+            inner.entries.clear();
+            inner.total_cached_bytes = 0;
         }
         inner.supported = supported;
         inner.generation = inner.generation.wrapping_add(1);
@@ -1158,6 +1190,25 @@ impl KittySession {
         max_cols: u16,
         max_rows: u16,
     ) -> Result<Option<PreparedPlacement>> {
+        self.prepare_image_hashed(
+            source_bytes,
+            hash_bytes(source_bytes),
+            None,
+            max_cols,
+            max_rows,
+        )
+    }
+
+    /// Variant of [`Self::prepare_image`] that accepts a precomputed SHA-256 hash and optional
+    /// probed dimensions to avoid hashing multi-MB image buffers on every render frame.
+    pub fn prepare_image_hashed(
+        &self,
+        source_bytes: &[u8],
+        content_hash: [u8; 32],
+        known_dims: Option<(u32, u32)>,
+        max_cols: u16,
+        max_rows: u16,
+    ) -> Result<Option<PreparedPlacement>> {
         let (supported, cell_px) = {
             let inner = self.inner.borrow();
             (inner.supported, inner.cell_px)
@@ -1166,20 +1217,94 @@ impl KittySession {
             return Ok(None);
         }
 
-        let Some((src_w, src_h)) = probe_or_decode_dimensions(source_bytes) else {
-            bail!("unable to determine image dimensions");
-        };
-        let (cols, rows) = fit_image_cells(src_w, src_h, max_cols, max_rows, cell_px);
-        if cols == 0 || rows == 0 {
-            return Ok(None);
+        let probed = known_dims.or_else(|| probe_image_dimensions(source_bytes));
+        if let Some((src_w, src_h)) = probed {
+            let (cols, rows) = fit_image_cells(src_w, src_h, max_cols, max_rows, cell_px);
+            if cols == 0 || rows == 0 {
+                return Ok(None);
+            }
+            return self.prepare_image_at_cells_hashed(source_bytes, content_hash, cols, rows);
         }
-        self.prepare_image_at_cells(source_bytes, cols, rows)
+
+        // Header probe failed: decode once and reuse the decoded image for resizing.
+        #[cfg(feature = "kitty-images")]
+        {
+            let decoded = image::load_from_memory(source_bytes)?;
+            let (src_w, src_h) = image::GenericImageView::dimensions(&decoded);
+            let (cols, rows) = fit_image_cells(src_w, src_h, max_cols, max_rows, cell_px);
+            let cols = cols.min(MAX_PLACEHOLDER_DIM);
+            let rows = rows.min(MAX_PLACEHOLDER_DIM);
+            if cols == 0 || rows == 0 {
+                return Ok(None);
+            }
+            let key = PlacementKey {
+                content_hash,
+                cols,
+                rows,
+            };
+            if let Some(hit) = self.lookup_cached_placement(key) {
+                return Ok(Some(hit));
+            }
+            let target_w = (u32::from(cols.max(1)) * u32::from(cell_px.width_px.max(1))).max(1);
+            let target_h = (u32::from(rows.max(1)) * u32::from(cell_px.height_px.max(1))).max(1);
+            let prepared = resize_decoded_to_png(decoded, target_w, target_h)?;
+            Ok(self.insert_cached_png(
+                key,
+                prepared.png_bytes,
+                prepared.source_width,
+                prepared.source_height,
+            ))
+        }
+        #[cfg(not(feature = "kitty-images"))]
+        {
+            bail!("unable to determine image dimensions");
+        }
+    }
+
+    fn lookup_cached_placement(&self, key: PlacementKey) -> Option<PreparedPlacement> {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.supported || !inner.entries.contains_key(&key) {
+            return None;
+        }
+        let tick = inner.touch();
+        let (slot, source_width, source_height, reupload_png) = {
+            let entry = inner.entries.get_mut(&key).expect("checked contains_key");
+            entry.last_used = tick;
+            let needs_upload = !entry.uploaded;
+            entry.uploaded = true;
+            (
+                entry.slot,
+                entry.source_width,
+                entry.source_height,
+                needs_upload.then(|| entry.png_bytes.clone()),
+            )
+        };
+        if let Some(png) = reupload_png {
+            encode_virtual_png_placement(slot, &png, key.cols, key.rows, &mut inner.pending_writes);
+        }
+        Some(PreparedPlacement {
+            slot,
+            cols: key.cols,
+            rows: key.rows,
+            source_width,
+            source_height,
+        })
     }
 
     /// Prepares and caches `source_bytes` for an explicit `(cols, rows)` virtual placeholder grid.
     pub fn prepare_image_at_cells(
         &self,
         source_bytes: &[u8],
+        cols: u16,
+        rows: u16,
+    ) -> Result<Option<PreparedPlacement>> {
+        self.prepare_image_at_cells_hashed(source_bytes, hash_bytes(source_bytes), cols, rows)
+    }
+
+    fn prepare_image_at_cells_hashed(
+        &self,
+        source_bytes: &[u8],
+        content_hash: [u8; 32],
         cols: u16,
         rows: u16,
     ) -> Result<Option<PreparedPlacement>> {
@@ -1190,43 +1315,21 @@ impl KittySession {
         }
 
         let key = PlacementKey {
-            content_hash: hash_bytes(source_bytes),
+            content_hash,
             cols,
             rows,
         };
 
         let cell_px = {
-            let mut inner = self.inner.borrow_mut();
+            let inner = self.inner.borrow();
             if !inner.supported {
                 return Ok(None);
             }
-            if inner.entries.contains_key(&key) {
-                let tick = inner.touch();
-                let (slot, source_width, source_height, reupload_png) = {
-                    let entry = inner.entries.get_mut(&key).expect("checked contains_key");
-                    entry.last_used = tick;
-                    let needs_upload = !entry.uploaded;
-                    entry.uploaded = true;
-                    (
-                        entry.slot,
-                        entry.source_width,
-                        entry.source_height,
-                        needs_upload.then(|| entry.png_bytes.clone()),
-                    )
-                };
-                if let Some(png) = reupload_png {
-                    encode_virtual_png_placement(slot, &png, cols, rows, &mut inner.pending_writes);
-                }
-                return Ok(Some(PreparedPlacement {
-                    slot,
-                    cols,
-                    rows,
-                    source_width,
-                    source_height,
-                }));
-            }
             inner.cell_px
         };
+        if let Some(hit) = self.lookup_cached_placement(key) {
+            return Ok(Some(hit));
+        }
 
         let prepared = prepare_display_png(source_bytes, cols, rows, cell_px)?;
         Ok(self.insert_cached_png(
@@ -1246,46 +1349,41 @@ impl KittySession {
         cols: u16,
         rows: u16,
     ) -> Option<PreparedPlacement> {
+        self.prepare_preencoded_png_hashed(
+            png_bytes,
+            hash_bytes(png_bytes),
+            source_width,
+            source_height,
+            cols,
+            rows,
+        )
+    }
+
+    /// Variant of [`Self::prepare_preencoded_png`] taking a precomputed SHA-256 hash.
+    pub fn prepare_preencoded_png_hashed(
+        &self,
+        png_bytes: &[u8],
+        content_hash: [u8; 32],
+        source_width: u32,
+        source_height: u32,
+        cols: u16,
+        rows: u16,
+    ) -> Option<PreparedPlacement> {
         let cols = cols.min(MAX_PLACEHOLDER_DIM);
         let rows = rows.min(MAX_PLACEHOLDER_DIM);
         if cols == 0 || rows == 0 {
             return None;
         }
         let key = PlacementKey {
-            content_hash: hash_bytes(png_bytes),
+            content_hash,
             cols,
             rows,
         };
-        {
-            let mut inner = self.inner.borrow_mut();
-            if !inner.supported {
-                return None;
-            }
-            if inner.entries.contains_key(&key) {
-                let tick = inner.touch();
-                let (slot, sw, sh, reupload_png) = {
-                    let entry = inner.entries.get_mut(&key).expect("checked contains_key");
-                    entry.last_used = tick;
-                    let needs_upload = !entry.uploaded;
-                    entry.uploaded = true;
-                    (
-                        entry.slot,
-                        entry.source_width,
-                        entry.source_height,
-                        needs_upload.then(|| entry.png_bytes.clone()),
-                    )
-                };
-                if let Some(png) = reupload_png {
-                    encode_virtual_png_placement(slot, &png, cols, rows, &mut inner.pending_writes);
-                }
-                return Some(PreparedPlacement {
-                    slot,
-                    cols,
-                    rows,
-                    source_width: sw,
-                    source_height: sh,
-                });
-            }
+        if !self.inner.borrow().supported {
+            return None;
+        }
+        if let Some(hit) = self.lookup_cached_placement(key) {
+            return Some(hit);
         }
         self.insert_cached_png(key, png_bytes.to_vec(), source_width, source_height)
     }
@@ -1404,22 +1502,6 @@ impl KittySession {
 
     pub fn cached_bytes(&self) -> usize {
         self.inner.borrow().total_cached_bytes
-    }
-}
-
-fn probe_or_decode_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if let Some(dims) = probe_image_dimensions(bytes) {
-        return Some(dims);
-    }
-    #[cfg(feature = "kitty-images")]
-    {
-        image::load_from_memory(bytes)
-            .ok()
-            .map(|img| image::GenericImageView::dimensions(&img))
-    }
-    #[cfg(not(feature = "kitty-images"))]
-    {
-        None
     }
 }
 

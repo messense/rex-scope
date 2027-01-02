@@ -841,6 +841,7 @@ fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16
     } else {
         area
     };
+    let mut prebuilt_brief = None;
     let brief_height = app.state.brief.as_ref().map_or(0, |brief| {
         if area.height < 12 && (app.composer.is_some() || (app.guidance.visible && !app.brief_expanded)) {
             return 0;
@@ -848,7 +849,9 @@ fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16
         if app.brief_expanded {
             let max_h = (area.height * 55 / 100).max(6).min(area.height.saturating_sub(5));
             let inner_w = area.width.saturating_sub(2).max(12) as usize;
-            let content_rows = build_expanded_brief_lines(app, brief, inner_w).0.len();
+            let built = build_expanded_brief_lines(app, brief, inner_w);
+            let content_rows = built.0.len();
+            prebuilt_brief = Some(built);
             ((content_rows + 2) as u16).clamp(5, max_h.max(5))
         } else {
             3
@@ -861,7 +864,7 @@ fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16
             .constraints([Constraint::Length(brief_height), Constraint::Min(3)])
             .split(area);
         if let Some(brief) = &app.state.brief {
-            draw_brief_banner(frame, chunks[0], app, brief, app.brief_expanded);
+            draw_brief_banner(frame, chunks[0], app, brief, app.brief_expanded, prebuilt_brief);
         }
         draw_viewport(frame, chunks[1], app, frame_width);
     } else {
@@ -1708,12 +1711,15 @@ pub(super) fn step_scroll(app: &App, step: usize) -> usize {
         .map_or(0, |(start, _, _)| start.saturating_sub(1))
 }
 
+type ExpandedBriefLayout = (Vec<Line<'static>>, Vec<(usize, usize, usize)>);
+
 fn draw_brief_banner(
     frame: &mut Frame<'_>,
     area: Rect,
     app: &App,
     brief: &ReviewBrief,
     expanded: bool,
+    prebuilt: Option<ExpandedBriefLayout>,
 ) {
     let t = &app.theme;
     {
@@ -1799,7 +1805,8 @@ fn draw_brief_banner(
         return;
     }
 
-    let (mut all_lines, step_ranges) = build_expanded_brief_lines(app, brief, inner_w.max(12));
+    let (mut all_lines, step_ranges) =
+        prebuilt.unwrap_or_else(|| build_expanded_brief_lines(app, brief, inner_w.max(12)));
     if let Some((start, end, _)) = app.guidance.step.and_then(|idx| step_ranges.get(idx)) {
         for line in &mut all_lines[*start..*end] {
             line.style = if t.uses_no_color() {
@@ -3180,15 +3187,7 @@ fn draw_binary_image_view(
 ) {
     let t = &app.theme;
     let rows = if meta.format == crate::kitty::ImageFormat::Svg {
-        let all_rows = app.diff_rows();
-        let mut filtered = Vec::with_capacity(1);
-        filtered.push(DiffRow::EmptyNotice(String::new()));
-        for row in all_rows {
-            if row.thread_id().is_some() {
-                filtered.push(row);
-            }
-        }
-        filtered
+        app.svg_preview_thread_rows()
     } else {
         app.diff_rows()
     };

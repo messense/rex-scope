@@ -565,13 +565,13 @@ struct BinaryImageCacheKey {
 #[derive(Debug, Clone)]
 struct CachedPixelDiff {
     target_max_px: (u32, u32),
-    result: std::result::Result<crate::kitty::PixelDiffSummary, String>,
+    result: std::result::Result<(crate::kitty::PixelDiffSummary, [u8; 32]), String>,
 }
 
 #[derive(Debug, Clone)]
 struct CachedSvgRaster {
     target_max_px: (u32, u32),
-    result: std::result::Result<crate::kitty::PreparedPng, String>,
+    result: std::result::Result<(crate::kitty::PreparedPng, [u8; 32]), String>,
 }
 
 #[derive(Debug, Clone)]
@@ -581,6 +581,8 @@ struct ActiveBinaryImage {
     transient: bool,
     old_bytes: Option<Vec<u8>>,
     new_bytes: Option<Vec<u8>>,
+    old_hash: Option<[u8; 32]>,
+    new_hash: Option<[u8; 32]>,
     old_dims: Option<(u32, u32)>,
     new_dims: Option<(u32, u32)>,
     load_error: Option<String>,
@@ -624,6 +626,7 @@ struct MarkdownImageCacheKey {
 #[derive(Debug, Clone)]
 struct CachedMarkdownImage {
     bytes: Option<Vec<u8>>,
+    hash: Option<[u8; 32]>,
     format: Option<crate::kitty::ImageFormat>,
     dims: Option<(u32, u32)>,
     byte_len: usize,
@@ -633,7 +636,10 @@ struct CachedMarkdownImage {
 }
 
 type SvgFenceCacheKey = ([u8; 32], (u32, u32));
-type SvgFenceCacheEntry = (std::result::Result<crate::kitty::PreparedPng, String>, u64);
+type SvgFenceCacheEntry = (
+    std::result::Result<(crate::kitty::PreparedPng, [u8; 32]), String>,
+    u64,
+);
 
 #[derive(Default)]
 struct MarkdownImageCache {
@@ -1491,11 +1497,18 @@ impl App {
 
     fn active_binary_cache_key(&self) -> Option<(&FileDiff, BinaryImageCacheKey)> {
         let file = self.active_file()?;
+        let ext_format = crate::kitty::ImageFormat::from_extension(&file.path);
         let is_svg_preview = self.svg_preview_active
             && crate::kitty::svg_preview_compiled()
-            && crate::kitty::ImageFormat::from_extension(&file.path)
-                == Some(crate::kitty::ImageFormat::Svg);
+            && ext_format == Some(crate::kitty::ImageFormat::Svg);
         if !file.binary && !is_svg_preview {
+            return None;
+        }
+        // Skip known non-image binary extensions (e.g. .wasm, .tar.gz, .bin) before reading blobs.
+        if file.binary
+            && ext_format.is_none()
+            && std::path::Path::new(&file.path).extension().is_some()
+        {
             return None;
         }
         let key = BinaryImageCacheKey {
@@ -1521,28 +1534,52 @@ impl App {
         }
 
         let (old_bytes, new_bytes, load_error) = if key.transient {
-            match vcs::read_review_file_bytes(&self.repo, &self.state, &file.path)
-                .or_else(|_| vcs::read_working_file_bytes(&self.repo, &file.path))
-            {
-                Ok(bytes) => (None, (!bytes.is_empty()).then_some(bytes), None),
-                Err(err) => (None, None, Some(err.to_string())),
+            let files = vcs::ReviewFiles::for_state(&self.repo, &self.state);
+            match files.bytes_capped(&file.path, MAX_MARKDOWN_IMAGE_FILE_BYTES) {
+                Ok(Some(bytes)) => (None, (!bytes.is_empty()).then_some(bytes), None),
+                Ok(None) => (None, None, Some("image exceeds 24 MiB limit".to_string())),
+                Err(_) => match vcs::read_working_file_bytes(&self.repo, &file.path) {
+                    Ok(bytes) if bytes.len() <= MAX_MARKDOWN_IMAGE_FILE_BYTES => {
+                        (None, (!bytes.is_empty()).then_some(bytes), None)
+                    }
+                    Ok(_) => (None, None, Some("image exceeds 24 MiB limit".to_string())),
+                    Err(err) => (None, None, Some(err.to_string())),
+                },
             }
         } else {
             match vcs::diff_sources(&self.repo, &self.state, file) {
                 Ok((old, new_opt)) => {
-                    let old_bytes = (!old.is_empty()).then_some(old);
-                    let (new_bytes, err) = match new_opt {
+                    let old_too_big = old.len() > MAX_MARKDOWN_IMAGE_FILE_BYTES;
+                    let old_bytes = (!old.is_empty() && !old_too_big).then_some(old);
+                    let (new_bytes, mut err) = match new_opt {
+                        Some(bytes) if bytes.len() > MAX_MARKDOWN_IMAGE_FILE_BYTES => {
+                            (None, Some("image exceeds 24 MiB limit".to_string()))
+                        }
                         Some(bytes) => ((!bytes.is_empty()).then_some(bytes), None),
-                        None => match vcs::read_working_file_bytes(&self.repo, &file.path) {
-                            Ok(bytes) => ((!bytes.is_empty()).then_some(bytes), None),
-                            Err(err) => (None, Some(err.to_string())),
+                        None => match std::fs::metadata(self.repo.root.join(&file.path)) {
+                            Ok(meta) if meta.len() > MAX_MARKDOWN_IMAGE_FILE_BYTES as u64 => {
+                                (None, Some("image exceeds 24 MiB limit".to_string()))
+                            }
+                            _ => match vcs::read_working_file_bytes(&self.repo, &file.path) {
+                                Ok(bytes) => ((!bytes.is_empty()).then_some(bytes), None),
+                                Err(err) => (None, Some(err.to_string())),
+                            },
                         },
                     };
+                    if old_too_big && err.is_none() {
+                        err = Some("image exceeds 24 MiB limit".to_string());
+                    }
                     (old_bytes, new_bytes, err)
                 }
                 Err(err) => {
                     let worktree = (file.status != FileStatus::Deleted)
-                        .then(|| vcs::read_working_file_bytes(&self.repo, &file.path).ok())
+                        .then(|| {
+                            let meta_ok = std::fs::metadata(self.repo.root.join(&file.path))
+                                .is_ok_and(|m| m.len() <= MAX_MARKDOWN_IMAGE_FILE_BYTES as u64);
+                            meta_ok
+                                .then(|| vcs::read_working_file_bytes(&self.repo, &file.path).ok())
+                                .flatten()
+                        })
                         .flatten()
                         .filter(|b| !b.is_empty());
                     (None, worktree, Some(err.to_string()))
@@ -1563,6 +1600,8 @@ impl App {
         let image = format
             .filter(|f| f.is_raster() || (key.svg_preview && *f == crate::kitty::ImageFormat::Svg))
             .map(|format| {
+                let old_hash = old_bytes.as_deref().map(crate::kitty::hash_bytes);
+                let new_hash = new_bytes.as_deref().map(crate::kitty::hash_bytes);
                 let old_dims = old_bytes
                     .as_deref()
                     .and_then(crate::kitty::probe_image_dimensions);
@@ -1575,6 +1614,8 @@ impl App {
                     transient: key.transient,
                     old_bytes,
                     new_bytes,
+                    old_hash,
+                    new_hash,
                     old_dims,
                     new_dims,
                     load_error,
@@ -1599,23 +1640,30 @@ impl App {
             .and_then(|entry| entry.image.as_ref().map(ActiveBinaryImage::meta))
     }
 
-    fn ensure_svg_side_rasterized(
-        slot: &mut Option<CachedSvgRaster>,
+    fn ensure_svg_side_rasterized<'a>(
+        slot: &'a mut Option<CachedSvgRaster>,
         svg_bytes: &[u8],
         target_max_px: (u32, u32),
-    ) -> std::result::Result<crate::kitty::PreparedPng, String> {
+    ) -> std::result::Result<(&'a crate::kitty::PreparedPng, [u8; 32]), String> {
         let needs_raster = slot
             .as_ref()
             .is_none_or(|c| c.target_max_px != target_max_px);
         if needs_raster {
             let result = crate::kitty::rasterize_svg_to_png(svg_bytes, target_max_px)
+                .map(|p| {
+                    let hash = crate::kitty::hash_bytes(&p.png_bytes);
+                    (p, hash)
+                })
                 .map_err(|e| e.to_string());
             *slot = Some(CachedSvgRaster {
                 target_max_px,
                 result,
             });
         }
-        slot.as_ref().expect("just rasterized").result.clone()
+        match slot.as_ref().expect("just rasterized").result.as_ref() {
+            Ok((p, hash)) => Ok((p, *hash)),
+            Err(err) => Err(err.clone()),
+        }
     }
 
     pub(crate) fn prepare_active_image_side(
@@ -1637,7 +1685,7 @@ impl App {
                 u32::from(max_cols.max(1)) * u32::from(cell_px.width_px.max(1)),
                 u32::from(max_rows.max(1)) * u32::from(cell_px.height_px.max(1)),
             );
-            let prepared = if after {
+            let (prepared, hash) = if after {
                 let Some(bytes) = img.new_bytes.as_deref() else {
                     return Ok(None);
                 };
@@ -1655,8 +1703,9 @@ impl App {
                 max_rows,
                 cell_px,
             );
-            return Ok(self.kitty.prepare_preencoded_png(
+            return Ok(self.kitty.prepare_preencoded_png_hashed(
                 &prepared.png_bytes,
+                hash,
                 prepared.source_width,
                 prepared.source_height,
                 cols,
@@ -1664,16 +1713,16 @@ impl App {
             ));
         }
 
-        let bytes = if after {
-            img.new_bytes.as_deref()
+        let (bytes, hash, dims) = if after {
+            (img.new_bytes.as_deref(), img.new_hash, img.new_dims)
         } else {
-            img.old_bytes.as_deref()
+            (img.old_bytes.as_deref(), img.old_hash, img.old_dims)
         };
-        let Some(bytes) = bytes else {
+        let (Some(bytes), Some(hash)) = (bytes, hash) else {
             return Ok(None);
         };
         self.kitty
-            .prepare_image(bytes, max_cols, max_rows)
+            .prepare_image_hashed(bytes, hash, dims, max_cols, max_rows)
             .map_err(|e| e.to_string())
     }
 
@@ -1711,11 +1760,15 @@ impl App {
                     Self::ensure_svg_side_rasterized(&mut img.old_svg_png, old_svg, target_max_px),
                     Self::ensure_svg_side_rasterized(&mut img.new_svg_png, new_svg, target_max_px),
                 ) {
-                    (Ok(old_p), Ok(new_p)) => crate::kitty::build_pixel_diff_png(
+                    (Ok((old_p, _)), Ok((new_p, _))) => crate::kitty::build_pixel_diff_png(
                         &old_p.png_bytes,
                         &new_p.png_bytes,
                         target_max_px,
                     )
+                    .map(|s| {
+                        let hash = crate::kitty::hash_bytes(&s.png_bytes);
+                        (s, hash)
+                    })
                     .map_err(|e| e.to_string()),
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
@@ -1723,6 +1776,10 @@ impl App {
                 let old_bytes = img.old_bytes.as_deref().unwrap();
                 let new_bytes = img.new_bytes.as_deref().unwrap();
                 crate::kitty::build_pixel_diff_png(old_bytes, new_bytes, target_max_px)
+                    .map(|s| {
+                        let hash = crate::kitty::hash_bytes(&s.png_bytes);
+                        (s, hash)
+                    })
                     .map_err(|e| e.to_string())
             };
             img.pixel_diff = Some(CachedPixelDiff {
@@ -1731,15 +1788,16 @@ impl App {
             });
         }
 
-        let summary = match img.pixel_diff.as_ref().expect("just computed").result.as_ref() {
-            Ok(summary) => summary,
+        let (summary, hash) = match img.pixel_diff.as_ref().expect("just computed").result.as_ref() {
+            Ok((summary, hash)) => (summary, *hash),
             Err(err) => return Err(err.clone()),
         };
 
         let (cols, rows) =
             crate::kitty::fit_image_cells(summary.width, summary.height, max_cols, max_rows, cell_px);
-        let Some(placement) = self.kitty.prepare_preencoded_png(
+        let Some(placement) = self.kitty.prepare_preencoded_png_hashed(
             &summary.png_bytes,
+            hash,
             summary.width,
             summary.height,
             cols,
@@ -1788,32 +1846,41 @@ impl App {
 
             let cached_exists = self.markdown_image_cache.borrow().entries.contains_key(&key);
             if !cached_exists {
+                let mut missing = false;
                 if !pinned {
                     let abs = self.repo.root.join(&rel_path);
                     if abs.symlink_metadata().is_ok() {
                         let Ok(canon_root) = self.repo.root.canonicalize() else {
                             return ResolvedMarkdownImage::OutsideRepo;
                         };
-                        let Ok(canon_target) = abs.canonicalize() else {
-                            continue;
-                        };
-                        if !canon_target.starts_with(&canon_root) {
-                            return ResolvedMarkdownImage::OutsideRepo;
-                        }
-                        if !canon_target.is_file() {
-                            continue;
+                        match abs.canonicalize() {
+                            Ok(canon_target) => {
+                                if !canon_target.starts_with(&canon_root) {
+                                    return ResolvedMarkdownImage::OutsideRepo;
+                                }
+                                if !canon_target.is_file() {
+                                    missing = true;
+                                }
+                            }
+                            Err(_) => missing = true,
                         }
                     } else {
-                        continue;
+                        missing = true;
                     }
                 }
 
-                let read_res = vcs::read_review_file_bytes(&self.repo, &self.state, &rel_path);
+                let read_res = if missing {
+                    Err(anyhow::anyhow!("missing"))
+                } else {
+                    vcs::ReviewFiles::for_state(&self.repo, &self.state)
+                        .bytes_capped(&rel_path, MAX_MARKDOWN_IMAGE_FILE_BYTES)
+                };
                 let mut cache = self.markdown_image_cache.borrow_mut();
                 let tick = cache.tick();
                 match read_res {
-                    Ok(bytes) if bytes.len() <= MAX_MARKDOWN_IMAGE_FILE_BYTES => {
+                    Ok(Some(bytes)) => {
                         let byte_len = bytes.len();
+                        let hash = crate::kitty::hash_bytes(&bytes);
                         let format = crate::kitty::detect_image_format(&rel_path, &bytes);
                         let dims = crate::kitty::probe_image_dimensions(&bytes);
                         cache.total_bytes += byte_len;
@@ -1821,6 +1888,7 @@ impl App {
                             key.clone(),
                             CachedMarkdownImage {
                                 bytes: Some(bytes),
+                                hash: Some(hash),
                                 format,
                                 dims,
                                 byte_len,
@@ -1831,14 +1899,15 @@ impl App {
                         );
                         cache.evict_entries_if_needed(&key);
                     }
-                    Ok(bytes) => {
+                    Ok(None) => {
                         cache.entries.insert(
                             key.clone(),
                             CachedMarkdownImage {
                                 bytes: None,
+                                hash: None,
                                 format: crate::kitty::ImageFormat::from_extension(&rel_path),
                                 dims: None,
-                                byte_len: bytes.len(),
+                                byte_len: MAX_MARKDOWN_IMAGE_FILE_BYTES + 1,
                                 load_error: Some("image exceeds 24 MiB limit".to_string()),
                                 svg_raster: None,
                                 last_used: tick,
@@ -1847,6 +1916,21 @@ impl App {
                         cache.evict_entries_if_needed(&key);
                     }
                     Err(_) => {
+                        // Negatively cache missing paths so broken refs do not re-run git show / stat every frame.
+                        cache.entries.insert(
+                            key.clone(),
+                            CachedMarkdownImage {
+                                bytes: None,
+                                hash: None,
+                                format: None,
+                                dims: None,
+                                byte_len: 0,
+                                load_error: Some("missing".to_string()),
+                                svg_raster: None,
+                                last_used: tick,
+                            },
+                        );
+                        cache.evict_entries_if_needed(&key);
                         continue;
                     }
                 }
@@ -1861,12 +1945,16 @@ impl App {
             entry.last_used = tick;
 
             if entry.load_error.is_some() {
+                if entry.load_error.as_deref() == Some("missing") {
+                    continue;
+                }
                 return ResolvedMarkdownImage::Unavailable;
             }
 
             let dims = entry.dims;
             let byte_len = entry.byte_len;
             let format = entry.format;
+            let hash = entry.hash;
             let mut placement = None;
 
             if allow_kitty
@@ -1877,8 +1965,12 @@ impl App {
             {
                 if format.is_some_and(crate::kitty::ImageFormat::is_raster)
                     && cfg!(feature = "kitty-images")
+                    && let Some(hash) = hash
                 {
-                    if let Ok(p) = self.kitty.prepare_image(bytes, max_cols, max_rows) {
+                    if let Ok(p) = self
+                        .kitty
+                        .prepare_image_hashed(bytes, hash, dims, max_cols, max_rows)
+                    {
                         placement = p;
                     }
                 } else if format == Some(crate::kitty::ImageFormat::Svg)
@@ -1888,7 +1980,7 @@ impl App {
                         u32::from(max_cols) * u32::from(cell_px.width_px.max(1)),
                         u32::from(max_rows) * u32::from(cell_px.height_px.max(1)),
                     );
-                    if let Ok(prepared) = Self::ensure_svg_side_rasterized(
+                    if let Ok((prepared, png_hash)) = Self::ensure_svg_side_rasterized(
                         &mut entry.svg_raster,
                         bytes,
                         target_max_px,
@@ -1900,8 +1992,9 @@ impl App {
                             max_rows,
                             cell_px,
                         );
-                        placement = self.kitty.prepare_preencoded_png(
+                        placement = self.kitty.prepare_preencoded_png_hashed(
                             &prepared.png_bytes,
+                            png_hash,
                             prepared.source_width,
                             prepared.source_height,
                             cols,
@@ -1944,21 +2037,21 @@ impl App {
         );
         let key = (crate::kitty::hash_bytes(svg_source.as_bytes()), target_max_px);
 
-        let prepared = {
-            let mut cache = self.markdown_image_cache.borrow_mut();
-            let tick = cache.tick();
-            if let Some((res, ts)) = cache.svg_fences.get_mut(&key) {
-                *ts = tick;
-                res.clone().ok()?
-            } else {
-                let res = crate::kitty::rasterize_svg_to_png(svg_source.as_bytes(), target_max_px)
-                    .map_err(|e| e.to_string());
-                let ok_val = res.clone().ok();
-                cache.svg_fences.insert(key, (res, tick));
-                cache.evict_svg_fences_if_needed(key);
-                ok_val?
-            }
-        };
+        let mut cache = self.markdown_image_cache.borrow_mut();
+        let tick = cache.tick();
+        if let std::collections::hash_map::Entry::Vacant(slot) = cache.svg_fences.entry(key) {
+            let res = crate::kitty::rasterize_svg_to_png(svg_source.as_bytes(), target_max_px)
+                .map(|p| {
+                    let hash = crate::kitty::hash_bytes(&p.png_bytes);
+                    (p, hash)
+                })
+                .map_err(|e| e.to_string());
+            slot.insert((res, tick));
+            cache.evict_svg_fences_if_needed(key);
+        }
+        let (res, ts) = cache.svg_fences.get_mut(&key)?;
+        *ts = tick;
+        let (prepared, png_hash) = res.as_ref().ok()?;
 
         let (cols, rows) = crate::kitty::fit_image_cells(
             prepared.encoded_width,
@@ -1967,13 +2060,25 @@ impl App {
             max_rows,
             cell_px,
         );
-        self.kitty.prepare_preencoded_png(
+        self.kitty.prepare_preencoded_png_hashed(
             &prepared.png_bytes,
+            *png_hash,
             prepared.source_width,
             prepared.source_height,
             cols,
             rows,
         )
+    }
+
+    pub(super) fn svg_preview_thread_rows(&self) -> Vec<DiffRow> {
+        let mut rows = vec![DiffRow::EmptyNotice(String::new())];
+        let Some(file) = self.active_file() else {
+            return rows;
+        };
+        for thread in self.inline_threads_for(file, None) {
+            push_thread_rows(&self.inline_threads, &mut rows, thread);
+        }
+        rows
     }
 
     pub fn set_image_diff_mode(&mut self, mode: ImageDiffViewMode) {
@@ -4871,6 +4976,7 @@ impl App {
         };
         let image = raster_fmt.map(|format| {
             let new_bytes = (!bytes.is_empty()).then_some(bytes);
+            let new_hash = new_bytes.as_deref().map(crate::kitty::hash_bytes);
             let new_dims = new_bytes
                 .as_deref()
                 .and_then(crate::kitty::probe_image_dimensions);
@@ -4880,6 +4986,8 @@ impl App {
                 transient: true,
                 old_bytes: None,
                 new_bytes,
+                old_hash: None,
+                new_hash,
                 old_dims: None,
                 new_dims,
                 load_error: None,
