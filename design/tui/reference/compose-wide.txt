@@ -1,0 +1,108 @@
+# text
+  🧑 You, writing a comment                                                          round 2   ━━──────────  3 of 16
+  Symbols   Symbol diff   File diff                                                          unified   Uncommitted ▾
+──────────────────────────━┯━━━━━━━───────────────────────────────────────────────────────────────────────────────────
+                           │
+  Start here               │ 🤖 Codex’s brief                                                    step 1 of 2  b open
+  · tui/keymap.rs   +3  −2 │    Delete acts like Backspace. ← and → switch panes when there is nothing left to
+  · tui/mod.rs     +27  −5 │    fold.
+                           │
+  Then                     │ src/tui/keymap.rs  +3 −2
+  · tui/browse.rs  +12  −2 │ Start here  New keys for folding and switching panes
+  ✓ tui/folds.rs    +5  −1 │
+  · tui/render.rs  +59     │          ⋯  196 unchanged lines
+  ✓ tui/rounds.rs   +1  −1 │
+  ✓ src/kitty.rs    +1     │ const BINDINGS ──────────────────────────────────────────────────────── +2 −2  line 197
+                           │   197    bind(Move, Activate, &["Enter"], "Open, or expand and collapse"),
+  Skim                     │   198  − bind(Move, Collapse, &["h", "Left", "Backspace"], "Collapse or expand"),
+  · CHANGELOG.md    +6  −2 │   199  − bind(Move, Expand, &["l", "Right"], "Collapse or expand"),
+  · Cargo.toml      +1  −1 │   198  + bind(Move, Collapse, &["h", "Left", "Backspace", "Delete"], "Collapse, expand,
+                           │            or switch pane"),
+  1 generated file hidden  │          ▎ 🧑 You   Fix   ● Question   Explain   Suggestion   Nit            line 198
+                           │          ▎
+                           │          ▎    Does this steal Left from folding?
+                           │          ▎
+                           │          ▎
+                           │          ▎
+                           │          ▎     Enter  Save draft    Ctrl+Enter send to 🤖 Codex
+                           │          ▎
+                           │   199  + bind(Move, Expand, &["l", "Right"], "Collapse, expand, or switch pane"),
+                           │   200    bind(Move, SwitchPane, &["Tab"], "Switch pane, or view when the rail is
+                           │            hidden"),
+                           │          ⋯  173 unchanged lines
+                           │
+                           │ fn chord ───────────────────────────────────────────────────────────────── +1  line 374
+                           │
+  Enter save draft   Ctrl+Enter send now   Tab change type   Esc cancel   Shift+Enter new line
+# ink
+  yy YYYt ttttttt t ttttttt                                                          ddddd d   ggrrrrrrrrrr  t tt tt
+  ddddddd   dddddd dddd   TTTT TTTT                                                          ddddddd   ttttttttttt t
+rrrrrrrrrrrrrrrrrrrrrrrrrrtttttttttrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
+                           r
+  DDDDD DDDD               r aa AAAAAAA AAAAA                                                    dddd d dd d  d dddd
+  d ddddTTTTTTTTT   gg  xx r    tttttt tttt tttt tttttttttt t ttt t tttttt ttttt tttt ttttt tt ttttttt tttt tt
+  d ddddtttttt     ggg  xx r    ttttt
+                           r
+  DDDD                     r ddddddddTTTTTTTTT  gg xx
+  d ddddttttttttt  ggg  xx r AAAAA AAAA  ddd dddd ddd ddddddd ddd ddddddddd ddddd
+  g dddddddddddd    gg  xx r
+  d ddddttttttttt  ggg     r          d  ddd ddddddddd ddddd
+  g ddddddddddddd   gg  xx r
+  g dddddddddddd    gg     r TTTTT TTTTTTTT rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr gg xx  dddd ddd
+                           r   ddd    ~~~~~~~~~~ ~~~~~~~~~ ~~~~~~~~~~~ ~~~~~~ ~~ ~~~~~~ ~~~ ~~~~~~~~~~~
+  DDDD                     r   ddd  X ~~~~~~~~~~ ~~~~~~~~~ ~~~~~~ ~~~~~~~ ~~~~~~~~~~~~~ ~~~~~~~~~ ~~ ~~~~~~~~~
+  d tttttttttttt    gg  xx r   ddd  X ~~~~~~~~~~ ~~~~~~~ ~~~~~~ ~~~~~~~~~ ~~~~~~~~~ ~~ ~~~~~~~~~
+  d tttttttttt      gg  xx r   TTT  G ~~~~~~~~~~ ~~~~~~~~~ ~~~~~~ ~~~~~~~ ~~~~~~~~~~~~ ~~~~~~~~~~ ~~~~~~~~~~ ~~~~~~~
+                           r            ~~ ~~~~~~ ~~~~~~~
+  d ddddddddd dddd dddddd  r          y yy YYY   ddd   Y YYYYYYYY   ddddddd   dddddddddd   ddd            dddd ddd
+                           r          y
+                           r          y    tttt tttt ttttt tttt tttt tttttttt
+                           r          y
+                           r          y
+                           r          y
+                           r          y     BBBBB  BBBB BBBBB    TTTTTTTTTT dddd dd dd ddddd
+                           r          y
+                           r   ddd  G ~~~~~~~~~~ ~~~~~~~ ~~~~~~ ~~~~~~~~~ ~~~~~~~~~~ ~~~~~~~ ~~ ~~~~~~ ~~~~~~~
+                           r   ddd    ~~~~~~~~~~ ~~~~~~~~~~~ ~~~~~~~~~ ~~~~~~~ ~~~~~ ~~ ~~~~ ~~~~ ~~~ ~~~~ ~~
+                           r            ~~~~~~~~~
+                           r          d  ddd ddddddddd ddddd
+                           r
+                           r TT TTTTT rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr gg  dddd ddd
+                           r
+  TTTTT dddd ddddd   TTTTTTTTTT dddd ddd   TTT dddddd dddd   TTT dddddd   TTTTTTTTTTT ddd dddd
+# fill
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+uuuuuuuuuuuuuuuuuuuuuuuuuuu...........................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+.............................------------------------------------------------------------------------qqqqqq---------..
+.............................----------------------------------------------------------qqqqqq-----------------------..
+.............................ssssssssssssssssssssssssssssssssssssssssssssssssssssssssppppppppppssssssssssssppppppppp..
+.............................sssssssssssssspppppppppppssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss..
+......................................cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc..
+......................................cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc..
+......................................cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc..
+......................................cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc..
+......................................cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc..
+......................................cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc..
+......................................cccccyyyyyyyyyyyyyyyyyyycccccccccccccccccccccccccccccccccccccccccccccccccccccc..
+......................................cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc..
+.............................++++++++++++++++++++++++++++++++++++++++++++++++++++++pppppppppp+++ppppppppppp+++++++++..
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................
+......................................................................................................................

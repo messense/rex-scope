@@ -41,7 +41,7 @@ use crate::protocol::{
 };
 use crate::rex::{AgentActivity, AgentPane, PastedPromptCheck, RexClient};
 use crate::store::{self, Store};
-use crate::symbols::{classify_file, extract_symbols};
+use crate::symbols::{LOOSE_KIND, classify_file, extract_symbols};
 use crate::theme::{self, Theme};
 use crate::vcs::{self, BranchInfo, CommitInfo, RepoContext};
 use anyhow::{Context, Result};
@@ -189,7 +189,11 @@ pub enum Overlay {
         selected: usize,
         scroll: usize,
     },
+    /// Everything is reviewed. Replaces the code, not a popup.
+    Finish,
     Help {
+        /// Every shortcut instead of the ones for the current row.
+        all: bool,
         scroll: usize,
         /// Set while finding a shortcut.
         filter: Option<TextInput>,
@@ -340,7 +344,13 @@ pub enum RailEntry {
         name: String,
     },
     MutedHeader(usize),
+    /// White space between groups. The cursor skips it.
+    Gap,
 }
+
+/// Rail groups that follow the agent's brief, by folder key. No path starts with `/`.
+const RAIL_GROUPS: [(&str, &str); 3] =
+    [("/start", "Start here"), ("/then", "Then"), ("/skim", "Skim")];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SymbolTreeRow {
@@ -375,7 +385,7 @@ pub enum SymbolTreeRow {
         sym_idx: usize,
         thread_id: String,
         author: ReplyAuthor,
-        round: u32,
+        created_at: u64,
         text: String,
     },
     UnchangedToggle {
@@ -443,7 +453,7 @@ pub enum DiffRow {
     ThreadReply {
         thread_id: String,
         author: ReplyAuthor,
-        round: u32,
+        created_at: u64,
         text: String,
     },
     EmptyNotice(String),
@@ -824,6 +834,8 @@ pub enum ClickTarget {
     ToggleDiffLayout,
     OpenScopeMenu,
     OpenThreadsOverlay,
+    OpenFinish,
+    FinishAction(KeyCode),
     SendAllPending,
     OpenAgentPicker,
     ToggleFocusOnly,
@@ -864,12 +876,6 @@ pub enum ClickTarget {
     SymbolCodeLineGutter {
         row_idx: usize,
     },
-    SymbolCodeLineComment {
-        row_idx: usize,
-    },
-    SymbolCodeLineExplain {
-        row_idx: usize,
-    },
     SymbolCodeLineSelect {
         row_idx: usize,
     },
@@ -886,12 +892,6 @@ pub enum ClickTarget {
     DiffLineGutter {
         row_idx: usize,
         prefer_left: bool,
-    },
-    DiffLineComment {
-        row_idx: usize,
-    },
-    DiffLineExplain {
-        row_idx: usize,
     },
     DiffLineSelect {
         row_idx: usize,
@@ -1272,7 +1272,12 @@ impl App {
                 }
             }
         } else if let Some(first_normal) = self.diffs.iter().position(|d| !d.muted && !self.test_hidden(d)) {
-            self.active_file_idx = first_normal;
+            // Open what the brief says to start with.
+            let listed: Vec<usize> = (0..self.diffs.len())
+                .filter(|&i| !self.diffs[i].muted && !self.test_hidden(&self.diffs[i]))
+                .collect();
+            let start = self.rail_groups(&listed).and_then(|groups| groups[0].first().copied());
+            self.active_file_idx = start.unwrap_or(first_normal);
             self.sync_rail_to_active_file();
         } else if !self.diffs.is_empty() {
             self.show_muted = true;
@@ -1396,10 +1401,13 @@ impl App {
                     .as_deref()
                     .or(self.repo.default_branch.as_deref())
                     .unwrap_or("HEAD");
-                format!("branch:{base}")
+                format!("vs {base}")
             }
-            DiffScope::Commit => format!("commit:{}", self.short_commit_ref()),
-            other => other.label().to_string(),
+            DiffScope::Commit => self.short_commit_ref(),
+            DiffScope::Uncommitted => "Uncommitted".into(),
+            DiffScope::LastCommit => "Last commit".into(),
+            DiffScope::LastTurn => "Last turn".into(),
+            DiffScope::Interdiff => "Since last send".into(),
         }
     }
 
@@ -1445,10 +1453,19 @@ impl App {
     }
 }
 
+fn rail_grouped(entries: &[RailEntry]) -> bool {
+    matches!(entries.first(), Some(RailEntry::Folder { key, .. }) if key.starts_with('/'))
+}
+
+/// Cells before the mark of a rail row. Files sit right under their group's title.
+fn rail_indent(entries: &[RailEntry], depth: usize) -> usize {
+    2 * depth.saturating_sub(rail_grouped(entries).into())
+}
+
 fn file_prefers_symbol_tree(file: &FileDiff) -> bool {
     file.symbols
         .iter()
-        .any(|s| s.change != SymbolChange::Unchanged)
+        .any(|s| s.change != SymbolChange::Unchanged && s.kind != LOOSE_KIND)
 }
 
 impl App {
@@ -1463,6 +1480,16 @@ impl App {
             && let Some(pane) = panes.into_iter().find(|p| p.block_id == agent_id)
         {
             self.linked_agent_label = Some(pane.display_name());
+        }
+    }
+
+    /// What the reviewer calls the agent, such as `Codex`.
+    pub(super) fn agent_name(&self) -> String {
+        let word = self.linked_agent_label.as_deref().and_then(|s| s.split_whitespace().next());
+        let mut chars = word.unwrap_or_default().chars();
+        match chars.next() {
+            Some(first) if first.is_alphabetic() => first.to_uppercase().chain(chars).collect(),
+            _ => "Agent".into(),
         }
     }
 
@@ -2738,7 +2765,7 @@ impl App {
                 t.drift.map(|d| std::mem::discriminant(&d)).hash(h);
                 t.replies.len().hash(h);
                 for r in &t.replies {
-                    r.round.hash(h);
+                    r.created_at.hash(h);
                     r.body.hash(h);
                 }
             }
@@ -2893,6 +2920,9 @@ impl App {
             for ann in &brief.annotations {
                 ann.file.hash(&mut h);
                 std::mem::discriminant(&ann.priority).hash(&mut h);
+            }
+            for step in &brief.steps {
+                step.file.hash(&mut h);
             }
         }
         h.finish()
@@ -3049,36 +3079,34 @@ impl App {
     }
 
     pub(super) fn natural_rail_width_for_entries(&self, entries: &[RailEntry]) -> u16 {
-        let mut max_inner = 0usize;
+        let mut count_w = 4;
+        let mut icon_w = 0;
         for entry in entries {
-            let inner_w = match entry {
-                RailEntry::File {
-                    file_idx,
-                    depth,
-                    name,
-                } => {
-                    let focus_w = if self
-                        .diffs
-                        .get(*file_idx)
-                        .and_then(|f| self.file_salience(&f.path))
-                        .is_some_and(|(p, _)| p == ReviewSalience::Focus)
-                    {
-                        2
-                    } else {
-                        0
-                    };
-                    5 + depth * 2 + focus_w + name.width() + 1
+            if let RailEntry::File { file_idx, .. } = entry {
+                let file = &self.diffs[*file_idx];
+                count_w = count_w.max(render::counts_width(file.added, file.deleted));
+                if self.state.threads.iter().any(|t| {
+                    t.anchor.file == file.path && t.status != ThreadStatus::Resolved
+                }) {
+                    icon_w = 3;
                 }
-                RailEntry::Folder { label, depth, .. } => 5 + depth * 2 + label.width() + 1,
-                RailEntry::MutedHeader(count) => format!(" ▸ Muted ({count}) [M]").width() + 1,
-            };
-            max_inner = max_inner.max(inner_w);
+            }
         }
-        if max_inner == 0 {
-            0
-        } else {
-            (max_inner + 2).min(u16::MAX as usize) as u16
-        }
+        // Margin, mark and a space before the name, then the divider after the last column.
+        let widest = entries.iter().filter_map(|entry| match entry {
+            RailEntry::File { depth, name, .. } => {
+                Some(rail_indent(entries, *depth) + name.width() + 1 + icon_w + 2 * count_w)
+            }
+            RailEntry::Folder { label, depth, .. } => {
+                Some(rail_indent(entries, *depth) + label.width())
+            }
+            // It has no mark before it, and one blank cell after it.
+            RailEntry::MutedHeader(count) => {
+                Some(render::muted_label(*count, false).width().saturating_sub(3))
+            }
+            RailEntry::Gap => None,
+        });
+        widest.max().map_or(0, |w| (w + 6).min(u16::MAX as usize) as u16)
     }
 
     pub(super) fn refresh_natural_rail_width(&self) {
@@ -3090,47 +3118,106 @@ impl App {
         self.display.set_natural_width(w);
     }
 
-    fn build_rail_entries(&self, include_hidden: bool) -> Vec<RailEntry> {
-        let mut root = DirNode::default();
-        let mut muted_indices = Vec::new();
-
-        for (idx, diff) in self.diffs.iter().enumerate() {
-            if !include_hidden && !self.passes_filters(diff) {
-                continue;
-            }
-            if diff.muted {
-                muted_indices.push(idx);
-                continue;
-            }
-            let parts: Vec<&str> = diff.path.split('/').collect();
-            if parts.len() <= 1 {
-                root.files.push((idx, diff.path.clone()));
-            } else {
-                let mut cur = &mut root;
-                for dir in &parts[..parts.len() - 1] {
-                    cur = cur.subdirs.entry((*dir).to_string()).or_default();
-                }
-                cur.files.push((idx, parts[parts.len() - 1].to_string()));
-            }
+    /// Files where the brief says to start, in its order, then the rest, then what it says to skim.
+    fn rail_groups(&self, files: &[usize]) -> Option<[Vec<usize>; 3]> {
+        let brief = self.state.brief.as_ref()?;
+        let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+        for &idx in files {
+            let salience = self.file_salience(&self.diffs[idx].path).map(|(p, _)| p);
+            groups[match salience {
+                Some(ReviewSalience::Focus) => 0,
+                Some(ReviewSalience::Low) => 2,
+                _ => 1,
+            }]
+            .push(idx);
         }
+        let step = |idx: &usize| {
+            let path = &self.diffs[*idx].path;
+            brief.steps.iter().position(|s| s.file == *path).unwrap_or(usize::MAX)
+        };
+        groups[0].sort_by_key(step);
+        (!groups[0].is_empty() || !groups[2].is_empty()).then_some(groups)
+    }
+
+    fn build_rail_entries(&self, include_hidden: bool) -> Vec<RailEntry> {
+        let (muted, files): (Vec<usize>, Vec<usize>) = (0..self.diffs.len())
+            .filter(|&idx| include_hidden || self.passes_filters(&self.diffs[idx]))
+            .partition(|&idx| self.diffs[idx].muted);
 
         let mut entries = Vec::new();
-        self.emit_dir_children(&root, "", 0, include_hidden, &mut entries);
-
-        if !muted_indices.is_empty() {
-            entries.push(RailEntry::MutedHeader(muted_indices.len()));
-            if include_hidden || self.show_muted {
-                for idx in muted_indices {
-                    entries.push(RailEntry::File {
-                        file_idx: idx,
-                        depth: 1,
-                        name: self.diffs[idx].path.clone(),
-                    });
+        if let Some(groups) = self.rail_groups(&files) {
+            for ((key, label), files) in RAIL_GROUPS.into_iter().zip(groups) {
+                if files.is_empty() {
+                    continue;
                 }
+                if !entries.is_empty() {
+                    entries.push(RailEntry::Gap);
+                }
+                let collapsed = self.collapsed_folders.contains(key);
+                let sum = |count: fn(&FileDiff) -> usize| {
+                    files.iter().map(|&idx| count(&self.diffs[idx])).sum()
+                };
+                entries.push(RailEntry::Folder {
+                    key: key.into(),
+                    label: label.into(),
+                    depth: 0,
+                    collapsed,
+                    added: sum(|f| f.added),
+                    deleted: sum(|f| f.deleted),
+                    reviewed_count: files
+                        .iter()
+                        .filter(|&&idx| self.is_file_reviewed(&self.diffs[idx]))
+                        .count(),
+                    total_count: files.len(),
+                });
+                if include_hidden || !collapsed {
+                    entries.extend(files.into_iter().map(|idx| {
+                        let path = &self.diffs[idx].path;
+                        let parent = path.rmatch_indices('/').nth(1).map_or(0, |(i, _)| i + 1);
+                        RailEntry::File { file_idx: idx, depth: 1, name: path[parent..].into() }
+                    }));
+                }
+            }
+        } else {
+            let mut root = DirNode::default();
+            for idx in files {
+                let mut cur = &mut root;
+                let mut parts = self.diffs[idx].path.split('/').peekable();
+                while let Some(part) = parts.next() {
+                    if parts.peek().is_some() {
+                        cur = cur.subdirs.entry(part.to_string()).or_default();
+                    } else {
+                        cur.files.push((idx, part.to_string()));
+                    }
+                }
+            }
+            self.emit_dir_children(&root, "", 0, include_hidden, &mut entries);
+        }
+
+        if !muted.is_empty() {
+            if !entries.is_empty() {
+                entries.push(RailEntry::Gap);
+            }
+            entries.push(RailEntry::MutedHeader(muted.len()));
+            if include_hidden || self.show_muted {
+                entries.extend(muted.into_iter().map(|idx| RailEntry::File {
+                    file_idx: idx,
+                    depth: 1,
+                    name: self.diffs[idx].path.clone(),
+                }));
             }
         }
 
         entries
+    }
+
+    /// Keeps the rail cursor on a row after rows came or went.
+    pub(super) fn clamp_rail_index(&mut self) {
+        let entries = self.rail_entries();
+        self.rail_index = self.rail_index.min(entries.len().saturating_sub(1));
+        if matches!(entries.get(self.rail_index), Some(RailEntry::Gap)) {
+            self.rail_index += 1;
+        }
     }
 
     fn emit_dir_children(
@@ -3247,7 +3334,17 @@ impl App {
         let mut to_remove = Vec::new();
         for key in &self.collapsed_folders {
             let prefix = format!("{key}/");
-            if path.starts_with(&prefix) {
+            let group = || {
+                let entries = self.build_rail_entries(true);
+                let file = entries.iter().position(|e| {
+                    matches!(e, RailEntry::File { file_idx, .. } if self.diffs[*file_idx].path == path)
+                })?;
+                entries[..file].iter().rev().find_map(|e| match e {
+                    RailEntry::Folder { key, .. } => Some(key.clone()),
+                    _ => None,
+                })
+            };
+            if path.starts_with(&prefix) || (key.starts_with('/') && group().as_ref() == Some(key)) {
                 to_remove.push(key.clone());
             }
         }
@@ -3752,7 +3849,7 @@ impl App {
                 }
             } else if let Some(sym) = symbol_filter {
                 rows.push(DiffRow::EmptyNotice(format!(
-                    "No diff hunks overlap `{}` (L{}–{}). Press Esc for Symbol Tree or 3 for Full Diff.",
+                    "No changes inside `{}`, lines {}–{}. Esc goes back to the symbols, 3 opens the file diff.",
                     sym.id, sym.start_line, sym.end_line
                 )));
             } else {
@@ -4016,6 +4113,7 @@ impl App {
                     Overlay::Help {
                         filter: Some(filter),
                         scroll,
+                        ..
                     } => {
                         filter.insert(&line);
                         *scroll = 0;
@@ -4108,8 +4206,13 @@ impl App {
                 self.pr_key(key);
                 return;
             }
-            Overlay::Help { scroll, filter } => {
-                self.handle_help_key(key, scroll, filter);
+            Overlay::Finish => {
+                if self.handle_finish_key(key.code) {
+                    return;
+                }
+            }
+            Overlay::Help { all, scroll, filter } => {
+                self.handle_help_key(key, all, scroll, filter);
                 return;
             }
             Overlay::Threads { selected, scroll } => {
@@ -4289,7 +4392,25 @@ impl App {
         }
     }
 
-    fn handle_help_key(&mut self, key: KeyEvent, scroll: usize, mut filter: Option<TextInput>) {
+    fn handle_help_key(
+        &mut self,
+        key: KeyEvent,
+        mut all: bool,
+        scroll: usize,
+        mut filter: Option<TextInput>,
+    ) {
+        if !all {
+            match key.code {
+                KeyCode::Char('?' | '/') => all = true,
+                _ => {
+                    self.overlay = Overlay::None;
+                    return;
+                }
+            }
+            filter = (key.code == KeyCode::Char('/')).then(TextInput::default);
+            self.overlay = Overlay::Help { all, scroll: 0, filter };
+            return;
+        }
         let (max, page) = {
             let map = self.hit_map.borrow();
             (map.help_max_scroll, map.help_page)
@@ -4321,7 +4442,7 @@ impl App {
             (KeyCode::Char('G') | KeyCode::End, None) => scroll = max,
             _ => {}
         }
-        self.overlay = Overlay::Help { scroll, filter };
+        self.overlay = Overlay::Help { all, scroll, filter };
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
@@ -4376,6 +4497,21 @@ impl App {
 
         if self.repo_search.is_some() {
             self.repo_search_mouse(mouse, modal_area, hit);
+            return;
+        }
+
+        if self.overlay == Overlay::Finish && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            // The header and the rail stay usable next to the finish screen.
+            match hit {
+                Some(ClickTarget::FinishAction(key)) => {
+                    self.handle_finish_key(key);
+                }
+                Some(target) => {
+                    self.overlay = Overlay::None;
+                    self.dispatch_click_target(target);
+                }
+                None => {}
+            }
             return;
         }
 
@@ -4497,9 +4633,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Right) => match hit {
                 Some(
                     ClickTarget::SymbolCodeLineSelect { row_idx }
-                    | ClickTarget::SymbolCodeLineGutter { row_idx }
-                    | ClickTarget::SymbolCodeLineComment { row_idx }
-                    | ClickTarget::SymbolCodeLineExplain { row_idx },
+                    | ClickTarget::SymbolCodeLineGutter { row_idx },
                 ) => {
                     self.focus = Focus::Main;
                     self.clear_selection();
@@ -4508,9 +4642,7 @@ impl App {
                 }
                 Some(
                     ClickTarget::DiffLineSelect { row_idx }
-                    | ClickTarget::DiffLineGutter { row_idx, .. }
-                    | ClickTarget::DiffLineComment { row_idx }
-                    | ClickTarget::DiffLineExplain { row_idx },
+                    | ClickTarget::DiffLineGutter { row_idx, .. },
                 ) => {
                     self.focus = Focus::Main;
                     self.clear_selection();
@@ -4525,15 +4657,11 @@ impl App {
                     let dragged_row = match hit {
                         Some(
                             ClickTarget::SymbolCodeLineGutter { row_idx }
-                            | ClickTarget::SymbolCodeLineSelect { row_idx }
-                            | ClickTarget::SymbolCodeLineComment { row_idx }
-                            | ClickTarget::SymbolCodeLineExplain { row_idx },
+                            | ClickTarget::SymbolCodeLineSelect { row_idx },
                         ) if self.view_mode == ViewMode::SymbolTree => Some(row_idx),
                         Some(
                             ClickTarget::DiffLineGutter { row_idx, .. }
-                            | ClickTarget::DiffLineSelect { row_idx }
-                            | ClickTarget::DiffLineComment { row_idx }
-                            | ClickTarget::DiffLineExplain { row_idx },
+                            | ClickTarget::DiffLineSelect { row_idx },
                         ) if matches!(
                             self.view_mode,
                             ViewMode::SymbolDiff | ViewMode::FullFileDiff
@@ -4615,6 +4743,10 @@ impl App {
             ClickTarget::OpenThreadsOverlay => {
                 self.open_threads();
             }
+            ClickTarget::FinishAction(key) => {
+                self.handle_finish_key(key);
+            }
+            ClickTarget::OpenFinish => self.overlay = Overlay::Finish,
             ClickTarget::SendAllPending => self.preview_or_submit_paste(),
             ClickTarget::OpenAgentPicker => {
                 self.open_agent_picker();
@@ -4714,18 +4846,6 @@ impl App {
                 self.gutter_drag_prefer_left = false;
                 self.set_symbol_row_cursor(row_idx);
             }
-            ClickTarget::SymbolCodeLineComment { row_idx } => {
-                self.focus = Focus::Main;
-                self.clear_selection();
-                self.set_symbol_row_cursor(row_idx);
-                self.open_new_composer(ThreadIntent::Fix);
-            }
-            ClickTarget::SymbolCodeLineExplain { row_idx } => {
-                self.focus = Focus::Main;
-                self.clear_selection();
-                self.set_symbol_row_cursor(row_idx);
-                self.instant_explain(false);
-            }
             ClickTarget::SymbolThreadRow { row_idx } => {
                 self.focus = Focus::Main;
                 self.clear_selection();
@@ -4761,20 +4881,6 @@ impl App {
                 self.gutter_drag_prefer_left = prefer_left;
                 self.diff_cursor = row_idx;
                 self.clamp_diff_cursor();
-            }
-            ClickTarget::DiffLineComment { row_idx } => {
-                self.focus = Focus::Main;
-                self.clear_selection();
-                self.diff_cursor = row_idx;
-                self.clamp_diff_cursor();
-                self.open_new_composer(ThreadIntent::Fix);
-            }
-            ClickTarget::DiffLineExplain { row_idx } => {
-                self.focus = Focus::Main;
-                self.clear_selection();
-                self.diff_cursor = row_idx;
-                self.clamp_diff_cursor();
-                self.instant_explain(false);
             }
             ClickTarget::DiffThreadRow { row_idx } => {
                 self.focus = Focus::Main;
@@ -4824,6 +4930,9 @@ impl App {
             return;
         }
         self.rail_index = apply_delta(self.rail_index, delta, entries.len());
+        if matches!(entries.get(self.rail_index), Some(RailEntry::Gap)) {
+            self.rail_index = self.rail_index.saturating_add_signed(delta.signum());
+        }
         if let Some(RailEntry::File { file_idx, .. }) = entries.get(self.rail_index) {
             self.select_file_by_idx(*file_idx);
         }
@@ -4976,15 +5085,15 @@ impl App {
                     };
                 }
             }
-            Overlay::Help { scroll, filter } => {
+            Overlay::Help { all, scroll, filter } => {
                 let next = if delta > 0 {
                     scroll.saturating_add(delta as usize).min(self.hit_map.borrow().help_max_scroll)
                 } else {
                     scroll.saturating_sub(delta.unsigned_abs())
                 };
-                self.overlay = Overlay::Help { scroll: next, filter };
+                self.overlay = Overlay::Help { all, scroll: next, filter };
             }
-            Overlay::None => {}
+            Overlay::Finish | Overlay::None => {}
         }
     }
 
@@ -5056,7 +5165,7 @@ impl App {
                     ));
                 }
             }
-            Overlay::Help { .. } | Overlay::Preview { .. } | Overlay::None => {}
+            Overlay::Help { .. } | Overlay::Preview { .. } | Overlay::Finish | Overlay::None => {}
         }
     }
 
@@ -5094,8 +5203,8 @@ impl App {
             return;
         }
         self.focus_only = !self.focus_only;
+        self.clamp_rail_index();
         let entries = self.rail_entries();
-        self.rail_index = self.rail_index.min(entries.len().saturating_sub(1));
         self.display
             .set_natural_width(self.natural_rail_width_for_entries(&entries));
     }
@@ -6433,10 +6542,10 @@ impl App {
         }
 
         self.position_diff_cursor_at_line(target_line);
-        self.show_status(format!("Opened {file_path}:{target_line} in Full Diff."));
+        self.show_status(format!("Opened {file_path}:{target_line} in the file diff."));
     }
 
-    /// Opens a deleted line, which only has an old line number, in the Full Diff.
+    /// Opens a deleted line, which only has an old line number, in the file diff.
     fn open_deleted_line_in_full_file(&mut self, target: u32) {
         self.clear_selection();
         self.ensure_active_file_cached();
@@ -6590,9 +6699,8 @@ impl App {
         if !self.collapsed_folders.remove(key) {
             self.collapsed_folders.insert(key.to_string());
         }
+        self.clamp_rail_index();
         let entries = self.rail_entries();
-        let max = entries.len().saturating_sub(1);
-        self.rail_index = self.rail_index.min(max);
         self.display
             .set_natural_width(self.natural_rail_width_for_entries(&entries));
     }
@@ -6635,7 +6743,7 @@ impl App {
                     Some(RailEntry::MutedHeader(_)) => {
                         self.show_muted = false;
                     }
-                    None => {}
+                    Some(RailEntry::Gap) | None => {}
                 }
             }
             Focus::Main if self.view_mode != ViewMode::SymbolTree => {
@@ -6701,7 +6809,7 @@ impl App {
                         self.select_file_by_idx(file_idx);
                         self.focus = Focus::Main;
                     }
-                    None => {}
+                    Some(RailEntry::Gap) | None => {}
                 }
             }
             Focus::Main if self.view_mode != ViewMode::SymbolTree => {
@@ -7071,7 +7179,7 @@ impl App {
         let prompt = agent::build_dispatch_prompt(&self.state, &drafts, DispatchMode::Inline);
         let count = drafts.len();
         match RexClient::copy_to_clipboard(&prompt) {
-            Ok(()) => self.show_status(format!("Copied {count} thread(s) · drafts kept")),
+            Ok(()) => self.show_status(format!("Copied {} · drafts kept", render::plural(count, "comment"))),
             Err(err) => self.show_error(format!("Could not copy review: {err}")),
         }
     }
@@ -7348,7 +7456,7 @@ impl App {
                         self.select_file_by_idx(file_idx);
                         self.focus = Focus::Main;
                     }
-                    None => {}
+                    Some(RailEntry::Gap) | None => {}
                 }
             }
             Focus::Main => match self.view_mode {
@@ -7432,14 +7540,21 @@ impl App {
     }
 
     fn toggle_folder_reviewed_and_save(&mut self, folder_key: &str) {
+        let group = RAIL_GROUPS.iter().position(|(key, _)| *key == folder_key);
         let prefix = format!("{folder_key}/");
-        let files: Vec<usize> = self
-            .diffs
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| !d.muted && d.path.starts_with(&prefix) && self.passes_filters(d))
-            .map(|(idx, _)| idx)
+        let visible: Vec<usize> = (0..self.diffs.len())
+            .filter(|&idx| !self.diffs[idx].muted && self.passes_filters(&self.diffs[idx]))
             .collect();
+        let (files, name) = match group {
+            Some(i) => (
+                self.rail_groups(&visible).map_or_else(Vec::new, |mut groups| groups[i].split_off(0)),
+                RAIL_GROUPS[i].1.to_owned(),
+            ),
+            None => (
+                visible.into_iter().filter(|&i| self.diffs[i].path.starts_with(&prefix)).collect(),
+                prefix,
+            ),
+        };
         if files.is_empty() {
             return;
         }
@@ -7452,9 +7567,9 @@ impl App {
         match self.save_review() {
             Ok(()) => {
                 self.show_status(if mark {
-                    format!("Marked `{folder_key}/` ({} files) reviewed.", files.len())
+                    format!("Marked `{name}` ({} files) reviewed.", files.len())
                 } else {
-                    format!("Unmarked `{folder_key}/` ({} files).", files.len())
+                    format!("Unmarked `{name}` ({} files).", files.len())
                 });
                 self.after_mark(mark);
             }
@@ -7474,7 +7589,7 @@ impl App {
                 Some(RailEntry::Folder { key, .. }) => {
                     self.toggle_folder_reviewed_and_save(&key);
                 }
-                Some(RailEntry::MutedHeader(_)) | None => {}
+                Some(RailEntry::MutedHeader(_) | RailEntry::Gap) | None => {}
             }
             return;
         }
@@ -7527,6 +7642,16 @@ impl App {
     }
 
     fn build_anchor_at_cursor(
+        &self,
+        prefer_left_in_split: bool,
+    ) -> Option<(ThreadAnchor, Option<DiffLineKind>)> {
+        let (mut anchor, kind) = self.anchor_at_cursor(prefer_left_in_split)?;
+        // Loose changes are numbered by position, so their ID cannot find them again.
+        anchor.symbol_path.take_if(|id| id.split('#').next() == Some(LOOSE_KIND));
+        Some((anchor, kind))
+    }
+
+    fn anchor_at_cursor(
         &self,
         prefer_left_in_split: bool,
     ) -> Option<(ThreadAnchor, Option<DiffLineKind>)> {
@@ -7858,6 +7983,46 @@ impl App {
         self.dispatch_thread_ids(vec![tid], true);
     }
 
+    /// The thread whose own row the cursor is on.
+    fn thread_under_cursor(&self) -> Option<&ReviewThread> {
+        let id = match self.view_mode {
+            ViewMode::SymbolTree => {
+                self.symbol_tree_rows().get(self.symbol_row_cursor)?.thread_id()?.to_owned()
+            }
+            _ if self.whole_file_hunk().is_some() => return None,
+            _ if self.effective_diff_layout(self.last_width) == DiffLayout::Split => {
+                self.split_diff_rows().get(self.diff_cursor)?.thread_id()?.to_owned()
+            }
+            _ => self.diff_rows().get(self.diff_cursor)?.thread_id()?.to_owned(),
+        };
+        self.state.threads.iter().find(|t| t.id.as_str() == id)
+    }
+
+    /// Returns false for a key that is not about finishing, which goes back to the review and
+    /// does what it always does there.
+    fn handle_finish_key(&mut self, key: KeyCode) -> bool {
+        match key {
+            KeyCode::Enter => {
+                self.explicit_quit = true;
+                self.should_quit = true;
+            }
+            KeyCode::Char('y') => match RexClient::copy_to_clipboard(&render::finish_summary(self)) {
+                Ok(()) => self.show_status("Copied the summary.".into()),
+                Err(err) => self.show_error(format!("Could not copy the summary: {err}")),
+            },
+            KeyCode::Char('p') => {
+                self.overlay = Overlay::None;
+                self.open_preview();
+            }
+            KeyCode::Char('d') => self.open_threads(),
+            _ => {
+                self.overlay = Overlay::None;
+                return key == KeyCode::Esc;
+            }
+        }
+        true
+    }
+
     fn thread_at_cursor(&self) -> Option<&ReviewThread> {
         let file = self.active_file()?;
         match self.view_mode {
@@ -8036,8 +8201,8 @@ impl App {
             if submit {
                 self.submit_pending_paste(pending);
             } else {
-                self.show_status(format!("Already pasted {} thread(s) to agent ({}) — press Shift+S to submit.",
-                    pending.thread_ids.len(), pending.block_id));
+                self.show_status(format!("Already pasted {} to {} · Shift+S to submit",
+                    render::plural(pending.thread_ids.len(), "comment"), self.agent_name()));
             }
             return;
         }
@@ -8088,9 +8253,9 @@ impl App {
                     Ok(()) => {
                         self.pending_paste_submit = None;
                         self.show_status(format!(
-                            "Submitted {} pasted thread(s) to agent ({}).",
-                            pending.thread_ids.len(),
-                            pending.block_id
+                            "Submitted {} to {}.",
+                            render::plural(pending.thread_ids.len(), "pasted comment"),
+                            self.agent_name()
                         ));
                     }
                     Err(e) => {
@@ -8427,6 +8592,14 @@ impl App {
         }
     }
 
+    /// The file under the rail's cursor.
+    fn rail_file(&self) -> Option<usize> {
+        match self.rail_entries().get(self.rail_index) {
+            Some(RailEntry::File { file_idx, .. }) => Some(*file_idx),
+            _ => None,
+        }
+    }
+
     pub fn reload_state_only(&mut self) {
         let Some(fresh_state) = self
             .store
@@ -8454,6 +8627,7 @@ impl App {
         }
 
         self.progress.take();
+        let rail_file = self.rail_file();
         self.merge_shared_state(fresh_state);
         if let Some(preview_path) = self.preview.as_ref().map(|p| p.path().to_owned()) {
             let current_lines = self
@@ -8474,6 +8648,14 @@ impl App {
         if self.state.threads != threads_before {
             let _ = self.save_review();
         }
+        // A new brief regroups the files.
+        if rail_file != self.rail_file() {
+            let same = |e: &RailEntry| matches!(e, RailEntry::File { file_idx, .. } if Some(*file_idx) == rail_file);
+            if let Some(row) = self.rail_entries().iter().position(same) {
+                self.rail_index = row;
+            }
+        }
+        self.clamp_rail_index();
         self.refresh_natural_rail_width();
         self.clamp_diff_cursor();
         let sym_rows_len = self.symbol_tree_rows().len();
@@ -9225,7 +9407,7 @@ fn push_symbol_thread_rows(inline: &inline_threads::InlineThreads, rows: &mut Ve
             sym_idx,
             thread_id: thread.id.as_str().to_string(),
             author: reply.author,
-            round: reply.round,
+            created_at: reply.created_at,
             text: reply.body.clone(),
         });
     }
@@ -9270,7 +9452,7 @@ fn push_thread_rows(inline: &inline_threads::InlineThreads, rows: &mut Vec<DiffR
         rows.push(DiffRow::ThreadReply {
             thread_id: thread.id.as_str().to_string(),
             author: reply.author,
-            round: reply.round,
+            created_at: reply.created_at,
             text: reply.body.clone(),
         });
     }
@@ -9926,7 +10108,6 @@ pub fn run_tui(
                         watcher = start_fs_watcher(&app.repo, state_dir.as_deref());
                         sync.invalidate_titles();
                         sync.last_viewer_file = None;
-                        sync.last_resume_file = None;
                     }
                     Err(err) => app.show_error(format!("Cannot switch checkout: {err}")),
                 }

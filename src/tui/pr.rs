@@ -147,7 +147,7 @@ impl Page {
             lines.extend(wrapped(
                 &header,
                 Style::default()
-                    .fg(theme.thread_fg)
+                    .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ));
             lines.extend(render::render_markdown_block(

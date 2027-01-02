@@ -3,6 +3,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use std::cell::Cell;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
@@ -63,6 +64,15 @@ fn max_width(width: u16) -> u16 {
     width.saturating_sub(48).max(16)
 }
 
+/// Columns left and right of the main pane's text. The rail's divider already separates one side.
+pub(super) fn pane_padding(rail: bool, width: u16) -> (u16, u16) {
+    match (rail, width) {
+        (true, _) => (1, 2),
+        (false, 50..) => (2, 2),
+        (false, _) => (1, 1),
+    }
+}
+
 impl App {
     pub(super) fn content_width(&self, width: u16) -> u16 {
         let main = if self.is_rail_visible(width) {
@@ -70,7 +80,8 @@ impl App {
         } else {
             width
         };
-        main.saturating_sub(if main >= 80 { 2 } else { 0 })
+        let (left, right) = pane_padding(self.is_rail_visible(width), main);
+        main.saturating_sub(left + right)
     }
 
     pub(super) fn wraps_code(&self) -> bool {
@@ -79,11 +90,12 @@ impl App {
             let code = if self.view_mode != super::ViewMode::SymbolTree
                 && self.effective_diff_layout(self.last_width) == super::DiffLayout::Split
             {
-                (main.saturating_sub(1) / 2).saturating_sub(8)
+                main.saturating_sub(3) / 2
             } else {
-                main.saturating_sub(if main < 72 { 8 } else { 15 })
+                main
             };
-            code < 76
+            let code = code.saturating_sub(gutter_width(line_num_width(0)) as u16);
+            code < 100
         })
     }
 
@@ -415,23 +427,45 @@ pub(super) fn select(
 pub(super) fn line_num_width(max_line: u32) -> usize {
     max_line
         .checked_ilog10()
-        .map_or(4, |n| (n as usize + 1).max(4))
+        .map_or(5, |n| (n as usize + 1).max(5))
 }
 
-pub(super) fn unified_gutter(width: usize, old_w: usize, new_w: usize) -> usize {
-    if width < 72 {
-        old_w.max(new_w) + 4
-    } else {
-        old_w + new_w + 7
-    }
-}
-
-pub(super) fn split_gutter(ln_w: usize) -> usize {
-    ln_w + 4
+/// Line number, range marker, sign and the spaces around them.
+pub(super) fn gutter_width(line_num_w: usize) -> usize {
+    line_num_w + 4
 }
 
 pub(super) fn continuation_indent(width: usize) -> usize {
     if width >= 24 { 2 } else { 0 }
+}
+
+/// Byte offsets where wrapped rows after the first start. A word moves down whole unless it is
+/// wider than a row. Spaces at a row's end may hang past `width`.
+fn row_starts(text: &str, width: usize, limit: usize) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut room = width;
+    let mut col = 0;
+    let rest = width - continuation_indent(width);
+    for word in text.split_inclusive(char::is_whitespace) {
+        let at = word.as_ptr() as usize - text.as_ptr() as usize;
+        let cells = word.trim_end().width();
+        if col > 0 && col + cells > room && cells <= rest {
+            starts.push(at);
+            (col, room) = (0, rest);
+        }
+        for (i, symbol) in word.grapheme_indices(true) {
+            let cells = symbol.width();
+            if col + cells > room && !symbol.trim().is_empty() {
+                starts.push(at + i);
+                (col, room) = (0, rest);
+            }
+            col += cells;
+        }
+        if starts.len() >= limit {
+            break;
+        }
+    }
+    starts
 }
 
 impl App {
@@ -439,72 +473,63 @@ impl App {
         if !self.wraps_code() || width < 2 || (text.len() <= width && !text.contains('\t')) {
             return 1;
         }
-        let mut height = 1;
-        let mut col = 0;
-        let indent = continuation_indent(width);
-        for g in Span::raw(text).styled_graphemes(Style::default()) {
-            let (repeat, cells) = if g.symbol == "\t" {
-                (4, 1)
-            } else {
-                (1, g.symbol.width())
-            };
-            for _ in 0..repeat {
-                if col + cells > width {
-                    height += 1;
-                    if height >= limit {
-                        return limit.max(1);
-                    }
-                    col = indent;
-                }
-                col += cells;
-            }
-        }
-        height
+        let rows = 1 + row_starts(&text.replace('\t', "    "), width, limit).len();
+        rows.min(limit.max(1))
     }
 }
 
+/// Splits spans into rows of `width` cells. Returns the rows after `skip` and the column where
+/// they start.
 pub(super) fn wrap_spans(
     spans: Vec<Span<'static>>,
     width: usize,
     limit: usize,
-    mut skip: usize,
+    skip: usize,
 ) -> (Vec<Vec<Span<'static>>>, usize) {
-    let mut available = width;
-    let mut first_column = 0;
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut col = 0;
+    let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    let starts = row_starts(&text, width, limit + skip);
+    let first = skip.checked_sub(1).map_or(0, |i| starts.get(i).copied().unwrap_or(text.len()));
+    let mut rows = vec![Vec::new()];
+    let mut at = 0;
+    let mut next = starts.iter().skip(skip).copied().peekable();
     for span in spans {
-        let mut fragment = String::new();
-        for g in span.styled_graphemes(Style::default()) {
-            let cells = g.symbol.width();
-            if col + cells > available {
-                available = width - continuation_indent(width);
-                if !fragment.is_empty() {
-                    row.push(Span::styled(std::mem::take(&mut fragment), span.style));
+        let end = at + span.content.len();
+        while at < end {
+            if next.next_if(|start| *start <= at).is_some() {
+                if rows.len() == limit {
+                    return (rows, text[..first].width());
                 }
-                if skip > 0 {
-                    first_column += col;
-                    skip -= 1;
-                } else {
-                    rows.push(std::mem::take(&mut row));
-                    if rows.len() == limit {
-                        return (rows, first_column);
-                    }
-                }
-                col = 0;
+                rows.push(Vec::new());
             }
-            if skip == 0 {
-                fragment.push_str(g.symbol);
+            let stop = next.peek().map_or(end, |start| end.min(*start));
+            if at >= first {
+                let from = at + span.content.len() - end;
+                let piece = span.content[from..from + stop - at].to_owned();
+                rows.last_mut().unwrap().push(Span::styled(piece, span.style));
+                at = stop;
+            } else {
+                at = stop.min(first);
             }
-            col += cells;
-        }
-        if !fragment.is_empty() {
-            row.push(Span::styled(fragment, span.style));
         }
     }
-    if skip == 0 {
-        rows.push(row);
+    (rows, text[..first].width())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_code_moves_whole_words_and_breaks_only_long_ones() {
+        let rows = |text: &str, width| {
+            let (rows, _) = wrap_spans(vec![Span::raw(text.to_owned())], width, 10, 0);
+            let text = |row: Vec<Span<'_>>| row.iter().map(|s| s.content.as_ref()).collect::<String>();
+            rows.into_iter().map(text).collect::<Vec<_>>()
+        };
+        // Later rows are two columns narrower, for their indent.
+        assert_eq!(rows("let value = compute_it(first, second);", 26), ["let value = ", "compute_it(first, ", "second);"]);
+        assert_eq!(rows("let value = compute(first);", 27), ["let value = compute(first);"]);
+        assert_eq!(rows(&"x".repeat(60), 26), ["x".repeat(26), "x".repeat(24), "x".repeat(10)]);
+        assert_eq!(rows("界界 界界界界界界界界界界界", 24), ["界界 ", "界界界界界界界界界界界"]);
     }
-    (rows, first_column)
 }

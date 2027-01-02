@@ -1,265 +1,258 @@
 use super::*;
 
+const TABS_WIDTH: u16 = 96;
+
+/// Who has to act next, as one sentence that starts with a name.
+struct Turn {
+    icon: &'static str,
+    color: Color,
+    who: String,
+    what: String,
+    target: Option<ClickTarget>,
+}
+
+fn turn(app: &App, wide: bool) -> Turn {
+    let t = &app.theme;
+    let you = |who: &str, what: String, target| Turn {
+        icon: cards::YOU,
+        color: t.you_fg,
+        who: who.into(),
+        what,
+        target,
+    };
+    let agent = |who: String, what: String, target| Turn {
+        icon: cards::AGENT,
+        color: t.accent,
+        who,
+        what,
+        target: Some(target),
+    };
+    let name = app.agent_name();
+    if let Some(comp) = &app.composer {
+        let what = match &comp.mode {
+            ComposerMode::ReopenThread { .. } => ", writing a reply",
+            _ if comp.editing.is_some() => ", editing a draft",
+            _ => ", writing a comment",
+        };
+        return you("You", what.into(), None);
+    }
+    let drafts = app.pending_send_count();
+    if app.store.is_some() && drafts > 0 {
+        let what = format!(", {} ready", plural(drafts, "draft"));
+        return you("You", what, Some(ClickTarget::SendAllPending));
+    }
+    if app.pending_paste_submit.is_some() {
+        let what = format!(", press S to submit what {name} got");
+        return you("You", what, Some(ClickTarget::SendAllPending));
+    }
+    let count = |matches: fn(ThreadStatus) -> bool| {
+        app.state.threads.iter().filter(|tr| matches(tr.status)).count()
+    };
+    let waiting = count(ThreadStatus::is_waiting_on_human);
+    if waiting > 0 {
+        let verb = if count(|s| s == ThreadStatus::NeedsHuman) > 0 { "needs you" } else { "replied" };
+        let what = format!(", {waiting} {}", if wide { "to check" } else { "new" });
+        return agent(format!("{name} {verb}"), what, ClickTarget::OpenThreadsOverlay);
+    }
+    let working = count(ThreadStatus::is_open_for_agent);
+    if working > 0 {
+        let what = format!(" has {} to work on", plural(working, "comment"));
+        return agent(name, what, ClickTarget::OpenThreadsOverlay);
+    }
+    let (reviewed, total, _) = app.review_progress();
+    if total > 0 && reviewed == total {
+        return Turn {
+            icon: "✓",
+            color: t.added_fg,
+            who: "All reviewed".into(),
+            what: String::new(),
+            target: Some(ClickTarget::OpenFinish),
+        };
+    }
+    let linked = app.linked_agent_display().is_some();
+    let what = match (linked, app.store.is_some()) {
+        (true, _) => format!(", {name} is linked"),
+        (false, true) => ", @ links an agent".into(),
+        (false, false) => String::new(),
+    };
+    you("Your turn", what, app.store.is_some().then_some(ClickTarget::OpenAgentPicker))
+}
+
+/// A bar that is empty only before the first mark and full only after the last one.
+fn progress(app: &App, width: u16) -> Vec<Span<'static>> {
+    let t = &app.theme;
+    let (reviewed, total, _) = app.review_progress();
+    if total == 0 {
+        return Vec::new();
+    }
+    let size = if width >= TABS_WIDTH { 12 } else { 6 };
+    let filled = match (reviewed * size + total / 2) / total {
+        0 if reviewed > 0 => 1,
+        n if n == size && reviewed < total => size - 1,
+        n => n,
+    };
+    let dim = Style::default().fg(t.text_dim);
+    let mut spans = Vec::new();
+    if app.state.round > 1 && width >= TABS_WIDTH {
+        spans.push(Span::styled(format!("round {}   ", app.state.round), dim));
+    }
+    spans.extend([
+        Span::styled("━".repeat(filled), Style::default().fg(t.added_fg)),
+        Span::styled("─".repeat(size - filled), Style::default().fg(t.border_inactive)),
+        Span::styled(format!("  {reviewed} of {total}"), Style::default().fg(t.text)),
+    ]);
+    spans
+}
+
 type Part = (String, Style, Option<ClickTarget>);
 
-/// What the header leaves out, least important first. Drafts and the agent are kept longest.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
-enum Compact {
-    Full,
-    TabIcons,
-    NoPane,
-    NoContext,
-    NoRound,
-    ShortDrafts,
-    NoBack,
-}
-
-const LEVELS: [Compact; 7] = [
-    Compact::Full,
-    Compact::TabIcons,
-    Compact::NoPane,
-    Compact::NoContext,
-    Compact::NoRound,
-    Compact::ShortDrafts,
-    Compact::NoBack,
-];
-
-/// Columns reserved for the agent name while choosing what to leave out.
-const AGENT_WIDTH: usize = 16;
-const AGENT_PREFIX: &str = " · agent:";
-
-fn width(parts: &[Part]) -> usize {
-    parts.iter().map(|(text, ..)| text.width()).sum()
-}
-
-struct HeaderSnapshot {
-    has_symbols: bool,
-    is_image: bool,
-    scope_label: String,
-    show_focus_toggle: bool,
-    has_back: bool,
-    reviewed: usize,
-    total: usize,
-    open_threads: usize,
-    drafts: usize,
-}
-
-impl HeaderSnapshot {
-    fn capture(app: &App) -> Self {
-        let (reviewed, total, _) = app.review_progress();
-        let open_threads = app
-            .state
-            .threads
-            .iter()
-            .filter(|thread| thread.status != ThreadStatus::Resolved)
-            .count();
-        Self {
-            has_symbols: app.active_file_has_symbols(),
-            is_image: app.active_binary_image_meta().is_some(),
-            scope_label: app.scope_pill_label(),
-            show_focus_toggle: app.has_focus_items() || app.focus_only,
-            has_back: app.history.has_back(),
-            reviewed,
-            total,
-            open_threads,
-            drafts: app.pending_send_count(),
-        }
-    }
-}
-
-fn view_tabs(app: &App, snap: &HeaderSnapshot, area: Rect, level: Compact, parts: &mut Vec<Part>) {
+fn tabs(app: &App, area: Rect, rail: bool) -> Vec<Part> {
     let t = &app.theme;
-    let active = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
-    if !snap.has_symbols {
-        let mode = ViewMode::FullFileDiff;
-        let text = if area.width >= NARROW_WIDTH_THRESHOLD {
-            format!("{} {}", view_tab_icon(mode), mode.label())
+    let style = |active: bool| {
+        if active {
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD)
         } else {
-            view_tab_icon(mode).into()
-        };
-        parts.push((text, active, None));
-        return;
-    }
-    if area.width < NARROW_WIDTH_THRESHOLD {
-        let next = match app.view_mode {
-            ViewMode::SymbolTree => ViewMode::FullFileDiff,
-            ViewMode::SymbolDiff | ViewMode::FullFileDiff => ViewMode::SymbolTree,
-        };
-        let icon = view_tab_icon(app.view_mode).into();
-        parts.push((icon, active, Some(ClickTarget::SetView(next))));
-        return;
-    }
-    let labelled = level == Compact::Full;
-    for (i, mode) in [
-        ViewMode::SymbolTree,
-        ViewMode::SymbolDiff,
-        ViewMode::FullFileDiff,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if i > 0 {
-            let gap = if labelled { "  " } else { " " };
-            parts.push((gap.into(), Style::default(), None));
+            Style::default().fg(t.text_dim)
         }
-        let icon = view_tab_icon(mode);
-        let text = if labelled || app.view_mode == mode {
-            format!("{icon} {}", mode.label())
-        } else {
-            icon.into()
-        };
-        let style = if app.view_mode == mode {
-            active
-        } else {
-            Style::default().fg(t.text_muted)
-        };
-        parts.push((text, style, Some(ClickTarget::SetView(mode))));
+    };
+    let mut parts = Vec::new();
+    if !rail && !app.diffs.is_empty() {
+        let label = format!("Files {}/{}", app.active_file_idx + 1, app.diffs.len());
+        parts.push((label, style(false), Some(ClickTarget::ToggleRail)));
     }
-}
-
-fn context_label(app: &App, area: Rect) -> (&'static str, ClickTarget) {
-    match app.view_mode {
-        ViewMode::SymbolTree => (
-            if app.show_unchanged_symbols {
-                "All u"
-            } else {
-                "Changed u"
-            },
-            ClickTarget::ToggleUnchangedSymbols,
-        ),
-        ViewMode::SymbolDiff | ViewMode::FullFileDiff => (
-            if app.is_split_degraded(area.width) {
-                "Split→Unified"
-            } else if app.diff_layout == DiffLayout::Split {
-                "Split |"
-            } else {
-                "Unified |"
-            },
-            ClickTarget::ToggleDiffLayout,
-        ),
-    }
-}
-
-fn parts(app: &App, snap: &HeaderSnapshot, area: Rect, level: Compact) -> Vec<Part> {
-    let t = &app.theme;
-    let gap = if area.width >= 120 { "  " } else { " " };
-    let plain = Style::default();
-    let bold = plain.add_modifier(Modifier::BOLD);
-    let muted = plain.fg(t.text_muted);
-    let mut parts: Vec<Part> = vec![(" ".into(), plain, None)];
-    view_tabs(app, snap, area, level, &mut parts);
-
-    if level < Compact::NoContext && !snap.is_image {
-        let (label, target) = context_label(app, area);
-        parts.push((gap.into(), plain, None));
-        parts.push((label.into(), plain.fg(t.text_dim), Some(target)));
-    }
-    parts.push(("   ".into(), plain, None));
-    parts.push((
-        format!("[{}]", snap.scope_label),
-        plain.fg(t.text_dim),
-        Some(ClickTarget::OpenScopeMenu),
-    ));
-
-    if snap.show_focus_toggle {
-        let (all, focus) = if app.focus_only {
-            (muted, bold.fg(t.focus_fg))
-        } else {
-            (bold.fg(t.text), muted)
-        };
-        parts.push((gap.into(), plain, None));
-        for (text, style) in [
-            ("[", muted),
-            ("All", all),
-            ("|", muted),
-            ("Focus", focus),
-            (" I]", muted),
-        ] {
-            parts.push((text.into(), style, Some(ClickTarget::ToggleFocusOnly)));
+    let symbols = app.active_file_has_symbols();
+    let short = area.width < TABS_WIDTH;
+    for mode in [ViewMode::SymbolTree, ViewMode::SymbolDiff, ViewMode::FullFileDiff] {
+        if (!symbols && mode != ViewMode::FullFileDiff) || (short && mode == ViewMode::SymbolDiff) {
+            continue;
         }
-    }
-    if level < Compact::NoBack && snap.has_back {
-        parts.push((gap.into(), plain, None));
-        let back = "[← Back]".into();
-        parts.push((back, plain.fg(t.accent), Some(ClickTarget::JumpBack)));
-    }
-    if level < Compact::NoPane {
-        let pane = match app.focus {
-            Focus::FileRail => "● Files",
-            Focus::Main => "● Main",
-        };
-        parts.push((gap.into(), plain, None));
-        parts.push((pane.into(), bold.fg(t.accent), Some(ClickTarget::ToggleFocus)));
-    }
-
-    let progress = if level < Compact::NoRound {
-        format!("  R{} {}/{}", app.state.round, snap.reviewed, snap.total)
-    } else {
-        format!(" {}/{}", snap.reviewed, snap.total)
-    };
-    parts.push((progress, plain.fg(t.text_dim), None));
-    if snap.open_threads > 0 {
-        parts.push((
-            format!(" {}T", snap.open_threads),
-            bold.fg(t.thread_fg),
-            Some(ClickTarget::OpenThreadsOverlay),
-        ));
-    }
-
-    let send = if app.store.is_some() && snap.drafts > 0 {
-        let plural = if snap.drafts == 1 { "" } else { "s" };
-        let action = if level < Compact::ShortDrafts {
-            "· Preview"
-        } else {
-            "p"
-        };
-        Some(format!("[{} draft{plural} {action}]", snap.drafts))
-    } else {
-        app.pending_paste_submit
-            .is_some()
-            .then(|| "[Submit pasted (S)]".to_string())
-    };
-    if let Some(label) = send {
-        parts.push((" ".into(), plain, None));
-        parts.push((label, chip_thread_style(t), Some(ClickTarget::SendAllPending)));
+        let diff = short && mode == ViewMode::FullFileDiff;
+        let active = app.view_mode == mode || (diff && app.view_mode == ViewMode::SymbolDiff);
+        let label = if diff { "Diff" } else { mode.label() };
+        let target = symbols.then_some(ClickTarget::SetView(mode));
+        parts.push((label.into(), style(active), target));
     }
     parts
 }
 
-pub(super) fn draw_wide(frame: &mut Frame<'_>, area: Rect, app: &App) {
+/// Least important first, because the row drops them in this order when it is narrow.
+fn tools(app: &App, area: Rect) -> Vec<Part> {
     let t = &app.theme;
-    let room = usize::from(area.width);
-    let snap = HeaderSnapshot::capture(app);
-    let agent = app.linked_agent_display();
-    let reserved = agent
-        .as_ref()
-        .map_or(0, |name| AGENT_PREFIX.width() + name.width().min(AGENT_WIDTH));
-    let mut shown = LEVELS
-        .into_iter()
-        .map(|level| parts(app, &snap, area, level))
-        .find(|parts| width(parts) + reserved <= room)
-        .unwrap_or_else(|| parts(app, &snap, area, Compact::NoBack));
+    let dim = Style::default().fg(t.text_dim);
+    let mut parts = Vec::new();
+    let open = app.state.threads.iter().filter(|tr| tr.status != ThreadStatus::Resolved).count();
+    if open > 0 {
+        parts.push((plural(open, "thread"), dim, Some(ClickTarget::OpenThreadsOverlay)));
+    }
+    if app.focus_only {
+        let style = Style::default().fg(t.accent);
+        parts.push(("Start here only".into(), style, Some(ClickTarget::ToggleFocusOnly)));
+    }
+    if app.history.has_back() {
+        parts.push(("← back".into(), dim, Some(ClickTarget::JumpBack)));
+    }
+    if app.view_mode != ViewMode::SymbolTree && app.active_binary_image_meta().is_none() {
+        let label = match app.effective_diff_layout(area.width) {
+            DiffLayout::Split => "split",
+            DiffLayout::Unified => "unified",
+        };
+        parts.push((label.into(), dim, Some(ClickTarget::ToggleDiffLayout)));
+    }
+    let scope = format!("{} ▾", truncate_ellipsis(&app.scope_pill_label(), 24));
+    parts.push((scope, Style::default().fg(t.text), Some(ClickTarget::OpenScopeMenu)));
+    parts
+}
 
-    let left = room.saturating_sub(width(&shown));
-    let picker = Some(ClickTarget::OpenAgentPicker);
-    let separator = (" · ".to_string(), Style::default().fg(t.text_muted), None);
-    if let Some(name) = agent {
-        if left > AGENT_PREFIX.width() + 2 {
-            let name = truncate_ellipsis(&name, (left - AGENT_PREFIX.width()).min(34));
-            shown.push(separator);
-            shown.push((format!("agent:{name}"), Style::default().fg(t.added_fg), picker));
+fn width(parts: &[Part]) -> u16 {
+    let gaps = 3 * parts.len().saturating_sub(1);
+    (parts.iter().map(|(text, ..)| text.width()).sum::<usize>() + gaps) as u16
+}
+
+fn draw_parts(frame: &mut Frame<'_>, app: &App, mut row: Rect, parts: Vec<Part>) {
+    for (text, style, target) in parts {
+        let size = (text.width() as u16).min(row.width);
+        let rect = Rect { width: size, ..row };
+        if let Some(target) = target {
+            app.hit_map.borrow_mut().push(rect, target);
         }
-    } else if app.store.is_some() && area.width >= NARROW_WIDTH_THRESHOLD && left >= 17 {
-        shown.push(separator);
-        let pick = "agent:pick [@]".into();
-        shown.push((pick, Style::default().fg(t.text_muted), picker));
+        frame.render_widget(Span::styled(text, style), rect);
+        let next = (size + 3).min(row.width);
+        row.x += next;
+        row.width -= next;
+    }
+}
+
+pub(super) fn height(area: Rect) -> u16 {
+    match area.height {
+        24.. => 3,
+        14.. => 2,
+        _ => 1,
+    }
+}
+
+pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
+    let t = &app.theme;
+    let pad = if area.width >= 50 { 2 } else { 1 };
+    let row = |y: u16| Rect::new(area.x + pad, area.y + y, area.width - 2 * pad, 1);
+    let rail = app.is_rail_visible(frame_width);
+
+    let state = row(0);
+    let mut done = progress(app, area.width);
+    if area.height > 1 {
+        let turn = turn(app, area.width >= TABS_WIDTH);
+        let style = Style::default().fg(turn.color);
+        let left = Line::from(vec![
+            Span::styled(format!("{} ", turn.icon), style),
+            Span::styled(turn.who, style.add_modifier(Modifier::BOLD)),
+            Span::styled(turn.what, Style::default().fg(t.text)),
+        ]);
+        let size = |spans: &[Span<'_>]| spans.iter().map(Span::width).sum::<usize>();
+        while !done.is_empty() && left.width() + 2 + size(&done) > usize::from(state.width) {
+            done.remove(0);
+        }
+        if let Some(target) = turn.target {
+            let rect = Rect { width: (left.width() as u16).min(state.width), ..state };
+            app.hit_map.borrow_mut().push(rect, target);
+        }
+        frame.render_widget(left, state);
+        frame.render_widget(Line::from(done).right_aligned(), state);
     }
 
-    let mut spans = Vec::new();
-    let mut x = area.x;
-    for (text, style, target) in shown {
-        push_header_span(&mut spans, &mut x, area, text, style, app, target);
+    let tab_row = row(u16::from(area.height > 1));
+    let tabs = tabs(app, tab_row, rail);
+    let mut tools = tools(app, tab_row);
+    if area.height == 1 && app.pending_send_count() > 0 {
+        let label = plural(app.pending_send_count(), "draft");
+        let style = Style::default().fg(t.you_fg);
+        tools.insert(tools.len() - 1, (label, style, Some(ClickTarget::SendAllPending)));
     }
-    let style = Style::default().fg(t.text);
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
+    while tools.len() > 1 && width(&tabs) + 3 + width(&tools) > tab_row.width {
+        tools.remove(0);
+    }
+    let size = width(&tools);
+    if width(&tabs) + 3 + size <= tab_row.width {
+        let right = Rect { x: tab_row.right() - size, width: size, ..tab_row };
+        draw_parts(frame, app, right, tools);
+    }
+
+    if area.height == 3 {
+        let rule = Rect { y: area.y + 2, height: 1, ..area };
+        let line = "─".repeat(area.width.into());
+        frame.render_widget(Span::styled(line, Style::default().fg(t.border_inactive)), rule);
+        let mut x = tab_row.x;
+        for (text, style, _) in &tabs {
+            let size = text.width() as u16;
+            if style.add_modifier.contains(Modifier::BOLD) {
+                let under = Rect::new(x, rule.y, size, 1).intersection(rule);
+                let line = Span::styled("━".repeat(under.width.into()), Style::default().fg(t.text));
+                frame.render_widget(line, under);
+            }
+            x += size + 3;
+        }
+        let divider = app.display.rail_width(frame_width).saturating_sub(1);
+        if rail && let Some(cell) = frame.buffer_mut().cell_mut((rule.x + divider, rule.y)) {
+            cell.set_symbol(if cell.symbol() == "━" { "┯" } else { "┬" });
+        }
+    }
+    draw_parts(frame, app, tab_row, tabs);
 }

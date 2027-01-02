@@ -185,7 +185,10 @@ impl App {
                 }
             }
             KeyCode::Char('A') => self.batch.included = Some(ids.into_iter().collect()),
-            KeyCode::Enter => {
+            KeyCode::Enter if self.preview_agent().is_some() => self.send_selected(true),
+            KeyCode::Enter if self.rex.is_some() => self.open_agent_picker(),
+            KeyCode::Enter => self.copy_review(),
+            KeyCode::Char('l' | 'h') | KeyCode::Right | KeyCode::Left => {
                 if let Some(id) = current {
                     if !self.batch.expanded.remove(&id) {
                         self.batch.expanded.insert(id);
@@ -228,17 +231,19 @@ impl App {
                     self.deliver(offer.ids, offer.submit, true);
                 }
             }
-            KeyCode::Char(c @ ('s' | 'S')) => {
-                let selected: Vec<_> = self.selected_drafts().map(|t| t.id.clone()).collect();
-                if selected.is_empty() {
-                    self.show_status("No threads selected.".into());
-                } else if self.preview_agent().is_none() {
-                    self.show_status("Choose an agent or use y to copy.".into());
-                } else {
-                    self.dispatch_thread_ids(selected, c == 'S');
-                }
-            }
+            KeyCode::Char(c @ ('s' | 'S')) => self.send_selected(c == 'S'),
             _ => {}
+        }
+    }
+
+    fn send_selected(&mut self, submit: bool) {
+        let selected: Vec<_> = self.selected_drafts().map(|t| t.id.clone()).collect();
+        if selected.is_empty() {
+            self.show_status("No threads selected.".into());
+        } else if self.preview_agent().is_none() {
+            self.show_status("Choose an agent or use y to copy.".into());
+        } else {
+            self.dispatch_thread_ids(selected, submit);
         }
     }
 
@@ -457,20 +462,22 @@ impl App {
         }
         self.overlay = Overlay::None;
         self.batch.picking = false;
+        let comments = render::plural(count, "comment");
         if queue {
             self.show_warning(format!(
                 "Queued {count} for {} when idle",
                 if submit { "submission" } else { "paste only" }
             ));
         } else if submitted {
-            self.show_status(format!("Sent & submitted {count} thread(s) to agent ({block})."));
+            self.show_status(format!("Sent {comments} to {}.", self.agent_name()));
         } else if submit {
             self.show_warning(format!(
-                "Pasted {count} thread(s), but could not confirm the prompt · Shift+S to submit"
+                "Pasted {comments}, but could not confirm the prompt · Shift+S to submit"
             ));
         } else {
             self.show_status(format!(
-                "Pasted {count} thread(s) to agent ({block}) · Shift+S to submit"
+                "Pasted {comments} to {} · Shift+S to submit",
+                self.agent_name()
             ));
         }
         if let Some(review) = self.review_block_id() {

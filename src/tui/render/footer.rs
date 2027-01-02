@@ -45,12 +45,7 @@ fn actions(
         }
         (Focus::FileRail, _, true) => match hits.active_rail_entry.as_ref() {
             Some(RailEntry::MutedHeader(_)) => {
-                out.push((key_for(Activate), if app.show_muted {
-                        "hide muted"
-                    } else {
-                        "show muted"
-                    },
-                ));
+                out.push((key_for(Activate), if app.show_muted { "hide" } else { "show" }));
                 out.push((key_for(SwitchPane), "code"));
             }
             Some(RailEntry::Folder { collapsed, .. }) => {
@@ -75,7 +70,7 @@ fn actions(
                     out.push((FILES, "file"));
                 }
             }
-            None => {
+            Some(RailEntry::Gap) | None => {
                 out.push((key_for(SwitchPane), "code"));
             }
         },
@@ -126,6 +121,27 @@ fn actions(
                 out.push((FILES, "file"));
             }
         }
+        _ if let Some(thread) = app.thread_under_cursor() => {
+            match thread.status {
+                ThreadStatus::Resolved => {
+                    out.push((key_for(Activate), "open or fold"));
+                    out.push((key_for(Reopen), "reopen"));
+                }
+                status if status.is_pending_send() => out.push((key_for(PreviewBatch), "send")),
+                status => {
+                    out.push((key_for(Resolve), "resolve"));
+                    if thread.suggestion.as_deref().is_some_and(|s| !s.is_empty()) {
+                        out.push((key_for(ApplySuggestion), "apply"));
+                    }
+                    if status.is_waiting_on_human() {
+                        out.push((key_for(Reopen), "reply"));
+                    }
+                }
+            }
+            out.push((key_for(NextThread), "next thread"));
+            out.push((key_for(Threads), "all threads"));
+            out.push((key_for(MarkReviewed), "reviewed"));
+        }
         (_, ViewMode::SymbolTree, _) => {
             let active_transient = app
                 .active_file()
@@ -161,30 +177,11 @@ fn actions(
                     out.push((key_for(ToggleRail), "files"));
                 }
                 Some(
-                    SymbolTreeRow::ThreadHeader { thread_id, .. }
-                    | SymbolTreeRow::ThreadBody { thread_id, .. }
-                    | SymbolTreeRow::ThreadSuggestion { thread_id, .. }
-                    | SymbolTreeRow::ThreadReply { thread_id, .. },
-                ) => {
-                    let thread = app
-                        .state
-                        .threads
-                        .iter()
-                        .find(|t| t.id.as_str() == thread_id.as_str());
-                    if thread.is_some_and(|t| t.status == ThreadStatus::Resolved) {
-                        out.extend([(key_for(Activate), "toggle"), (key_for(Reopen), "reopen"), (key_for(Threads), "drawer")]);
-                    } else {
-                        out.push((key_for(Resolve), "resolve"));
-                        if thread
-                            .and_then(|t| t.suggestion.as_deref())
-                            .is_some_and(|s| !s.is_empty())
-                        {
-                            out.push((key_for(ApplySuggestion), "apply"));
-                        }
-                        out.push((key_for(Reopen), "follow-up"));
-                        out.push((key_for(Threads), "drawer"));
-                    }
-                }
+                    SymbolTreeRow::ThreadHeader { .. }
+                    | SymbolTreeRow::ThreadBody { .. }
+                    | SymbolTreeRow::ThreadSuggestion { .. }
+                    | SymbolTreeRow::ThreadReply { .. },
+                ) => {}
                 None => {
                     if can_fold {
                         out.push((key_for(FoldFile), "fold file"));
@@ -227,6 +224,9 @@ fn actions(
             } else {
                 out.push((key_for(ScopeMenu), "scope"));
             }
+            if app.state.threads.iter().any(|tr| tr.status.is_waiting_on_human()) {
+                out.push((key_for(NextThread), "next reply"));
+            }
             if multi_hunks {
                 out.push((HUNKS, "hunk"));
             }
@@ -254,9 +254,9 @@ fn hints(
     let key_style = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
     let label_style = Style::default().fg(t.text_dim);
     let mut line = Line::default();
-    let mut room = width.saturating_sub(if help { 8 } else { 0 });
+    let mut room = width.saturating_sub(if help { 9 } else { 0 });
     for (key, label) in choices {
-        let gap = if line.spans.is_empty() { "" } else { "  " };
+        let gap = if line.spans.is_empty() { "" } else { "   " };
         let len = gap.len() + key.width() + 1 + label.width();
         if len <= room {
             line.push_span(Span::styled(format!("{gap}{key}"), key_style));
@@ -266,18 +266,18 @@ fn hints(
     }
     if help {
         line.push_span(Span::styled(
-            if line.spans.is_empty() { "?" } else { "  ?" },
+            if line.spans.is_empty() { "?" } else { "   ?" },
             key_style,
         ));
-        line.push_span(Span::styled(" help", label_style));
+        line.push_span(Span::styled(" more", label_style));
     }
     line
 }
 
 pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let t = &app.theme;
-    frame.render_widget(Block::default().style(modal_block_style(t)), area);
-    let row = area.inner(ratatui::layout::Margin::new(1, 0));
+    let pad = if area.width >= 50 { 2 } else { 1 };
+    let row = area.inner(ratatui::layout::Margin::new(pad, 0));
     let width = usize::from(row.width);
     let muted = Style::default().fg(t.text_dim);
 
@@ -306,41 +306,32 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
+    if app.overlay == Overlay::Finish {
+        let keys = [("Enter", "close review"), ("y", "copy summary"), ("Esc", "keep looking")];
+        frame.render_widget(hints(t, keys, width, false), row);
+        return;
+    }
     if let Some(comp) = &app.composer {
-        let (status, keys): (&str, &[Hint]) = match &comp.mode {
-            ComposerMode::ReopenThread { .. } => (
-                "Follow-up",
-                &[("Esc", "cancel"), ("Shift+Enter", "newline")],
-            ),
-            _ if comp.is_suggestion() => (
-                "Suggestion",
-                &[("Tab", "intent"), ("Esc", "cancel"), ("↑/↓", "field")],
-            ),
-            _ => (
-                if comp.editing.is_some() {
-                    "Edit draft"
-                } else if comp.intent() == Some(ThreadIntent::Question) {
-                    "Question"
-                } else {
-                    "Comment"
-                },
-                &[
-                    ("Tab", "intent"),
-                    ("Esc", "cancel"),
-                    ("Shift+Enter", "newline"),
-                ],
-            ),
-        };
-        let (status, style) = if comp.needs_text && comp.body.trim().is_empty() {
-            ("Write something first", Style::default().fg(t.changed_fg))
+        let mut keys: Vec<Hint> = vec![("Enter", "save draft")];
+        if app.store.is_some() {
+            keys.push(("Ctrl+Enter", "send now"));
+        }
+        if comp.intent().is_some() {
+            keys.push(("Tab", "change type"));
+        }
+        keys.push(("Esc", "cancel"));
+        if comp.is_suggestion() {
+            keys.push(("↑/↓", "field"));
+        }
+        keys.push(("Shift+Enter", "new line"));
+        if comp.needs_text && comp.body.trim().is_empty() {
+            let warning = "!  Write something first";
+            frame.render_widget(Line::styled(warning, Style::default().fg(t.changed_fg)), row);
+            let room = width.saturating_sub(warning.width() + 3);
+            frame.render_widget(hints(t, keys, room, false).right_aligned(), row);
         } else {
-            (status, muted)
-        };
-        frame.render_widget(Line::styled(status, style), row);
-        frame.render_widget(
-            hints(t, keys.iter().copied(), width - status.width() - 2, false).right_aligned(),
-            row,
-        );
+            frame.render_widget(hints(t, keys, width, false), row);
+        }
         return;
     }
 
@@ -406,21 +397,16 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    let message = app.status_message.as_deref();
-    let (marker, color) = match message.map(|_| app.status_severity) {
-        Some(StatusSeverity::Error) => ("✕ ", t.deleted_fg),
-        Some(StatusSeverity::Warning) => ("! ", t.changed_fg),
-        _ => ("", t.text_dim),
-    };
-    let status = message.unwrap_or_else(|| app.active_file().map_or("", |f| &f.path));
-    let budget = if message.is_none() {
-        width / 3
-    } else {
-        width - 9
-    };
-    let status = truncate_ellipsis(status, budget.saturating_sub(marker.width()));
-    let left = Line::styled(format!("{marker}{status}"), Style::default().fg(color));
-    let room = width.saturating_sub(left.width() + 3);
+    let left = app.status_message.as_deref().map(|message| {
+        let (marker, color) = match app.status_severity {
+            StatusSeverity::Error => ("✕  ", t.deleted_fg),
+            StatusSeverity::Warning => ("!  ", t.changed_fg),
+            StatusSeverity::Info => ("", t.text_dim),
+        };
+        let message = truncate_ellipsis(message, width.saturating_sub(9 + marker.width()));
+        Line::styled(format!("{marker}{message}"), Style::default().fg(color))
+    });
+    let room = width.saturating_sub(left.as_ref().map_or(0, |line| line.width() + 3));
     let image_meta = app.active_binary_image_meta();
     let is_image_view = image_meta.is_some();
     let hits = app.hit_map.borrow();
@@ -428,8 +414,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         None
     } else if app.display.wrap_offset > 0 || hits.wrap_extra > 0 {
         Some(("H/L", "scroll line"))
-    } else if app.wraps_code() {
-        Some((key_for(ToggleWrap), "unwrap"))
     } else if app.code_offset > 0 {
         Some(("H/L", "pan (0 reset)"))
     } else if hits.max_code_offset > 0 {
@@ -437,13 +421,17 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         None
     };
+    let unwrap = (pan.is_none() && !is_image_view && app.wraps_code())
+        .then_some((key_for(ToggleWrap), "unwrap"));
     let next_note = (app.guidance.visible && hits.active_note.is_none())
         .then_some((key_for(NextNote), if room >= 20 { "next note" } else { "next" }));
     let threads = app
         .inline_threads
         .hidden
         .then_some((key_for(ToggleThreads), if room >= 22 { "show threads" } else { "show" }));
-    let preview = (app.pending_send_count() > 0).then_some((key_for(PreviewBatch), "preview"));
+    let actions = actions(app, &hits, area, image_meta.as_ref());
+    let send = (key_for(PreviewBatch), "send");
+    let send = (app.pending_send_count() > 0 && !actions.contains(&send)).then_some(send);
     let matches = app.active_match_idx.map(|_| ("{ / }", "match"));
     let choices = next_note
         .into_iter()
@@ -451,9 +439,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .chain(app.inline_threads.hidden.then_some((key_for(Threads), "drawer")))
         .chain(matches)
         .chain(pan)
-        .chain(preview)
-        .chain(actions(app, &hits, area, image_meta.as_ref()))
-        .take(4);
-    frame.render_widget(left, row);
-    frame.render_widget(hints(t, choices, room, true).right_aligned(), row);
+        .chain(send)
+        .chain(actions)
+        .chain(unwrap)
+        .take(5);
+    let hints = hints(t, choices, room, true);
+    if let Some(left) = left {
+        frame.render_widget(left, row);
+        frame.render_widget(hints.right_aligned(), row);
+    } else {
+        frame.render_widget(hints, row);
+    }
 }

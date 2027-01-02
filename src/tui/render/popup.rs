@@ -7,6 +7,9 @@ pub(crate) struct Popup {
     bounds: Rect,
     block: Block<'static>,
     centered: bool,
+    /// The title has its own row and a rule below it. A short screen puts it on the border.
+    roomy: bool,
+    note: String,
 }
 
 impl Popup {
@@ -17,13 +20,23 @@ impl Popup {
             .min(max_width);
         let height = area.height.saturating_sub(2).min(32);
         let x = if width >= 64 { 2 } else { 1 };
-        let y = u16::from(area.height >= 18);
+        let roomy = area.height >= 18;
         Self {
             area,
             bounds: Rect::new(area.x + (area.width - width) / 2, area.y, width, height),
-            block: Block::bordered().padding(Padding::new(x, x, y, y)),
+            block: Block::bordered()
+                .border_type(BorderType::Rounded)
+                .padding(Padding::new(x, x, if roomy { 2 } else { 0 }, 0)),
             centered: true,
+            roomy,
+            note: String::new(),
         }
+    }
+
+    /// Text at the right end of the title row.
+    pub(crate) fn note(mut self, note: String) -> Self {
+        self.note = note;
+        self
     }
 
     /// Uses the whole screen height when the content needs it.
@@ -85,20 +98,28 @@ impl Popup {
         let budget = usize::from(modal.width.saturating_sub(4));
         let title = truncate_ellipsis(title, budget);
         let hint = truncate_ellipsis(hint, budget);
-        let block = self
-            .block
-            .title(Line::styled(
-                format!(" {title} "),
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            ))
-            .title_bottom(Line::styled(
-                format!(" {hint} "),
-                Style::default().fg(t.text_dim),
-            ))
-            .border_style(Style::default().fg(t.border_active))
-            .style(modal_block_style(t));
-        backdrop(frame, self.area, modal);
+        let dim = Style::default().fg(t.text_dim);
+        let rule = Style::default().fg(t.border_inactive);
+        let bold = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
+        let mut block = self.block.border_style(rule).style(modal_block_style(t));
+        if !hint.is_empty() {
+            block = block.title_bottom(Line::styled(format!(" {hint} "), dim));
+        }
+        if !self.roomy {
+            block = block.title(Line::styled(format!(" {title} "), bold));
+            if !self.note.is_empty() {
+                block = block.title(Line::styled(format!(" {} ", self.note), dim).right_aligned());
+            }
+        }
+        backdrop(frame, self.area, modal, t);
         frame.render_widget(block, modal);
+        if self.roomy {
+            let row = Rect { y: modal.y + 1, height: 1, ..inner };
+            let width = usize::from(row.width);
+            let note = vec![(self.note, dim)];
+            frame.render_widget(spread(vec![Span::styled(title, bold)], note, width), row);
+            frame.render_widget(Line::styled("─".repeat(width), rule), Rect { y: row.y + 1, ..row });
+        }
         (modal, inner)
     }
 
@@ -118,11 +139,23 @@ impl Popup {
     }
 }
 
-pub(crate) fn backdrop(frame: &mut Frame<'_>, area: Rect, modal: Rect) {
-    frame
-        .buffer_mut()
-        .set_style(area, Style::default().add_modifier(Modifier::DIM));
-    frame.render_widget(Clear, modal);
+/// Takes color and icons out of what is behind a popup, so only the popup stands out.
+pub(crate) fn backdrop(frame: &mut Frame<'_>, area: Rect, modal: Rect, t: &Theme) {
+    for cell in &mut frame.buffer_mut().content {
+        // Kitty finds an image's rows by these cells' colors.
+        if cell.symbol().starts_with('\u{10EEEE}') {
+            continue;
+        }
+        if matches!(cell.symbol(), cards::YOU | cards::AGENT) {
+            cell.set_symbol(" ");
+        }
+        let line = cell.symbol().starts_with(['─', '━', '│', '┬', '┯', '▎']);
+        cell.set_style(Style::reset().fg(if line { t.border_inactive } else { t.text_dim }));
+        if t.uses_no_color() {
+            cell.set_style(Style::default().add_modifier(Modifier::DIM));
+        }
+    }
+    frame.render_widget(Clear, modal.intersection(area));
 }
 
 pub(crate) fn tail(text: &str, width: usize) -> &str {

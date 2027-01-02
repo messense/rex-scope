@@ -137,7 +137,7 @@ impl Report {
                             thread.status.label().replace('_', " "),
                             thread.anchor.location()
                         ),
-                        theme.thread_fg,
+                        theme.you_fg,
                     );
                     add(&thread.body, theme.text);
                     if let Some(reply) = thread

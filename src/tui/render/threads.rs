@@ -3,7 +3,8 @@ use super::*;
 fn summary(thread: &ReviewThread, theme: &Theme, width: usize, selected: bool) -> Line<'static> {
     let style = list_selection_style(theme, selected, true);
     let color = |s| if selected { style } else { s };
-    let status = thread.status.label().replace('_', " ");
+    let (status, status_style) = cards::status_label(theme, thread)
+        .unwrap_or_else(|| ("replied".into(), Style::default().fg(theme.accent)));
     let location = thread.anchor.location();
     let id = format!(
         "{} {:<4}",
@@ -20,7 +21,7 @@ fn summary(thread: &ReviewThread, theme: &Theme, width: usize, selected: bool) -
     if remaining >= 23 {
         spans.push(Span::styled(
             kind.clone(),
-            color(intent_style(theme, thread.intent)),
+            color(Style::default().fg(theme.text_dim)),
         ));
         remaining -= kind.width();
     }
@@ -43,48 +44,51 @@ fn summary(thread: &ReviewThread, theme: &Theme, width: usize, selected: bool) -
     )));
     spans.push(Span::styled(
         format!("{status:>status_width$}"),
-        color(thread_status_style(theme, thread.status)),
+        color(status_style),
     ));
     Line::from(spans).style(style)
 }
 
 fn conversation(
     thread: &ReviewThread,
+    agent: &str,
     t: &Theme,
     width: usize,
     spacious: bool,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let mut message = |author: &str, body: &str, color: Color| {
+    let mut message = |icon: &str, author: &str, body: &str, color: Color| {
         if spacious && !lines.is_empty() {
             lines.push(Line::default());
         }
-        let indent = if width >= 54 { 12 } else { author.width() + 2 };
+        let author = format!("{icon} {author}");
+        let indent = if width >= 54 { agent.width().max(6) + 5 } else { author.width() + 2 };
         let available = width.saturating_sub(indent);
         for (i, text) in wrap_display_text(body, available, available)
             .into_iter()
             .enumerate()
         {
-            let label = if i == 0 { author } else { "" };
+            let label = if i == 0 { author.as_str() } else { "" };
+            let label = format!("{label}{}", " ".repeat(indent - label.width()));
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{label:<indent$}"),
+                    label,
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(text, Style::default().fg(t.text)),
             ]));
         }
     };
-    message("You", &thread.body, t.text_dim);
+    message(cards::YOU, "You", &thread.body, t.you_fg);
     if let Some(change) = &thread.suggestion {
-        message("Suggestion", change, t.added_fg);
+        message("  ", "Change", change, t.added_fg);
     }
     for reply in &thread.replies {
-        let (who, color) = match reply.author {
-            ReplyAuthor::Human => ("You", t.text_dim),
-            ReplyAuthor::Agent => ("Agent", t.accent),
+        let (icon, who, color) = match reply.author {
+            ReplyAuthor::Human => (cards::YOU, "You", t.you_fg),
+            ReplyAuthor::Agent => (cards::AGENT, agent, t.accent),
         };
-        message(&format!("{who} R{}", reply.round), &reply.body, color);
+        message(icon, who, &reply.body, color);
     }
     lines
 }
@@ -93,95 +97,58 @@ fn banner(app: &App) -> Option<String> {
     let count = app.pending_send_count();
     if count > 0 {
         let plural = if count == 1 { "" } else { "s" };
-        Some(format!(" [Preview {count} draft{plural} (p)] "))
+        Some(format!(" p  Send {count} draft{plural} "))
     } else {
         let n = app.pending_paste_submit.as_ref()?.thread_ids.len();
         let plural = if n == 1 { "" } else { "s" };
-        Some(format!(" [Submit {n} Pasted Comment{plural} Now (S)] "))
+        Some(format!(" S  Submit {n} pasted comment{plural} "))
     }
 }
 
-fn actions(t: &Theme, thread: &ReviewThread, width: usize) -> Line<'static> {
-    let mut spans = Vec::new();
-    let mut room = width.saturating_sub(2 + " Esc close ".len());
-    let mut action = |key: &'static str, label: &'static str| {
-        let size = key.len() + label.len() + 3;
-        if size <= room {
-            spans.push(Span::styled(
-                format!(" {key} "),
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                format!("{label} "),
-                Style::default().fg(t.text_dim),
-            ));
-            room -= size;
-        }
-    };
-    action("Enter", "jump");
+fn actions(thread: &ReviewThread, width: usize) -> String {
+    let mut keys = vec!["Enter jump"];
     if thread.status == ThreadStatus::Draft {
-        action("e", "edit");
-        action("D", "delete");
+        keys.extend(["e edit", "D delete"]);
     }
     if thread.status != ThreadStatus::Resolved {
-        action("a", "resolve");
+        keys.extend(["a resolve", "R reply"]);
+    } else {
+        keys.push("R reopen");
     }
-    action("R", "reopen");
     if thread.status.is_pending_send() {
-        action("p", "preview");
-        action("y", "copy");
+        keys.extend(["p send", "y copy"]);
     }
-    spans.push(Span::styled(
-        " Esc ",
-        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::styled("close ", Style::default().fg(t.text_dim)));
-    Line::from(spans)
+    let close = "Esc close";
+    let mut room = width.saturating_sub(close.len());
+    keys.retain(|key| {
+        let fits = key.len() + 3 <= room;
+        room -= if fits { key.len() + 3 } else { 0 };
+        fits
+    });
+    keys.push(close);
+    keys.join("   ")
 }
 
 pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, selected: usize, scroll: usize) {
     let t = &app.theme;
     let threads = &app.state.threads;
     let selected = selected.min(threads.len().saturating_sub(1));
-    let mut modal = centered_rect(area, 90, area.height.saturating_sub(2).min(30));
-    if modal.width > 96 {
-        modal.x += (modal.width - 96) / 2;
-        modal.width = 96;
-    }
-    let roomy = area.height >= 20;
-    let pad = u16::from(roomy);
-    let side = if modal.width >= 64 { 2 } else { 1 };
-    let block = Block::bordered()
-        .title(Line::styled(
-            format!(" Threads ({}) ", threads.len()),
-            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(t.border_active))
-        .padding(Padding::new(side, side, pad, pad))
-        .style(modal_block_style(t));
-    let capacity = block.inner(modal);
+    let popup = popup::Popup::new(area, 96);
+    let capacity = popup.capacity();
+    let roomy = area.height >= 18;
     let width = usize::from(capacity.width);
     let thread = threads.get(selected);
     let banner = banner(app);
-    let details = thread.map_or_else(Vec::new, |tr| conversation(tr, t, width, roomy));
+    let details = thread.map_or_else(Vec::new, |tr| conversation(tr, &app.agent_name(), t, width, roomy));
     let banner_h = usize::from(banner.is_some());
     let available = usize::from(capacity.height) - banner_h;
     let list_h = threads.len().min((available / 2).clamp(1, 9));
     let gap = usize::from(roomy);
-    let overhead = list_h + 1 + 2 * gap;
+    let overhead = list_h + 1 + 3 * gap;
     let detail_h = details.len().min(available.saturating_sub(overhead));
-    let content_h = if thread.is_some() {
-        banner_h + overhead + detail_h
-    } else {
-        2
-    };
-    modal.height = content_h as u16 + 2 + pad * 2;
-    modal.y = area.y + (area.height - modal.height) / 2;
-    let inner = block.inner(modal);
-    app.hit_map.borrow_mut().overlay_modal_area = Some(modal);
-    popup::backdrop(frame, area, modal);
+    let title = format!("Threads ({})", threads.len());
     let Some(thread) = thread else {
-        frame.render_widget(block.title_bottom(" Esc close "), modal);
+        let inner = popup.draw(frame, app, &title, "Esc close", 2);
         frame.render_widget(
             Paragraph::new("No threads yet.\nc comment   Q question   x explain")
                 .style(Style::default().fg(t.text_dim)),
@@ -189,18 +156,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, selected: usize
         );
         return;
     };
-
-    let hint = if threads.len() > list_h {
-        format!(" j/k  {} of {} ", selected + 1, threads.len())
-    } else {
-        " j/k select ".to_owned()
-    };
-    frame.render_widget(
-        block
-            .title(Line::styled(hint, Style::default().fg(t.text_dim)).right_aligned())
-            .title_bottom(actions(t, thread, modal.width as usize)),
-        modal,
-    );
+    let hint = actions(thread, width);
+    let rows = banner_h + overhead + detail_h;
+    let place = format!("{} of {}", selected + 1, threads.len());
+    let inner = popup.note(place).draw(frame, app, &title, &hint, rows);
 
     let mut y = inner.y;
     if let Some(label) = banner {
@@ -208,7 +167,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, selected: usize
         app.hit_map
             .borrow_mut()
             .push(row, ClickTarget::SendAllPending);
-        frame.render_widget(Span::styled(label, chip_thread_style(t)), row);
+        frame.render_widget(Span::styled(label, button_style(t, t.you_fg)), row);
         y += 1;
     }
     let start = compute_scroll(selected, threads.len(), list_h);
@@ -233,9 +192,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, selected: usize
     };
     let drift = thread
         .drift
-        .map_or_else(String::new, |d| format!(" · {}", d.label()));
+        .map_or_else(String::new, |d| format!("  {}", d.label()));
     let title = format!(
-        " {} Details · {} · {}{}",
+        " {}  {}  {}{}",
         thread.id,
         thread.intent.label(),
         thread.anchor.location(),

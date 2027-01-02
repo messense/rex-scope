@@ -145,6 +145,12 @@ impl App {
     }
 
     pub(super) fn after_mark(&mut self, mark: bool) {
+        let (reviewed, total, _) = self.review_progress();
+        if mark && reviewed == total {
+            self.overlay = Overlay::Finish;
+            self.clamp_rail_index();
+            return;
+        }
         if mark
             && (self.nav.advance
                 || (self.nav.hide_reviewed
@@ -152,9 +158,7 @@ impl App {
         {
             self.next_unreviewed(true);
         }
-        self.rail_index = self
-            .rail_index
-            .min(self.rail_entries().len().saturating_sub(1));
+        self.clamp_rail_index();
     }
 
     pub(super) fn next_unreviewed(&mut self, forward: bool) {
@@ -201,7 +205,12 @@ impl App {
             .map(|i| items[i])
             .find(|(_, _, reviewed)| !*reviewed);
         let Some((idx, sym, _)) = target else {
-            self.show_status("No unreviewed items in this selection.".into());
+            let (reviewed, total, _) = self.review_progress();
+            if total > 0 && reviewed == total {
+                self.overlay = Overlay::Finish;
+            } else {
+                self.show_status("No unreviewed items in this selection.".into());
+            }
             return;
         };
         self.push_jump_origin();
