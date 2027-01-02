@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.0
+
+- Review GitHub pull requests without touching your working tree: run `rex-scope pr` to open the grouped PR picker (`This branch`, `Review requested`, `Mine`), `rex-scope pr <number|#number|url>` to fetch into `refs/rex-scope/pull/<n>/{head,base}` and open directly in `pull-request` scope, or `rex-scope pr list [--json]`.
+- Add actionable GitHub PR controls behind inline confirmations: approve, comment or request changes, merge, rerun failed checks, tail ANSI-stripped CI job logs inline, and publish promoted `HostDraft` threads (`G` then `Ctrl+G`) with idempotent sync, ETag/304 caching, and rate-limit/idle poll backoff.
+- Add multi-round PR re-review (`gR`) with fast-forward/force-push/rebase detection, substantive line counts, invalidated reviewed marks, and 6-tier context-guarded anchor relocation.
+- Add interactive Markdown plan review (`rex-scope plan FILE.md`) with numbered block annotations, round-2+ diffs, inline Mermaid rendering, and structured verdicts, plus agent hunk-to-commit proposals (`rex-scope agent propose`) with non-destructive Git index staging on the Finish screen.
+- Add in-process Tree-sitter go-to-definition (`gd`), hover docs, and reference lookup (`K`) in `src/nav.rs` for unchecked-out PR refs, historical commits, old-side diff lines, non-LSP languages, and LSP fallback.
+- Improve signal-over-noise review ergonomics: `M` (declaration changed) vs `·` (body-only) symbol markers, skimming folds (`gs` / `gS`), intra-hunk Brief step lens (`gl`), budgeted syntax-aware `~` (reformatted) and `»` (moved) diff markers, AST import hiding, leading comment attachment to symbols, `top-level` labeling, and collapsed multi-line signatures.
+- Add deterministic Brief `Not covered` accounting and strictly non-linter review guardrails (test erosion, lint/type suppressions, CI weakening, destructive SQL migrations, and manifest dependency changes) across the expanded Brief, Finish screen, and `review outline --json`.
+- Add `NoteEvidence` (`ran` / `traced` / `suspected`) badges on Agent Notes, `gp` to promote a note into a Fix thread, `rex-scope doctor [--json]` diagnostics, a thin delegating `SKILL.md` (`rex-scope skill show|status`), and the native Rex 1.1+ Review Inbox block (`lua/rex_scope_inbox.lua`).
+- Add Rex 1.1 external block plugin host, sibling-pane `$EDITOR` across Rex/Herdr/tmux, local macOS Rex theme fast-path, Kitty crop-only pan/zoom with synchronized updates, inline Mermaid diagrams, and optional `config.toml` keybinding/layout customization (`rex-scope config path|keys|check`).
+- Reorganize CLI commands into human top-level commands (`view`, `pr`, `plan`, `review`, `status`, `agent`, `config`, `doctor`, `install`, `uninstall`, `skill`), agent workflow subcommands under `rex-scope agent` (`list`, `reply`, `brief`, `note`, `propose`, ...), and Rex plugin/host plumbing under hidden `rex-scope internal` (`action`, `pick`, `repos`, `rex-block`, `inbox`). Run `rex-scope install` again to update installed Rex Lua plugins and the thin `SKILL.md`.
+- Polish TUI layout and keyboard symmetry: dynamic `Symbols` preview height, symbol-scoped preview headers, rail `+added −deleted` column gap, clean generic `impl` signatures, persistent `step lens` / `skim` header pills, and symmetric `Tab` / `Shift+Tab` (moving scope cycling to `gv` / `gV`).
+
 ## 1.2.0
 
 - Redesign the TUI with fewer backgrounds and more space. Threads show who speaks with 🧑 and 🤖, a name, and a colored bar. Rules and blank rows separate the brief, hunks, and files, and only code changes, threads, and popups keep a fill.
