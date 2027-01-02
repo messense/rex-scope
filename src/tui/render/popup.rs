@@ -1,11 +1,12 @@
+use super::super::input;
 use super::*;
-use unicode_width::UnicodeWidthChar;
 
 // Measure at the final text width, then fit the frame to the rows actually used.
 pub(crate) struct Popup {
     area: Rect,
     bounds: Rect,
     block: Block<'static>,
+    centered: bool,
 }
 
 impl Popup {
@@ -21,6 +22,7 @@ impl Popup {
             area,
             bounds: Rect::new(area.x + (area.width - width) / 2, area.y, width, height),
             block: Block::bordered().padding(Padding::new(x, x, y, y)),
+            centered: true,
         }
     }
 
@@ -28,8 +30,12 @@ impl Popup {
     pub(crate) fn picker(area: Rect, max_width: u16) -> Self {
         let mut popup = Self::new(area, max_width);
         let top = area.height / 6;
-        popup.bounds.y += top;
-        popup.bounds.height = popup.bounds.height.min(area.height - top - 1);
+        popup.centered = false;
+        popup.bounds.y = area.y.saturating_add(top);
+        popup.bounds.height = popup
+            .bounds
+            .height
+            .min(area.height.saturating_sub(top).saturating_sub(1));
         popup
     }
 
@@ -37,22 +43,26 @@ impl Popup {
         self.block.inner(self.bounds)
     }
 
-    pub(crate) fn draw(
+    pub(crate) fn draw_themed(
         self,
         frame: &mut Frame<'_>,
-        app: &App,
+        t: &Theme,
         title: &str,
         hint: &str,
         rows: usize,
-    ) -> Rect {
-        let t = &app.theme;
+    ) -> (Rect, Rect) {
         let mut modal = self.bounds;
         let capacity = self.capacity();
-        modal.height -= capacity
-            .height
-            .saturating_sub(rows.max(1).min(capacity.height as usize) as u16);
-        if modal.y == self.area.y {
-            modal.y += (self.area.height - modal.height) / 2;
+        modal.height = modal.height.saturating_sub(
+            capacity
+                .height
+                .saturating_sub(rows.max(1).min(capacity.height as usize) as u16),
+        );
+        if self.centered {
+            modal.y = self
+                .area
+                .y
+                .saturating_add(self.area.height.saturating_sub(modal.height) / 2);
         }
         let inner = self.block.inner(modal);
         let budget = usize::from(modal.width.saturating_sub(4));
@@ -72,6 +82,18 @@ impl Popup {
             .style(modal_block_style(t));
         backdrop(frame, self.area, modal);
         frame.render_widget(block, modal);
+        (modal, inner)
+    }
+
+    pub(crate) fn draw(
+        self,
+        frame: &mut Frame<'_>,
+        app: &App,
+        title: &str,
+        hint: &str,
+        rows: usize,
+    ) -> Rect {
+        let (modal, inner) = self.draw_themed(frame, &app.theme, title, hint, rows);
         let mut map = app.hit_map.borrow_mut();
         map.overlay_modal_area = Some(modal);
         map.popup_height = inner.height as usize;
@@ -87,38 +109,53 @@ pub(crate) fn backdrop(frame: &mut Frame<'_>, area: Rect, modal: Rect) {
 }
 
 pub(crate) fn tail(text: &str, width: usize) -> &str {
-    let mut used = 0;
-    for (i, ch) in text.char_indices().rev() {
-        used += ch.width().unwrap_or(0);
-        if used > width {
-            return &text[i + ch.len_utf8()..];
-        }
-    }
-    text
+    input::tail_graphemes(text, width).0
 }
 
-pub(crate) fn query(t: &Theme, input: &str, placeholder: &str, width: u16) -> Line<'static> {
+pub(crate) fn render_query(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    t: &Theme,
+    query: &str,
+    placeholder: &str,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
-    let available = usize::from(width.saturating_sub(3));
-    let mut line = Line::from(Span::styled("› ", accent));
-    if input.is_empty() {
-        line.push_span(Span::styled("▏", accent));
+    let prefix = "› ";
+    let prefix_w = prefix.width();
+    let available = usize::from(area.width).saturating_sub(prefix_w + 1);
+    let mut line = Line::from(Span::styled(prefix, accent));
+    let cursor_offset = if query.is_empty() {
         line.push_span(Span::styled(
             truncate_ellipsis(placeholder, available),
             Style::default().fg(t.text_muted),
         ));
+        0
     } else {
-        line.push_span(Span::raw(tail(input, available).to_owned()));
-        line.push_span(Span::styled("▏", accent));
-    }
-    line
+        let (shown, shown_w) = input::tail_graphemes(query, available);
+        line.push_span(Span::styled(shown.to_owned(), Style::default().fg(t.text)));
+        shown_w
+    };
+    frame.render_widget(line, Rect { height: 1, ..area });
+    input::set_hardware_cursor(
+        frame,
+        area,
+        area.x.saturating_add(prefix_w as u16 + cursor_offset),
+        area.y,
+    );
 }
 
-pub(super) fn item(line: Line<'static>, t: &Theme, selected: bool) -> ListItem<'static> {
+pub(crate) fn item(line: Line<'static>, t: &Theme, selected: bool) -> ListItem<'static> {
     let mut line = line;
     if selected {
         for span in &mut line.spans {
-            span.style = span.style.fg(t.selected_fg);
+            span.style = if t.uses_no_color() {
+                span.style.add_modifier(Modifier::REVERSED)
+            } else {
+                span.style.fg(t.selected_fg)
+            };
         }
     }
     ListItem::new(line).style(list_selection_style(t, selected, true))

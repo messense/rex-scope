@@ -121,21 +121,29 @@ impl Picker {
             2 + choices.len().max(1),
         );
         let current = app.repo.root.to_string_lossy();
-        let mut lines = vec![
-            popup::query(
-                t,
-                &self.query,
-                "Filter worktrees and submodules",
-                inner.width,
+        let query_row = Rect {
+            height: inner.height.min(1),
+            ..inner
+        };
+        popup::render_query(
+            frame,
+            query_row,
+            t,
+            &self.query,
+            "Filter worktrees and submodules",
+        );
+        let rest = Rect {
+            y: inner.y.saturating_add(1),
+            height: inner.height.saturating_sub(1),
+            ..inner
+        };
+        let mut lines = vec![Line::styled(
+            format!(
+                "Current · {}",
+                popup::tail(&current, inner.width.saturating_sub(10) as usize)
             ),
-            Line::styled(
-                format!(
-                    "Current · {}",
-                    popup::tail(&current, inner.width.saturating_sub(10) as usize)
-                ),
-                Style::default().fg(t.text_dim),
-            ),
-        ];
+            Style::default().fg(t.text_dim),
+        )];
         if choices.is_empty() {
             lines.push(Line::raw(" No matches"));
         }
@@ -150,7 +158,7 @@ impl Picker {
             .take(inner.height.saturating_sub(2) as usize)
         {
             app.hit_map.borrow_mut().push(
-                Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+                Rect::new(rest.x, rest.y + lines.len() as u16, rest.width, 1),
                 ClickTarget::OverlayItem(i),
             );
             let path = d.root.to_string_lossy();
@@ -165,7 +173,7 @@ impl Picker {
                 render::list_selection_style(t, i == self.selected, true),
             ));
         }
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(Paragraph::new(lines), rest);
     }
 }
 
@@ -211,11 +219,12 @@ impl App {
                 picker.query.pop();
                 picker.selected = 0;
             }
-            KeyCode::Char(c) => {
-                picker.query.push(c);
-                picker.selected = 0;
+            _ => {
+                if let Some(c) = input::accepts_text_char(key) {
+                    picker.query.push(c);
+                    picker.selected = 0;
+                }
             }
-            _ => {}
         }
     }
 

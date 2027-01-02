@@ -1,5 +1,6 @@
 mod batch;
 pub mod actions;
+mod input;
 mod pr;
 pub mod render;
 mod display;
@@ -43,7 +44,7 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
@@ -58,7 +59,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
@@ -605,6 +607,14 @@ impl UiHitMap {
         self.regions.clear();
     }
 
+    pub fn clear_for_modal(&mut self) {
+        self.regions.clear();
+        self.code_rows.clear();
+        self.rail_area = None;
+        self.main_area = None;
+        self.brief_area = None;
+    }
+
     pub fn push(&mut self, rect: Rect, target: ClickTarget) {
         if rect.width > 0 && rect.height > 0 {
             self.regions.push((rect, target));
@@ -998,11 +1008,30 @@ impl App {
         }
     }
 
+    pub fn has_active_text_input(&self) -> bool {
+        self.composer.is_some()
+            || self.nav.draft.is_some()
+            || self.goto_line.is_some()
+            || self.checkout.is_some()
+            || self.repo_search.is_some()
+            || matches!(
+                self.overlay,
+                Overlay::QuickSearch(_)
+                    | Overlay::BranchPicker { .. }
+                    | Overlay::CommitPicker { .. }
+                    | Overlay::Preview { edit: Some(_), .. }
+            )
+            || (matches!(self.overlay, Overlay::PullRequest) && self.pr.has_lookup())
+    }
+
+    pub fn has_blocking_modal(&self) -> bool {
+        self.overlay != Overlay::None || self.checkout.is_some() || self.repo_search.is_some()
+    }
+
     pub fn review_block_id(&self) -> Option<&str> {
         self.rex
             .as_ref()
             .and_then(|r| r.current_block.as_deref())
-            .or(self.state.rex.review_block_id.as_deref())
             .filter(|s| !s.trim().is_empty())
     }
 
@@ -1036,6 +1065,10 @@ impl App {
     }
 
     pub fn refresh_theme(&mut self, probe_pty: bool) {
+        if theme::no_color_requested() {
+            self.theme = Theme::no_color();
+            return;
+        }
         let light_hint = theme::detect_colorfgbg_light();
 
         if probe_pty && let Some(mut pal) = theme::probe_pty_palette(Duration::from_millis(60)) {
@@ -1061,8 +1094,10 @@ impl App {
             return;
         }
 
-        if self.theme.source == theme::ThemeSource::AnsiFallback {
-            self.theme = Theme::ansi_fallback();
+        if self.theme.source == theme::ThemeSource::AnsiFallback
+            || self.theme.source == theme::ThemeSource::NoColor
+        {
+            self.theme = Theme::ansi_fallback_with_light(light_hint.unwrap_or(false));
         }
     }
 
@@ -2393,37 +2428,43 @@ impl App {
         argv
     }
 
-    fn handle_paste(&mut self, mut text: String) {
-        text = text.replace("\r\n", "\n").replace('\r', "\n");
-        text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    fn handle_paste(&mut self, text: String) {
         if let Some(comp) = self.composer.as_mut() {
-            comp.current_buffer_mut().push_str(&text);
+            comp.current_buffer_mut()
+                .push_str(&input::clean_paste(&text, true));
             comp.scroll = None;
-        } else if let Some(input) = &mut self.nav.draft {
-            input.push_str(text.lines().next().unwrap_or_default());
+        } else if let Some(input_text) = &mut self.nav.draft {
+            input_text.push_str(&input::clean_paste(&text, false));
         } else if self.overlay == Overlay::PullRequest {
             self.pr.paste(&text);
-        } else if let Overlay::Preview { edit: Some(note), .. } = &mut self.overlay {
-            note.push_str(&text);
+        } else if let Overlay::Preview {
+            edit: Some(note), ..
+        } = &mut self.overlay
+        {
+            note.push_str(&input::clean_paste(&text, true));
         } else {
-            let line = text.lines().next().unwrap_or_default();
+            let line = input::clean_paste(&text, false);
             if let Some(search) = &mut self.repo_search {
-                search.paste(line, self.repo.clone());
+                search.paste(&line, self.repo.clone());
             } else if let Some(picker) = &mut self.checkout {
-                picker.paste(line);
-            } else if let Some(input) = &mut self.goto_line {
-                if line.bytes().all(|c| c.is_ascii_digit()) && input.len() + line.len() <= 10 {
-                    input.push_str(line);
+                picker.paste(&line);
+            } else if let Some(input_text) = &mut self.goto_line {
+                if line.bytes().all(|c| c.is_ascii_digit()) && input_text.len() + line.len() <= 10 {
+                    input_text.push_str(&line);
                 }
             } else {
                 match &mut self.overlay {
                     Overlay::QuickSearch(qs) => {
-                        qs.query.push_str(line);
+                        qs.query.push_str(&line);
                         qs.selected = 0;
                     }
-                    Overlay::BranchPicker { filter, selected, .. }
-                    | Overlay::CommitPicker { filter, selected, .. } => {
-                        filter.push_str(line);
+                    Overlay::BranchPicker {
+                        filter, selected, ..
+                    }
+                    | Overlay::CommitPicker {
+                        filter, selected, ..
+                    } => {
+                        filter.push_str(&line);
                         *selected = 0;
                     }
                     _ => {}
@@ -2474,7 +2515,7 @@ impl App {
                 return;
             }
             Overlay::PullRequest => {
-                self.pr_key(key.code);
+                self.pr_key(key);
                 return;
             }
             Overlay::Help { scroll } => {
@@ -2560,11 +2601,11 @@ impl App {
             self.edit_filter(key);
             return;
         }
-        if let Some(mut input) = self.goto_line.take() {
+        if let Some(mut input_text) = self.goto_line.take() {
             match key.code {
                 KeyCode::Esc => { self.clear_status(); return; }
                 KeyCode::Enter => {
-                    if let Ok(line @ 1..) = input.parse::<u32>() {
+                    if let Ok(line @ 1..) = input_text.parse::<u32>() {
                         self.push_jump_origin();
                         self.open_in_full_file_at(line);
                         if self.current_diff_cursor_line() != Some(line) {
@@ -2575,11 +2616,17 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Char(c) if c.is_ascii_digit() && input.len() < 10 => input.push(c),
-                KeyCode::Backspace => { input.pop(); }
-                _ => {}
+                KeyCode::Backspace => { input_text.pop(); }
+                _ => {
+                    if let Some(c) = input::accepts_text_char(key)
+                        && c.is_ascii_digit()
+                        && input_text.len() < 10
+                    {
+                        input_text.push(c);
+                    }
+                }
             }
-            self.goto_line = Some(input);
+            self.goto_line = Some(input_text);
             return;
         }
 
@@ -2679,10 +2726,11 @@ impl App {
             return;
         }
 
-        // Scroll expanded Agent Review Brief with Alt+Up / Alt+Down without losing code focus.
+        // Scroll expanded Agent Review Brief with Ctrl+Up/Down, Ctrl+K/J, or Alt+Up/Down without losing code focus.
         if self.brief_expanded
             && self.state.brief.is_some()
-            && key.modifiers.contains(KeyModifiers::ALT)
+            && (key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.modifiers.contains(KeyModifiers::ALT))
         {
             match key.code {
                 KeyCode::Up => {
@@ -2690,6 +2738,14 @@ impl App {
                     return;
                 }
                 KeyCode::Down => {
+                    self.scroll_brief(2);
+                    return;
+                }
+                KeyCode::Char('k' | 'K') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.scroll_brief(-2);
+                    return;
+                }
+                KeyCode::Char('j' | 'J') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.scroll_brief(2);
                     return;
                 }
@@ -2992,7 +3048,7 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.nav.draft.is_some() {
+        if self.nav.draft.is_some() || self.goto_line.is_some() {
             return;
         }
         let col = mouse.column;
@@ -3048,54 +3104,89 @@ impl App {
             match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll_overlay(-1),
                 MouseEventKind::ScrollDown => self.scroll_overlay(1),
-                MouseEventKind::Down(MouseButton::Left) => match hit {
-                    Some(ClickTarget::PreviewItem(id)) if matches!(self.overlay, Overlay::Preview { edit: None, .. }) => self.preview_click(id),
-                    Some(ClickTarget::PreviewAction(code)) if matches!(self.overlay, Overlay::Preview { .. }) => {
-                        self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
-                    }
-                    Some(ClickTarget::OverlayItem(idx)) => self.activate_overlay_item(idx),
-                    Some(ClickTarget::SendAllPending)
-                        if matches!(self.overlay, Overlay::Threads { .. })
-                            && modal_area.is_some_and(|r| rect_contains(r, col, row)) => {
-                        self.overlay = Overlay::None;
-                        self.preview_or_submit_paste();
-                    }
-                    Some(ClickTarget::QuickSearchSetMode(mode)) => {
-                        if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
-                            if mode == SearchMode::Files {
-                                self.ensure_repo_files_cached();
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let in_modal = modal_area.is_some_and(|r| rect_contains(r, col, row));
+                    if !in_modal {
+                        if modal_area.is_some() {
+                            if matches!(self.overlay, Overlay::AgentPicker { .. }) {
+                                self.close_picker();
+                            } else {
+                                self.overlay = Overlay::None;
                             }
-                            qs.mode = mode;
-                            qs.selected = 0;
-                            self.overlay = Overlay::QuickSearch(qs);
                         }
+                        return;
                     }
-                    Some(ClickTarget::QuickSearchToggleCase) => {
-                        if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
-                            qs.case_sensitive = !qs.case_sensitive;
-                            qs.selected = 0;
-                            self.overlay = Overlay::QuickSearch(qs);
+                    match hit {
+                        Some(ClickTarget::PreviewItem(id))
+                            if matches!(self.overlay, Overlay::Preview { edit: None, .. }) =>
+                        {
+                            self.preview_click(id);
                         }
-                    }
-                    Some(ClickTarget::QuickSearchToggleChangedOnly) => {
-                        if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
-                            qs.changed_only = !qs.changed_only;
-                            qs.selected = 0;
-                            self.overlay = Overlay::QuickSearch(qs);
+                        Some(ClickTarget::PreviewAction(code))
+                            if matches!(self.overlay, Overlay::Preview { .. }) =>
+                        {
+                            self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
                         }
-                    }
-                    Some(ClickTarget::AgentPickerFlushQueued) => {
-                        self.flush_queued_threads();
-                    }
-                    _ if modal_area.is_some_and(|r| !rect_contains(r, col, row)) => {
-                        if matches!(self.overlay, Overlay::AgentPicker { .. }) {
-                            self.close_picker();
-                        } else {
+                        Some(ClickTarget::OverlayItem(idx))
+                            if matches!(
+                                self.overlay,
+                                Overlay::PullRequest
+                                    | Overlay::Threads { .. }
+                                    | Overlay::ScopeMenu { .. }
+                                    | Overlay::BranchPicker { .. }
+                                    | Overlay::CommitPicker { .. }
+                                    | Overlay::QuickSearch(_)
+                                    | Overlay::AgentPicker { .. }
+                                    | Overlay::LspHover { .. }
+                                    | Overlay::LspDefinitions { .. }
+                            ) =>
+                        {
+                            self.activate_overlay_item(idx);
+                        }
+                        Some(ClickTarget::SendAllPending)
+                            if matches!(self.overlay, Overlay::Threads { .. }) =>
+                        {
                             self.overlay = Overlay::None;
+                            self.preview_or_submit_paste();
                         }
+                        Some(ClickTarget::QuickSearchSetMode(mode))
+                            if matches!(self.overlay, Overlay::QuickSearch(_)) =>
+                        {
+                            if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
+                                if mode == SearchMode::Files {
+                                    self.ensure_repo_files_cached();
+                                }
+                                qs.mode = mode;
+                                qs.selected = 0;
+                                self.overlay = Overlay::QuickSearch(qs);
+                            }
+                        }
+                        Some(ClickTarget::QuickSearchToggleCase)
+                            if matches!(self.overlay, Overlay::QuickSearch(_)) =>
+                        {
+                            if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
+                                qs.case_sensitive = !qs.case_sensitive;
+                                qs.selected = 0;
+                                self.overlay = Overlay::QuickSearch(qs);
+                            }
+                        }
+                        Some(ClickTarget::QuickSearchToggleChangedOnly)
+                            if matches!(self.overlay, Overlay::QuickSearch(_)) =>
+                        {
+                            if let Overlay::QuickSearch(mut qs) = self.overlay.clone() {
+                                qs.changed_only = !qs.changed_only;
+                                qs.selected = 0;
+                                self.overlay = Overlay::QuickSearch(qs);
+                            }
+                        }
+                        Some(ClickTarget::AgentPickerFlushQueued)
+                            if matches!(self.overlay, Overlay::AgentPicker { .. }) =>
+                        {
+                            self.flush_queued_threads();
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 _ => {}
             }
             return;
@@ -4102,13 +4193,15 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-        if alt && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        if (ctrl && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R')))
+            || (alt && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')))
+        {
             qs.case_sensitive = !qs.case_sensitive;
             qs.selected = 0;
             self.overlay = Overlay::QuickSearch(qs);
             return;
         }
-        if alt && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+        if (ctrl || alt) && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
             qs.changed_only = !qs.changed_only;
             qs.selected = 0;
             self.overlay = Overlay::QuickSearch(qs);
@@ -4171,12 +4264,11 @@ impl App {
                 qs.selected = 0;
                 self.overlay = Overlay::QuickSearch(qs);
             }
-            KeyCode::Char(ch) if !ctrl && !alt => {
-                qs.query.push(ch);
-                qs.selected = 0;
-                self.overlay = Overlay::QuickSearch(qs);
-            }
             _ => {
+                if let Some(ch) = input::accepts_text_char(key) {
+                    qs.query.push(ch);
+                    qs.selected = 0;
+                }
                 self.overlay = Overlay::QuickSearch(qs);
             }
         }
@@ -4853,15 +4945,16 @@ impl App {
                     branches,
                 };
             }
-            KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                filter.push(ch);
-                self.overlay = Overlay::BranchPicker {
-                    selected: 0,
-                    filter,
-                    branches,
-                };
+            _ => {
+                if let Some(ch) = input::accepts_text_char(key) {
+                    filter.push(ch);
+                    self.overlay = Overlay::BranchPicker {
+                        selected: 0,
+                        filter,
+                        branches,
+                    };
+                }
             }
-            _ => {}
         }
     }
 
@@ -4900,11 +4993,12 @@ impl App {
                 filter.pop();
                 *selected = 0;
             }
-            KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                filter.push(ch);
-                *selected = 0;
+            _ => {
+                if let Some(ch) = input::accepts_text_char(key) {
+                    filter.push(ch);
+                    *selected = 0;
+                }
             }
-            _ => {}
         }
     }
 
@@ -5488,21 +5582,23 @@ impl App {
                     comp.scroll = None;
                 }
             }
+            KeyCode::Char('s' | 'S') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.submit_composer(true);
+            }
             KeyCode::Enter => {
                 let send_now = key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
                 self.submit_composer(send_now);
             }
-            KeyCode::Char(ch) => {
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
+            _ => {
+                if let Some(ch) = input::accepts_text_char(key)
                     && let Some(comp) = self.composer.as_mut()
                 {
                     comp.current_buffer_mut().push(ch);
                     comp.scroll = None;
                 }
             }
-            _ => {}
         }
     }
 
@@ -6923,6 +7019,20 @@ impl App {
             || disk.rex.viewer_block_id != self.state.rex.viewer_block_id
     }
 
+    pub fn reload_state_only(&mut self) {
+        let prev_preview = self.preview.take();
+        let prev_preview_lines = prev_preview
+            .as_ref()
+            .and_then(|p| self.file_lines_cache.get(p.path()).cloned());
+        self.reload_all(false);
+        if let Some(preview) = prev_preview
+            && self.active_file().is_some_and(|f| f.path == preview.path())
+            && self.file_lines_cache.get(preview.path()) == prev_preview_lines.as_ref()
+        {
+            self.preview = Some(preview);
+        }
+    }
+
     pub fn reload_all(&mut self, harvest_replies: bool) {
         self.display.wrap_offset = 0;
         self.progress.take();
@@ -7925,6 +8035,62 @@ fn emit_raw_osc(seq: &str) {
     let _ = stdout.flush();
 }
 
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_INSTALLED: Once = Once::new();
+
+struct TerminalPanicGuard;
+
+impl TerminalPanicGuard {
+    fn enter() -> Self {
+        PANIC_HOOK_INSTALLED.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+                    let mut stdout = io::stdout();
+                    let _ = stdout.write_all(input::PANIC_RESTORE_SEQ.as_bytes());
+                    let _ = stdout.flush();
+                    let _ = disable_raw_mode();
+                }
+                prev(info);
+            }));
+        });
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for TerminalPanicGuard {
+    fn drop(&mut self) {
+        TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+fn enter_alt_terminal(stdout: &mut io::Stdout) -> Result<()> {
+    execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
+    if let Err(err) = input::enable_quiet_mouse(stdout)
+        .and_then(|()| execute!(stdout, EnableBracketedPaste))
+        .and_then(|()| stdout.flush())
+    {
+        let _ = leave_alt_terminal(stdout);
+        return Err(err).context("failed to enable terminal input modes");
+    }
+    Ok(())
+}
+
+fn leave_alt_terminal(writer: &mut impl Write) -> io::Result<()> {
+    let _ = execute!(writer, DisableBracketedPaste);
+    let _ = input::disable_quiet_mouse(writer);
+    let _ = execute!(writer, SetCursorStyle::DefaultUserShape, LeaveAlternateScreen);
+    writer.flush()
+}
+
+fn teardown_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
+    let _ = leave_alt_terminal(terminal.backend_mut());
+    let _ = terminal.show_cursor();
+    let _ = io::stdout().flush();
+    let _ = disable_raw_mode();
+}
+
 /// RAII guard that cleanly hands off the terminal to a blocking external `$EDITOR`
 /// and guarantees full TUI restoration even on spawn failure or early return.
 struct TerminalSuspendGuard<'a> {
@@ -7937,16 +8103,9 @@ impl<'a> TerminalSuspendGuard<'a> {
         terminal: &'a mut Terminal<CrosstermBackend<io::Stdout>>,
         raw_mode_active: &'a mut bool,
     ) -> Self {
+        TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
         *raw_mode_active = false;
-        let _ = execute!(
-            terminal.backend_mut(),
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
-        let _ = terminal.show_cursor();
-        let _ = disable_raw_mode();
-        let _ = io::stdout().flush();
+        teardown_terminal(terminal);
         Self {
             terminal,
             raw_mode_active,
@@ -7957,17 +8116,25 @@ impl<'a> TerminalSuspendGuard<'a> {
 impl Drop for TerminalSuspendGuard<'_> {
     fn drop(&mut self) {
         let _ = enable_raw_mode();
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         *self.raw_mode_active = true;
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste
-        );
+        let _ = execute!(self.terminal.backend_mut(), EnterAlternateScreen);
+        let _ = input::enable_quiet_mouse(self.terminal.backend_mut());
+        let _ = execute!(self.terminal.backend_mut(), EnableBracketedPaste);
         let _ = self.terminal.hide_cursor();
         let _ = self.terminal.clear();
         let _ = io::stdout().flush();
     }
+}
+
+#[derive(Default)]
+struct LoopSyncState {
+    last_osc7501: String,
+    active_input_cursor: bool,
+    last_resume_file: Option<Option<String>>,
+    last_outer_title: String,
+    last_tab_title: String,
+    last_viewer_file: Option<String>,
 }
 
 fn run_editor_request(
@@ -7975,8 +8142,7 @@ fn run_editor_request(
     app: &mut App,
     req: EditorLaunchRequest,
     watcher_rx: Option<&mpsc::Receiver<WatchKind>>,
-    last_outer_title: &mut String,
-    last_osc7501: &mut String,
+    sync: &mut LoopSyncState,
 ) {
     match req.launch_mode {
         LaunchMode::DetachedGui => {
@@ -7988,12 +8154,19 @@ fn run_editor_request(
                 let _guard = TerminalSuspendGuard::enter(terminal, &mut app.raw_mode_active);
                 editor::execute_editor_launch(&req)
             };
+            // Drain stale TTY input events queued while the external editor owned the terminal.
+            while event::poll(Duration::ZERO).unwrap_or(false) {
+                let _ = event::read();
+            }
+            let _ = execute!(terminal.backend_mut(), SetCursorStyle::DefaultUserShape);
+            sync.active_input_cursor = false;
             if let Ok((cols, _)) = crossterm::terminal::size() {
                 app.on_resize(cols);
             }
-            // Force outer title & OSC 7501 re-emission in case the editor overwrote terminal title.
-            last_outer_title.clear();
-            last_osc7501.clear();
+            // Force outer titles & OSC 7501 re-emission in case the editor overwrote terminal title.
+            sync.last_outer_title.clear();
+            sync.last_tab_title.clear();
+            sync.last_osc7501.clear();
             if let Some(rx) = watcher_rx {
                 while rx.try_recv().is_ok() {}
             }
@@ -8084,14 +8257,29 @@ pub fn run_tui(
     let mut watcher = start_fs_watcher(&app.repo, state_dir.as_deref());
 
     enable_raw_mode().context("failed to enable raw terminal mode")?;
+    let panic_guard = TerminalPanicGuard::enter();
     app.raw_mode_active = true;
     app.refresh_theme(true);
 
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)
-        .context("failed to enter alternate screen")?;
+    if let Err(err) = enter_alt_terminal(&mut stdout) {
+        app.raw_mode_active = false;
+        drop(panic_guard);
+        let _ = disable_raw_mode();
+        return Err(err);
+    }
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).context("failed to initialize ratatui terminal")?;
+    let mut terminal = match Terminal::new(backend) {
+        Ok(t) => t,
+        Err(err) => {
+            let mut out = io::stdout();
+            let _ = leave_alt_terminal(&mut out);
+            app.raw_mode_active = false;
+            drop(panic_guard);
+            let _ = disable_raw_mode();
+            return Err(err).context("failed to initialize ratatui terminal");
+        }
+    };
 
     #[cfg(unix)]
     let actions = actions::Listener::start();
@@ -8100,47 +8288,42 @@ pub fn run_tui(
     #[cfg(unix)]
     let listening = actions.is_some();
 
-    let mut last_osc7501 = String::new();
-    let mut composer_cursor = false;
-    let mut last_resume_file: Option<Option<String>> = None;
-    let mut last_outer_title = String::new();
-    let mut last_tab_title = String::new();
-    let mut last_viewer_file: Option<String> = None;
+    let mut sync = LoopSyncState::default();
 
     let run_result = (|| -> Result<()> {
         loop {
             let osc7501 = encode_osc7501(&app.build_osc7501_report());
-            if osc7501 != last_osc7501 {
+            if osc7501 != sync.last_osc7501 {
                 emit_raw_osc(&osc7501);
-                last_osc7501 = osc7501;
+                sync.last_osc7501 = osc7501;
             }
 
             let panel_title = app.build_outer_panel_title();
-            if panel_title != last_outer_title {
+            if panel_title != sync.last_outer_title {
                 emit_raw_osc(&encode_osc2_title(&panel_title));
                 if let (Some(rex), Some(review_block)) = (app.rex.as_ref(), app.review_block_id()) {
                     let _ = rex.set_block_label(review_block, &panel_title);
                 }
-                last_outer_title = panel_title;
+                sync.last_outer_title = panel_title;
             }
 
             let tab_title = app.build_outer_tab_title();
-            if tab_title != last_tab_title {
+            if tab_title != sync.last_tab_title {
                 if let (Some(rex), Some(review_block)) = (app.rex.as_ref(), app.review_block_id()) {
                     let _ = rex.set_dedicated_window_label(review_block, &tab_title);
                 }
-                last_tab_title = tab_title;
+                sync.last_tab_title = tab_title;
             }
 
             let cur_file = app.active_file().map(|f| f.path.clone());
-            if cur_file != last_viewer_file {
+            if cur_file != sync.last_viewer_file {
                 if app.state.rex.viewer_block_id.is_some() {
                     app.auto_sync_viewer_if_linked();
                 }
-                last_viewer_file = cur_file.clone();
+                sync.last_viewer_file = cur_file.clone();
             }
 
-            if Some(&cur_file) != last_resume_file.as_ref()
+            if Some(&cur_file) != sync.last_resume_file.as_ref()
                 && let Some(ref token) = osc7577_token
             {
                 let argv = app.build_osc7577_argv();
@@ -8153,12 +8336,13 @@ pub fn run_tui(
                 ) {
                     emit_raw_osc(&seq);
                 }
-                last_resume_file = Some(cur_file);
+                sync.last_resume_file = Some(cur_file);
             }
 
-            if app.composer.is_some() != composer_cursor {
-                composer_cursor = app.composer.is_some();
-                let style = if composer_cursor {
+            let active_input = app.has_active_text_input();
+            if active_input != sync.active_input_cursor {
+                sync.active_input_cursor = active_input;
+                let style = if sync.active_input_cursor {
                     SetCursorStyle::BlinkingBar
                 } else {
                     SetCursorStyle::DefaultUserShape
@@ -8184,8 +8368,11 @@ pub fn run_tui(
                             WatchKind::State => saw_state = true,
                         }
                     }
-                    if saw_repo || (saw_state && app.disk_shared_state_differs()) {
+                    if saw_repo {
                         app.reload_all(false);
+                        break;
+                    } else if saw_state && app.disk_shared_state_differs() {
+                        app.reload_state_only();
                         break;
                     }
                 }
@@ -8232,11 +8419,11 @@ pub fn run_tui(
                 match app.switch_checkout(&path, &mut memory) {
                     Ok(()) => {
                         watcher = start_fs_watcher(&app.repo, state_dir.as_deref());
-                        last_outer_title.clear();
-                        last_tab_title.clear();
-                        last_osc7501.clear();
-                        last_viewer_file = None;
-                        last_resume_file = None;
+                        sync.last_outer_title.clear();
+                        sync.last_tab_title.clear();
+                        sync.last_osc7501.clear();
+                        sync.last_viewer_file = None;
+                        sync.last_resume_file = None;
                     }
                     Err(err) => app.show_status(format!("Cannot switch checkout: {err}")),
                 }
@@ -8248,26 +8435,16 @@ pub fn run_tui(
                     &mut app,
                     req,
                     watcher_rx,
-                    &mut last_outer_title,
-                    &mut last_osc7501,
+                    &mut sync,
                 );
             }
         }
         Ok(())
     })();
 
-    if composer_cursor {
-        let _ = execute!(terminal.backend_mut(), SetCursorStyle::DefaultUserShape);
-    }
     app.raw_mode_active = false;
-    let _ = disable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    );
-    let _ = terminal.show_cursor();
+    drop(panic_guard);
+    teardown_terminal(&mut terminal);
 
     if app.explicit_quit {
         if let Some(ref token) = osc7577_token {
@@ -8284,30 +8461,183 @@ pub fn run_tui(
     run_result
 }
 
+fn probe_standalone_theme() -> Theme {
+    if theme::no_color_requested() {
+        return Theme::no_color();
+    }
+    let light_hint = theme::detect_colorfgbg_light();
+    let rex = crate::rex::detect();
+    let block_id = rex
+        .as_ref()
+        .and_then(|r| r.current_block.as_deref())
+        .filter(|s| !s.trim().is_empty());
+
+    if let Some(mut pal) = theme::probe_pty_palette(Duration::from_millis(60)) {
+        if let (Some(rex), Some(block_id)) = (rex.as_ref(), block_id)
+            && let Ok(vt) = rex.query_terminal_palette(block_id)
+        {
+            let rex_pal = theme::parse_osc_palette_stream(&vt);
+            for (slot, candidate) in pal.ansi.iter_mut().zip(rex_pal.ansi.iter()) {
+                if slot.is_none() {
+                    *slot = *candidate;
+                }
+            }
+        }
+        return Theme::from_palette_with_hint(pal, light_hint);
+    }
+
+    if let (Some(rex), Some(block_id)) = (rex.as_ref(), block_id)
+        && let Ok(vt) = rex.query_terminal_palette(block_id)
+        && let Some(t) = Theme::from_rex_vt_palette(&vt, light_hint)
+    {
+        return t;
+    }
+
+    Theme::ansi_fallback_with_light(light_hint.unwrap_or(false))
+}
+
+fn draw_repo_picker_frame(
+    frame: &mut ratatui::Frame<'_>,
+    base_dir: &Path,
+    filtered: &[&crate::vcs::DiscoveredRepo],
+    filter: &str,
+    selected: usize,
+    theme: &Theme,
+) -> (Rect, usize) {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{List, Paragraph, Wrap};
+
+    let area = frame.area();
+    if area.width < 40 || area.height < 10 {
+        frame.render_widget(
+            Paragraph::new("Terminal too small. Resize to 40×10.").wrap(Wrap { trim: true }),
+            area,
+        );
+        return (Rect::default(), 0);
+    }
+
+    let title = format!("Pick repository · {}", base_dir.display());
+    let (_, inner) = render::popup::Popup::picker(area, 96).draw_themed(
+        frame,
+        theme,
+        &title,
+        "↑↓ select   Enter open   Esc quit",
+        2 + filtered.len().max(1),
+    );
+    let query_row = Rect {
+        height: inner.height.min(1),
+        ..inner
+    };
+    render::popup::render_query(frame, query_row, theme, filter, "Filter repositories");
+
+    let status_row = Rect {
+        y: inner.y.saturating_add(1),
+        height: inner.height.saturating_sub(1).min(1),
+        ..inner
+    };
+    if status_row.height > 0 {
+        let summary = format!("{} repositories", filtered.len());
+        frame.render_widget(
+            Line::styled(
+                render::truncate_ellipsis(&summary, status_row.width as usize),
+                Style::default().fg(theme.text_dim),
+            ),
+            status_row,
+        );
+    }
+
+    let list_area = Rect {
+        y: inner.y.saturating_add(2),
+        height: inner.height.saturating_sub(2),
+        ..inner
+    };
+    if list_area.height == 0 {
+        return (list_area, 0);
+    }
+    if filtered.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" No matching repositories.").style(Style::default().fg(theme.text_muted)),
+            list_area,
+        );
+        return (list_area, 0);
+    }
+
+    let visible_height = list_area.height as usize;
+    let clamped = selected.min(filtered.len().saturating_sub(1));
+    let scroll = render::compute_scroll(clamped, filtered.len(), visible_height);
+    let max_w = list_area.width as usize;
+
+    let mut items = Vec::new();
+    for (idx, repo) in filtered
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(visible_height)
+    {
+        let vcs_tag = format!("[{}] ", repo.vcs);
+        let status_text = if repo.dirty_count > 0 {
+            format!("  {} changed", repo.dirty_count)
+        } else {
+            "  clean".to_string()
+        };
+        let path_budget = max_w.saturating_sub(vcs_tag.width() + status_text.width());
+        let path = render::truncate_ellipsis(&repo.rel_path, path_budget);
+        let status_style = if repo.dirty_count > 0 {
+            Style::default()
+                .fg(theme.changed_fg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text_muted)
+        };
+        let line = Line::from(vec![
+            Span::styled(vcs_tag, Style::default().fg(theme.accent)),
+            Span::styled(path, Style::default().fg(theme.text)),
+            Span::styled(status_text, status_style),
+        ]);
+        items.push(render::popup::item(line, theme, idx == clamped));
+    }
+
+    frame.render_widget(List::new(items), list_area);
+    (list_area, scroll)
+}
+
 /// Interactive fallback repository picker used when `rex-scope view` is started in a
 /// workspace directory above repositories (for example `~/Projects`).
 pub fn run_repo_picker(
     base_dir: &Path,
     repos: Vec<crate::vcs::DiscoveredRepo>,
 ) -> Result<Option<std::path::PathBuf>> {
-    use ratatui::layout::{Constraint, Direction, Layout};
-    use ratatui::style::{Color, Modifier, Style};
-    use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
-
     let mut filter = String::new();
     let mut selected: usize = 0;
     let mut list_inner_area = Rect::default();
     let mut list_offset: usize = 0;
 
     enable_raw_mode().context("failed to enable raw terminal mode")?;
+    let panic_guard = TerminalPanicGuard::enter();
+    let theme = probe_standalone_theme();
+
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
-        .context("failed to enter alternate screen")?;
+    if let Err(err) = enter_alt_terminal(&mut stdout) {
+        drop(panic_guard);
+        let _ = disable_raw_mode();
+        return Err(err);
+    }
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).context("failed to initialize ratatui terminal")?;
+    let mut terminal = match Terminal::new(backend) {
+        Ok(t) => t,
+        Err(err) => {
+            let mut out = io::stdout();
+            let _ = leave_alt_terminal(&mut out);
+            drop(panic_guard);
+            let _ = disable_raw_mode();
+            return Err(err).context("failed to initialize ratatui terminal");
+        }
+    };
 
     let pick_result = (|| -> Result<Option<std::path::PathBuf>> {
+        let mut dirty = true;
+        let mut cursor_bar = false;
         loop {
             let needle = filter.to_lowercase();
             let filtered: Vec<&crate::vcs::DiscoveredRepo> = repos
@@ -8323,166 +8653,108 @@ pub fn run_repo_picker(
                 selected = filtered.len().saturating_sub(1);
             }
 
-            terminal.draw(|frame| {
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(3),
-                        Constraint::Min(3),
-                        Constraint::Length(1),
-                    ])
-                    .split(frame.area());
-
-                let header = Paragraph::new(Line::from(vec![
-                    Span::styled("Filter: ", Style::default().fg(Color::Cyan)),
-                    Span::raw(if filter.is_empty() {
-                        "(type to filter repositories)"
-                    } else {
-                        filter.as_str()
-                    }),
-                ]))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(format!(
-                            " rex-scope — pick repository in {} ",
-                            base_dir.display()
-                        )),
-                );
-                frame.render_widget(header, chunks[0]);
-
-                let items: Vec<ListItem> = filtered
-                    .iter()
-                    .map(|repo| {
-                        let status = if repo.dirty_count > 0 {
-                            Span::styled(
-                                format!("  {} changed", repo.dirty_count),
-                                Style::default()
-                                    .fg(Color::Yellow)
-                                    .add_modifier(Modifier::BOLD),
-                            )
-                        } else {
-                            Span::styled("  clean", Style::default().fg(Color::DarkGray))
-                        };
-                        ListItem::new(Line::from(vec![
-                            Span::styled(
-                                format!("[{}] ", repo.vcs),
-                                Style::default().fg(Color::Blue),
-                            ),
-                            Span::raw(repo.rel_path.clone()),
-                            status,
-                        ]))
-                    })
-                    .collect();
-
-                let mut list_state = ListState::default();
-                if !filtered.is_empty() {
-                    list_state.select(Some(selected));
+            if dirty {
+                if !cursor_bar {
+                    execute!(terminal.backend_mut(), SetCursorStyle::BlinkingBar)?;
+                    cursor_bar = true;
                 }
-                let list_block = Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" Repositories ({}) ", filtered.len()));
-                list_inner_area = list_block.inner(chunks[1]);
-                let list = List::new(items)
-                    .block(list_block)
-                    .highlight_style(
-                        Style::default()
-                            .bg(Color::DarkGray)
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .highlight_symbol("> ");
-                frame.render_stateful_widget(list, chunks[1], &mut list_state);
-                list_offset = list_state.offset();
+                terminal.draw(|frame| {
+                    (list_inner_area, list_offset) =
+                        draw_repo_picker_frame(frame, base_dir, &filtered, &filter, selected, &theme);
+                })?;
+                dirty = false;
+            }
 
-                let footer = Paragraph::new(
-                    "j/k/arrows or click: select  Enter: open repo  type: filter  Esc/q: quit",
-                )
-                .style(Style::default().fg(Color::DarkGray));
-                frame.render_widget(footer, chunks[2]);
-            })?;
-
-            if event::poll(Duration::from_millis(120))? {
-                match event::read()? {
-                    Event::Key(key) => {
-                        if key.kind != KeyEventKind::Press {
-                            continue;
-                        }
-                        match key.code {
-                            KeyCode::Esc => return Ok(None),
-                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                return Ok(None);
-                            }
-                            KeyCode::Char('q') if filter.is_empty() => return Ok(None),
-                            KeyCode::Down => {
-                                if !filtered.is_empty() {
-                                    selected = (selected + 1).min(filtered.len() - 1);
-                                }
-                            }
-                            KeyCode::Up => {
-                                selected = selected.saturating_sub(1);
-                            }
-                            KeyCode::Char('j') if filter.is_empty() => {
-                                if !filtered.is_empty() {
-                                    selected = (selected + 1).min(filtered.len() - 1);
-                                }
-                            }
-                            KeyCode::Char('k') if filter.is_empty() => {
-                                selected = selected.saturating_sub(1);
-                            }
-                            KeyCode::Enter => {
-                                if let Some(repo) = filtered.get(selected) {
-                                    return Ok(Some(std::path::PathBuf::from(&repo.path)));
-                                }
-                            }
-                            KeyCode::Backspace => {
-                                filter.pop();
-                                selected = 0;
-                            }
-                            KeyCode::Char(ch)
-                                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-                            {
-                                filter.push(ch);
-                                selected = 0;
-                            }
-                            _ => {}
+            match event::read()? {
+                Event::Paste(text) => {
+                    let cleaned = input::clean_paste(&text, false);
+                    if !cleaned.is_empty() {
+                        filter.push_str(&cleaned);
+                        selected = 0;
+                        dirty = true;
+                    }
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                    KeyCode::Esc => return Ok(None),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Ok(None);
+                    }
+                    KeyCode::Char('q') if filter.is_empty() && key.modifiers.is_empty() => {
+                        return Ok(None);
+                    }
+                    KeyCode::Down => {
+                        if !filtered.is_empty() {
+                            selected = (selected + 1).min(filtered.len() - 1);
+                            dirty = true;
                         }
                     }
-                    Event::Mouse(mouse) => match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            selected = selected.saturating_sub(1);
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        dirty = true;
+                    }
+                    KeyCode::Char('j') if filter.is_empty() && key.modifiers.is_empty() => {
+                        if !filtered.is_empty() {
+                            selected = (selected + 1).min(filtered.len() - 1);
+                            dirty = true;
                         }
-                        MouseEventKind::ScrollDown => {
-                            if !filtered.is_empty() {
-                                selected = (selected + 1).min(filtered.len() - 1);
+                    }
+                    KeyCode::Char('k') if filter.is_empty() && key.modifiers.is_empty() => {
+                        selected = selected.saturating_sub(1);
+                        dirty = true;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(repo) = filtered.get(selected) {
+                            return Ok(Some(std::path::PathBuf::from(&repo.path)));
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        if filter.pop().is_some() {
+                            selected = 0;
+                            dirty = true;
+                        }
+                    }
+                    _ => {
+                        if let Some(ch) = input::accepts_text_char(key) {
+                            filter.push(ch);
+                            selected = 0;
+                            dirty = true;
+                        }
+                    }
+                },
+                Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        selected = selected.saturating_sub(1);
+                        dirty = true;
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if !filtered.is_empty() {
+                            selected = (selected + 1).min(filtered.len() - 1);
+                            dirty = true;
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
+                        if rect_contains(list_inner_area, mouse.column, mouse.row) =>
+                    {
+                        let idx = list_offset + (mouse.row - list_inner_area.y) as usize;
+                        if let Some(repo) = filtered.get(idx) {
+                            if idx == selected {
+                                return Ok(Some(std::path::PathBuf::from(&repo.path)));
                             }
+                            selected = idx;
+                            dirty = true;
                         }
-                        MouseEventKind::Down(MouseButton::Left)
-                            if rect_contains(list_inner_area, mouse.column, mouse.row) =>
-                        {
-                            let idx = list_offset + (mouse.row - list_inner_area.y) as usize;
-                            if let Some(repo) = filtered.get(idx) {
-                                if idx == selected {
-                                    return Ok(Some(std::path::PathBuf::from(&repo.path)));
-                                }
-                                selected = idx;
-                            }
-                        }
-                        _ => {}
-                    },
+                    }
                     _ => {}
+                },
+                Event::Resize(_, _) => {
+                    dirty = true;
                 }
+                _ => {}
             }
         }
     })();
 
-    let _ = disable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    );
-    let _ = terminal.show_cursor();
+    drop(panic_guard);
+    teardown_terminal(&mut terminal);
     pick_result
 }

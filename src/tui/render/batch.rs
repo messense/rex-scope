@@ -1,3 +1,4 @@
+use super::super::input;
 use super::*;
 use crossterm::event::KeyCode;
 
@@ -9,7 +10,7 @@ pub(super) fn draw(
     edit: Option<&str>,
 ) {
     let t = &app.theme;
-    let popup = Popup::new(area, 96);
+    let popup = Popup::picker(area, 96);
     let width = popup.capacity().width as usize;
     let selected = app.selected_drafts().count();
     let count = app.pending_send_count();
@@ -29,12 +30,32 @@ pub(super) fn draw(
             .into_iter()
             .map(move |s| Line::styled(format!("    {s}"), style))
     };
-    if let Some(input) = edit {
-        lines.extend(
-            wrap_display_text(&format!("{input}▏"), width, width)
-                .into_iter()
-                .map(|row| Line::styled(row, text)),
-        );
+    let mut edit_cursor: Option<(usize, usize)> = None;
+    if let Some(input_text) = edit {
+        for part in input_text.split('\n') {
+            let (rows, _) = wrap_spans(
+                vec![Span::styled(part.to_owned(), text)],
+                width.max(1),
+                usize::MAX,
+                0,
+            );
+            lines.extend(rows.into_iter().map(Line::from));
+        }
+        let mut cursor_col = lines.last().map_or(0, Line::width);
+        if cursor_col >= width && width > 0 {
+            lines.push(Line::default());
+            cursor_col = 0;
+        }
+        let cursor_row = lines.len().saturating_sub(1);
+        if input_text.is_empty()
+            && let Some(last) = lines.last_mut()
+        {
+            last.push_span(Span::styled(
+                "Write an overall note…",
+                Style::default().fg(t.text_muted),
+            ));
+        }
+        edit_cursor = Some((cursor_col, cursor_row));
     } else {
         let mut notes = std::collections::HashSet::new();
         for note in app
@@ -128,6 +149,15 @@ pub(super) fn draw(
     };
     let gap = u16::from(area.height >= 16);
     let header = if edit.is_some() { 0 } else { 1 + gap };
+    if edit.is_some() {
+        let min_rows = 4.min(usize::from(
+            popup
+                .capacity()
+                .height
+                .saturating_sub(header + footer_height + gap),
+        ));
+        lines.resize_with(lines.len().max(min_rows), Line::default);
+    }
     let hint = if edit.is_some() {
         "Shift+Enter newline"
     } else if width < 58 {
@@ -177,8 +207,10 @@ pub(super) fn draw(
         );
     }
     let max = lines.len().saturating_sub(body.height as usize);
-    let start = if edit.is_some() {
-        max
+    let start = if let Some((_, cursor_row)) = edit_cursor {
+        (cursor_row + 1)
+            .saturating_sub(body.height as usize)
+            .min(max)
     } else if scroll == usize::MAX {
         focus
             .saturating_sub((body.height as usize).saturating_sub(2) / 2)
@@ -212,6 +244,16 @@ pub(super) fn draw(
         .enumerate()
     {
         frame.render_widget(line, Rect::new(body.x, body.y + row as u16, body.width, 1));
+    }
+    if let Some((cursor_col, cursor_row)) = edit_cursor
+        && (start..start + body.height as usize).contains(&cursor_row)
+    {
+        input::set_hardware_cursor(
+            frame,
+            body,
+            body.x.saturating_add(cursor_col as u16),
+            body.y.saturating_add((cursor_row - start) as u16),
+        );
     }
     let mut spans = Vec::new();
     let mut row = Rect::new(footer.x, footer.y, footer.width, 1);

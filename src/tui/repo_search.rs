@@ -154,13 +154,20 @@ impl RepoSearch {
             format!("{} lines", self.matches.len())
         };
         let case = if self.exact_case { "Aa" } else { "aa" };
-        let mut lines = vec![
-            popup::query(t, &self.query, "Search the worktree", inner.width),
-            Line::styled(
-                format!("Alt+C {case}  ·  {status}"),
-                Style::default().fg(t.text_dim),
-            ),
-        ];
+        let query_row = Rect {
+            height: inner.height.min(1),
+            ..inner
+        };
+        popup::render_query(frame, query_row, t, &self.query, "Search the worktree");
+        let rest = Rect {
+            y: inner.y.saturating_add(1),
+            height: inner.height.saturating_sub(1),
+            ..inner
+        };
+        let mut lines = vec![Line::styled(
+            format!("Ctrl+R {case}  ·  {status}"),
+            Style::default().fg(t.text_dim),
+        )];
         for (i, m) in self
             .matches
             .iter()
@@ -173,7 +180,7 @@ impl RepoSearch {
             .take(inner.height.saturating_sub(2) as usize)
         {
             app.hit_map.borrow_mut().push(
-                Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+                Rect::new(rest.x, rest.y + lines.len() as u16, rest.width, 1),
                 ClickTarget::OverlayItem(i),
             );
             let selected = i == self.selected;
@@ -197,7 +204,7 @@ impl RepoSearch {
             spans.extend(popup::snippet(&m.context, &m.term, &m.tail, budget, term));
             lines.push(Line::from(spans).style(style));
         }
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(Paragraph::new(lines), rest);
     }
 }
 
@@ -246,23 +253,24 @@ impl App {
             KeyCode::Up => s.selected = s.selected.saturating_sub(1),
             KeyCode::PageDown => s.selected = (s.selected + 10).min(last),
             KeyCode::PageUp => s.selected = s.selected.saturating_sub(10),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::ALT) => {
+            KeyCode::Char('r' | 'R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 s.exact_case = !s.exact_case;
                 s.restart(self.repo.clone());
             }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                s.query.push(c);
+            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::ALT) => {
+                s.exact_case = !s.exact_case;
                 s.restart(self.repo.clone());
             }
             KeyCode::Backspace => {
                 s.query.pop();
                 s.restart(self.repo.clone());
             }
-            _ => {}
+            _ => {
+                if let Some(c) = input::accepts_text_char(key) {
+                    s.query.push(c);
+                    s.restart(self.repo.clone());
+                }
+            }
         }
     }
 

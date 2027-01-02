@@ -117,13 +117,16 @@ impl App {
                     }
                 }
                 code => {
-                    match code {
-                        KeyCode::Char(c) => text.push(c),
-                        KeyCode::Enter => text.push('\n'),
-                        KeyCode::Backspace => {
-                            text.pop();
+                    if let Some(c) = input::accepts_text_char(key) {
+                        text.push(c);
+                    } else {
+                        match code {
+                            KeyCode::Enter => text.push('\n'),
+                            KeyCode::Backspace => {
+                                text.pop();
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     self.overlay = Overlay::Preview {
                         scroll,

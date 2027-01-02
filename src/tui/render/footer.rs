@@ -1,3 +1,4 @@
+use super::super::input;
 use super::*;
 
 type Hint = (&'static str, &'static str);
@@ -70,7 +71,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let width = usize::from(row.width);
     let muted = Style::default().fg(t.text_dim);
 
-    if let Some(input) = &app.nav.draft {
+    if let Some(input_text) = &app.nav.draft {
         let count = app.diffs.iter().filter(|f| app.passes_filters(f)).count();
         let prefix = format!("Paths {count}  ");
         let hint = if width >= 60 {
@@ -78,12 +79,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         } else {
             "Esc cancel"
         };
-        let tail = popup::tail(
-            input,
-            width.saturating_sub(prefix.width() + hint.width() + 2),
-        );
-        let x = row.x + (prefix.width() + tail.width()) as u16;
-        frame.set_cursor_position((x, row.y));
+        let max_cols = width
+            .saturating_sub(prefix.width() + hint.width() + 2)
+            .min(width.saturating_sub(prefix.width() + 1));
+        let (tail, tail_w) = input::tail_graphemes(input_text, max_cols);
+        let x = row.x.saturating_add(prefix.width() as u16 + tail_w);
+        input::set_hardware_cursor(frame, row, x, row.y);
         frame.render_widget(
             Line::from(vec![
                 Span::styled(prefix, Style::default().fg(t.accent)),
@@ -141,13 +142,28 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
     if let Some(line) = &app.goto_line {
-        let prompt = format!("Go to line  :{line}▏");
+        let prefix = "Go to line  :";
         let keys = [("Esc", "cancel"), ("Enter", "jump")];
+        let max_cols = width.saturating_sub(prefix.width() + 1);
+        let (tail, tail_w) = input::tail_graphemes(line, max_cols);
+        let prompt_w = prefix.width() + usize::from(tail_w);
         frame.render_widget(
-            hints(t, keys, width.saturating_sub(prompt.width() + 2), false).right_aligned(),
+            hints(t, keys, width.saturating_sub(prompt_w + 2), false).right_aligned(),
             row,
         );
-        frame.render_widget(Line::styled(prompt, muted), row);
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(prefix, muted),
+                Span::styled(tail, Style::default().fg(t.text)),
+            ]),
+            row,
+        );
+        input::set_hardware_cursor(
+            frame,
+            row,
+            row.x.saturating_add(prefix.width() as u16 + tail_w),
+            row.y,
+        );
         return;
     }
 

@@ -1,3 +1,4 @@
+use super::super::input;
 use super::*;
 use crate::model::AnchorKind;
 
@@ -116,11 +117,8 @@ impl InlineComposer {
             .border_style(Style::default().fg(t.thread_fg))
             .style(modal_block_style(t));
         let inner = block.inner(area);
-        if let Some((x, y)) = self.cursor
-            && x < inner.width
-            && y < inner.height
-        {
-            frame.set_cursor_position((inner.x + x, inner.y + y));
+        if let Some((x, y)) = self.cursor {
+            input::set_hardware_cursor(frame, inner, inner.x.saturating_add(x), inner.y.saturating_add(y));
         }
         if inner.height > 1 {
             let footer = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
@@ -144,10 +142,10 @@ impl InlineComposer {
                 buttons.push(Span::raw(" "));
                 x += 1;
                 let available = footer.right().saturating_sub(x) as usize;
-                let send = if cfg!(target_os = "macos") && available >= 33 {
-                    " Cmd/Ctrl+Enter Send "
-                } else if available >= 29 {
-                    " Ctrl+Enter Send "
+                let send = if available >= 36 {
+                    " Ctrl+Enter/Ctrl+S Send "
+                } else if available >= 25 {
+                    " Ctrl+S Send "
                 } else {
                     " Send "
                 };
@@ -157,7 +155,7 @@ impl InlineComposer {
                     footer,
                     match app.preview_agent() {
                         Some(label) => truncate_ellipsis(&format!("{send}→ {label}"), available),
-                        None if available >= 19 => " Ctrl+Enter Review ".into(),
+                        None if available >= 17 => " Ctrl+S Review ".into(),
                         None => " Review ".into(),
                     },
                     chip_accent_style(t),

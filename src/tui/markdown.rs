@@ -15,6 +15,7 @@ struct Layout {
     starts: Vec<usize>,
     links: Vec<(usize, Range<u16>, Arc<str>)>,
     selected: usize,
+    area: Rect,
     body: Rect,
 }
 
@@ -109,6 +110,10 @@ pub(super) struct Preview {
 }
 
 impl Preview {
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
     pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App) {
         let Some(source) = app.file_lines_cache.get(&self.path) else {
             return;
@@ -117,6 +122,7 @@ impl Preview {
         let mut layout = self.layout.borrow_mut();
         let body = Block::default().borders(Borders::TOP).inner(area);
         let mut inline = render::InlineLayout::new(app, body);
+        layout.area = area;
         layout.body = Rect { height: inline.visible_rows() as u16, ..body };
         if layout.width != body.width {
             let line = if layout.starts.is_empty() {
@@ -161,7 +167,11 @@ impl Preview {
         {
             let mut style = Style::default().bg(t.canvas_bg);
             if i == layout.selected {
-                style = style.bg(t.selected_unfocused_bg);
+                style = if t.uses_no_color() {
+                    style.add_modifier(Modifier::REVERSED)
+                } else {
+                    style.bg(t.selected_unfocused_bg)
+                };
             }
             rows.push(ListItem::new(line.clone()).style(style));
             if i == layout.selected {
@@ -274,6 +284,9 @@ impl App {
         };
         let layout = preview.layout.get_mut();
         if !rect_contains(layout.body, mouse.column, mouse.row) {
+            if rect_contains(layout.area, mouse.column, mouse.row) {
+                return true;
+            }
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                 self.preview = None;
             }

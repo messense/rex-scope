@@ -44,6 +44,9 @@ fn with_opt_bg(style: Style, bg: Option<Color>) -> Style {
 }
 
 fn chip_accent_style(t: &Theme) -> Style {
+    if t.uses_no_color() {
+        return Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
     let bg = opt_bg(t.accent_soft_bg).unwrap_or(t.selected_bg);
     let fg = if opt_bg(t.accent_soft_bg).is_some() {
         t.accent
@@ -54,6 +57,9 @@ fn chip_accent_style(t: &Theme) -> Style {
 }
 
 fn chip_thread_style(t: &Theme) -> Style {
+    if t.uses_no_color() {
+        return Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
     let bg = opt_bg(t.thread_bg).unwrap_or(t.selected_bg);
     let fg = if opt_bg(t.thread_bg).is_some() {
         t.thread_fg
@@ -64,6 +70,9 @@ fn chip_thread_style(t: &Theme) -> Style {
 }
 
 fn chip_primary_style(t: &Theme) -> Style {
+    if t.uses_no_color() {
+        return Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    }
     Style::default()
         .fg(t.selected_fg)
         .bg(t.selected_bg)
@@ -71,6 +80,9 @@ fn chip_primary_style(t: &Theme) -> Style {
 }
 
 fn chip_positive_style(t: &Theme) -> Style {
+    if t.uses_no_color() {
+        return Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    }
     let bg = opt_bg(t.added_bg).unwrap_or(t.selected_bg);
     let fg = if opt_bg(t.added_bg).is_some() {
         t.added_fg
@@ -81,6 +93,15 @@ fn chip_positive_style(t: &Theme) -> Style {
 }
 
 pub(super) fn list_selection_style(t: &Theme, selected: bool, focused: bool) -> Style {
+    if t.uses_no_color() {
+        return if selected && focused {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else if selected {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+    }
     if selected && focused {
         Style::default()
             .bg(t.selected_bg)
@@ -133,64 +154,62 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     app.highlight_drag(frame);
     footer::draw(frame, root[2], app);
 
-    if let Some(picker) = &app.checkout {
-        picker.draw(frame, area, app);
-    }
-
-    if let Some(search) = &app.repo_search {
-        search.draw(frame, area, app);
-    }
-
-    if app.composer.is_some() {
+    if app.has_blocking_modal() {
+        app.hit_map.borrow_mut().clear_for_modal();
+    } else if app.composer.is_some() {
         app.hit_map.borrow_mut().regions.retain(|(_, target)| {
             matches!(target, ClickTarget::ComposerAddDraft | ClickTarget::ComposerSendNow)
         });
-    } else if app.overlay != Overlay::None {
-        app.hit_map.borrow_mut().regions.clear();
     }
 
-    match &app.overlay {
-        Overlay::None => {}
-        Overlay::Preview { scroll, edit } => batch::draw(frame, area, app, *scroll, edit.as_deref()),
-        Overlay::PullRequest => super::pr::draw(frame, area, app),
-        Overlay::Threads { selected, scroll } => threads::draw(frame, area, app, *selected, *scroll),
-        Overlay::Help { scroll } => draw_help_overlay(frame, area, app, *scroll),
-        Overlay::ScopeMenu { selected, commits } => {
-            draw_scope_menu_overlay(frame, area, app, *selected, commits);
-        }
-        Overlay::BranchPicker {
-            selected,
-            filter,
-            branches,
-        } => draw_branch_picker_overlay(frame, area, app, *selected, filter, branches),
-        Overlay::CommitPicker {
-            selected,
-            filter,
-            commits,
-            endpoint,
-        } => draw_commit_picker_overlay(frame, area, app, *selected, filter, commits, *endpoint),
-        Overlay::QuickSearch(qs) => draw_quick_search_overlay(frame, area, app, qs),
-        Overlay::AgentPicker { selected, panes } => {
-            draw_agent_picker_overlay(frame, area, app, *selected, panes);
-        }
-        Overlay::LspHover { info, selected_ref, scroll } => {
-            draw_lsp_hover_overlay(frame, area, app, info, *selected_ref, *scroll);
-        }
-        Overlay::LspDefinitions {
-            server_name,
-            symbol_hint,
-            locations,
-            selected,
-        } => {
-            draw_lsp_definitions_overlay(
-                frame,
-                area,
-                app,
+    if let Some(picker) = &app.checkout {
+        picker.draw(frame, area, app);
+    } else if let Some(search) = &app.repo_search {
+        search.draw(frame, area, app);
+    } else {
+        match &app.overlay {
+            Overlay::None => {}
+            Overlay::Preview { scroll, edit } => batch::draw(frame, area, app, *scroll, edit.as_deref()),
+            Overlay::PullRequest => super::pr::draw(frame, area, app),
+            Overlay::Threads { selected, scroll } => threads::draw(frame, area, app, *selected, *scroll),
+            Overlay::Help { scroll } => draw_help_overlay(frame, area, app, *scroll),
+            Overlay::ScopeMenu { selected, commits } => {
+                draw_scope_menu_overlay(frame, area, app, *selected, commits);
+            }
+            Overlay::BranchPicker {
+                selected,
+                filter,
+                branches,
+            } => draw_branch_picker_overlay(frame, area, app, *selected, filter, branches),
+            Overlay::CommitPicker {
+                selected,
+                filter,
+                commits,
+                endpoint,
+            } => draw_commit_picker_overlay(frame, area, app, *selected, filter, commits, *endpoint),
+            Overlay::QuickSearch(qs) => draw_quick_search_overlay(frame, area, app, qs),
+            Overlay::AgentPicker { selected, panes } => {
+                draw_agent_picker_overlay(frame, area, app, *selected, panes);
+            }
+            Overlay::LspHover { info, selected_ref, scroll } => {
+                draw_lsp_hover_overlay(frame, area, app, info, *selected_ref, *scroll);
+            }
+            Overlay::LspDefinitions {
                 server_name,
                 symbol_hint,
                 locations,
-                *selected,
-            );
+                selected,
+            } => {
+                draw_lsp_definitions_overlay(
+                    frame,
+                    area,
+                    app,
+                    server_name,
+                    symbol_hint,
+                    locations,
+                    *selected,
+                );
+            }
         }
     }
 }
@@ -1559,7 +1578,11 @@ fn draw_brief_banner(
     let (mut all_lines, step_ranges) = build_expanded_brief_lines(t, brief, inner_w.max(12));
     if let Some((start, end, _)) = app.guidance.step.and_then(|idx| step_ranges.get(idx)) {
         for line in &mut all_lines[*start..*end] {
-            line.style = line.style.bg(t.selected_unfocused_bg);
+            line.style = if t.uses_no_color() {
+                line.style.add_modifier(Modifier::REVERSED)
+            } else {
+                line.style.bg(t.selected_unfocused_bg)
+            };
         }
     }
     let max_scroll = all_lines.len().saturating_sub(inner_h);
@@ -1569,7 +1592,7 @@ fn draw_brief_banner(
     let title = if max_scroll > 0 {
         if brief.steps.is_empty() {
             format!(
-                " Agent Review Brief [b: collapse · wheel/Alt+↑↓: scroll {}/{}] ",
+                " Agent Review Brief [b: collapse · wheel/Ctrl+↑↓: scroll {}/{}] ",
                 scroll + 1,
                 max_scroll + 1
             )
@@ -2320,10 +2343,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                     format!("▸ {hidden_count} unchanged symbols hidden  (Enter/u to show)")
                 };
                 let style = if selected && focused {
-                    Style::default()
-                        .bg(t.selected_bg)
-                        .fg(t.selected_fg)
-                        .add_modifier(Modifier::BOLD)
+                    list_selection_style(t, true, true)
                 } else {
                     Style::default()
                         .fg(t.text_muted)
@@ -2335,7 +2355,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                         Span::styled(label, style),
                     ]))
                     .style(if selected && !focused {
-                        Style::default().bg(t.selected_unfocused_bg)
+                        list_selection_style(t, true, false)
                     } else {
                         Style::default()
                     }),
@@ -2561,10 +2581,7 @@ fn draw_diff_row_slice(
                     "  ⋯ Expand {line_count} unchanged line(s) · L{new_start}–{end_ln}  e +10  Enter all"
                 );
                 let style = if selected && focused {
-                    Style::default()
-                        .bg(t.selected_bg)
-                        .fg(t.selected_fg)
-                        .add_modifier(Modifier::BOLD)
+                    list_selection_style(t, true, true)
                 } else {
                     Style::default().fg(t.accent).add_modifier(Modifier::DIM)
                 };
@@ -2836,10 +2853,7 @@ fn draw_split_diff_rows(
                         "  ⋯ Expand {line_count} unchanged line(s) · L{new_start}–{end_ln}  e +10  Enter all"
                     );
                     let style = if selected && focused {
-                        Style::default()
-                            .bg(t.selected_bg)
-                            .fg(t.selected_fg)
-                            .add_modifier(Modifier::BOLD)
+                        list_selection_style(t, true, true)
                     } else {
                         Style::default().fg(t.accent).add_modifier(Modifier::DIM)
                     };
@@ -3407,6 +3421,9 @@ fn styled_spans_to_ratatui(
                     st = st.bg(bg);
                 }
                 st = st.add_modifier(Modifier::BOLD);
+                if t.uses_no_color() {
+                    st = st.add_modifier(Modifier::UNDERLINED);
+                }
             } else if let Some(bg) = base_bg {
                 st = st.bg(bg);
             }
@@ -3946,6 +3963,15 @@ fn compute_visual_scroll(selected: usize, row_heights: &[usize], visible_height:
 }
 
 fn thread_row_selection_style(t: &Theme, selected: bool, focused: bool) -> Style {
+    if t.uses_no_color() {
+        return if selected && focused {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else if selected {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+    }
     if selected && focused {
         Style::default().bg(t.selected_bg).fg(t.selected_fg)
     } else if selected {
@@ -4156,7 +4182,7 @@ fn draw_branch_picker_overlay(
     let inner = Popup::picker(area, 84).draw(frame, app, title, hint,
         filtered.len().max(1) + 1 + gap as usize);
     let chunks = Layout::vertical([Constraint::Length(1 + gap), Constraint::Min(1)]).split(inner);
-    frame.render_widget(popup::query(t, filter, "Filter by branch name", inner.width), chunks[0]);
+    popup::render_query(frame, chunks[0], t, filter, "Filter by branch name");
     if filtered.is_empty() {
         frame.render_widget(
             Paragraph::new(" No matching branches.").style(Style::default().fg(t.text_muted)),
@@ -4234,7 +4260,13 @@ fn draw_commit_picker_overlay(
     let inner = Popup::picker(area, 98).draw(frame, app, &title, hint,
         filtered.len().max(1) + 1 + gap as usize);
     let chunks = Layout::vertical([Constraint::Length(1 + gap), Constraint::Min(1)]).split(inner);
-    frame.render_widget(popup::query(t, filter, "Filter by SHA, message or author", inner.width), chunks[0]);
+    popup::render_query(
+        frame,
+        chunks[0],
+        t,
+        filter,
+        "Filter by SHA, message or author",
+    );
     if filtered.is_empty() {
         frame.render_widget(
             Paragraph::new(" No matching commits.").style(Style::default().fg(t.text_muted)),
@@ -4321,7 +4353,7 @@ fn draw_quick_search_overlay(
     };
     let hint = match qs.mode {
         SearchMode::Files => "Tab content   Enter open   Esc",
-        _ if width >= 59 => "Tab files   Alt+C case   Alt+D changed   Enter jump   Esc",
+        _ if width >= 59 => "Tab files   Ctrl+R case   Ctrl+D changed   Enter jump   Esc",
         _ => "Tab files   Enter jump   Esc",
     };
     let distinct_files = content_matches.iter().enumerate()
@@ -4428,7 +4460,7 @@ fn draw_quick_search_overlay(
         SearchMode::Find => "Find in this file",
         SearchMode::Content => "Search changed files",
     };
-    frame.render_widget(popup::query(t, &qs.query, placeholder, inner.width), chunks[1]);
+    popup::render_query(frame, chunks[1], t, &qs.query, placeholder);
 
     // Row 2+: Results list.
     let list_area = chunks[2];
@@ -4856,11 +4888,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
     } else {
         "Ctrl+Shift+R"
     };
-    let send_now_key = if cfg!(target_os = "macos") {
-        "Cmd/Ctrl+Enter"
-    } else {
-        "Ctrl+Enter"
-    };
+    let send_now_key = "Ctrl+Enter/Ctrl+S";
 
     let inner = popup.capacity();
     let inner_w = inner.width as usize;
@@ -4918,7 +4946,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
             Line::from("  Ctrl+P / /      Quick open any repo file & symbols / Content search (}/{} next/prev)"),
             Line::from("  v / Shift+Tab   Scope menu / Cycle scope    B: Branch   C: Commit"),
             Line::from("  b / 1..9 / I    Toggle Brief / Jump brief step / Focus-only filter"),
-            Line::from("  gd / F12 / K    LSP Go to Definition (Ctrl+T/Alt+← back) / Hover + Refs"),
+            Line::from("  gd / F12 / K    LSP Go to Definition (Ctrl+T / gb back) / Hover + Refs"),
             Line::from("  Space / V       Mark reviewed (symbol/file/folder) / Mark active file"),
             Line::from(format!(
                 "  c / Q / x       Comment (Enter=draft, {send_now_key}=send) / Question / Instant Explain"
@@ -4950,6 +4978,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize
         ("ga  gn gN", "Agent notes · next / previous"),
         ("gq gx", "Ask / dismiss note · PgUp/PgDn scroll"),
         ("gw gW", "Next / previous Brief step"),
+        ("Ctrl+↑/↓", "Scroll expanded Brief"),
         ("e Enter", "Reveal 10 lines / whole context gap"),
         ("g] g[", "Next / previous unreviewed"),
         ("gt", "Show/hide tests · saved per repo"),
@@ -6037,15 +6066,11 @@ mod tests {
         assert_eq!(app.active_symbol().unwrap().id, "verify_token");
     }
 
-    fn render_to_string(app: &App, width: u16, height: u16) -> String {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|frame| draw(frame, app)).unwrap();
-        let buf = terminal.backend().buffer();
+    fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
         let mut out = String::new();
-        for y in 0..height {
+        for y in 0..buf.area.height {
             let mut x = 0;
-            while x < width {
+            while x < buf.area.width {
                 let symbol = buf[(x, y)].symbol();
                 out.push_str(symbol);
                 x = x.saturating_add(symbol.width().max(1) as u16);
@@ -6053,6 +6078,13 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    fn render_to_string(app: &App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        buffer_to_string(terminal.backend().buffer())
     }
 
     fn git_cmd(dir: &std::path::Path) -> Command {
@@ -6207,8 +6239,16 @@ mod tests {
             app.overlay = Overlay::CommitPicker {
                 selected: 0, endpoint: None, filter: "界".repeat(120) + "tail", commits: Vec::new()
             };
-            let screen = render_to_string(&app, w, h);
-            assert!(screen.contains("tail▏") && screen.contains("No matching commits."), "{screen}");
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| draw(f, &app)).unwrap();
+            let screen = buffer_to_string(terminal.backend().buffer());
+            assert!(
+                screen.contains("tail") && !screen.contains('▏') && screen.contains("No matching commits."),
+                "{screen}"
+            );
+            let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+            let pos = terminal.get_cursor_position().unwrap();
+            assert!(crate::tui::rect_contains(modal, pos.x, pos.y));
         }
     }
 
@@ -7414,6 +7454,7 @@ mod tests {
         assert_eq!(app.overlay, Overlay::None);
 
         // 6. Scroll wheel in Main viewport moves cursor by 3 rows.
+        let _ = render_to_string(&app, 130, 36);
         app.diff_cursor = 0;
         let main_rect = app.hit_map.borrow().main_area.unwrap();
         app.handle_mouse(MouseEvent {
@@ -8257,6 +8298,19 @@ mod tests {
             Some("block:pane-A"),
             "live process must always target its own REX_BLOCK, never a stale disk block_id"
         );
+        // When $REX_BLOCK is unset (current_block is None), persisted state.rex.review_block_id
+        // must NEVER be targeted for live outer titles or VT palette RPCs.
+        let prev_rex = app.rex.take();
+        app.rex = Some(crate::rex::RexClient {
+            rex_bin: std::path::PathBuf::from("rex"),
+            current_block: None,
+        });
+        assert_eq!(
+            app.review_block_id(),
+            None,
+            "unset REX_BLOCK must not fall back to persisted review_block_id"
+        );
+        app.rex = prev_rex;
         assert_eq!(
             app.state.scope,
             DiffScope::LastCommit,
@@ -10086,5 +10140,494 @@ EOF\n",
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         assert!(app.nav.advance && app.status_message.is_none());
+    }
+
+    #[test]
+    fn all_ten_text_inputs_position_hardware_cursor_without_fake_bar_glyphs() {
+        let (_tmp, mut app) = sample_app_with_source_file(110);
+        let key = |code, mods| KeyEvent::new(code, mods);
+        let assert_cursor_clean = |app: &App, label: &str| -> (String, ratatui::layout::Position) {
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
+            let screen = buffer_to_string(terminal.backend().buffer());
+            assert!(
+                !screen.contains('▏'),
+                "{label} must never draw static ▏ cursor glyph:\n{screen}"
+            );
+            let pos = terminal.get_cursor_position().unwrap();
+            assert!(
+                pos.x < 100 && pos.y < 30,
+                "{label} cursor out of bounds: {pos:?}"
+            );
+            (screen, pos)
+        };
+
+        assert!(!app.has_active_text_input());
+
+        // 1. InlineComposer with wide CJK and pasted tab expanded to 4 spaces.
+        app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(app.has_active_text_input());
+        app.handle_paste("界\t端".into());
+        assert_eq!(app.composer.as_ref().unwrap().body, "界    端");
+        // Reject ALT and SUPER chars in composer.
+        app.handle_key(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.handle_key(key(KeyCode::Char('v'), KeyModifiers::SUPER));
+        assert_eq!(app.composer.as_ref().unwrap().body, "界    端");
+        let (screen, pos) = assert_cursor_clean(&app, "InlineComposer");
+        assert!(screen.contains("界    端") && !screen.contains("Cmd/Ctrl"));
+        assert!(pos.x > 0 && pos.y > 0);
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.has_active_text_input());
+
+        // 2. Footer path filter (nav.draft) with NFD combining mark.
+        app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.has_active_text_input());
+        app.handle_paste("cafe\u{0301}\t".into());
+        let (_, pos) = assert_cursor_clean(&app, "nav.draft");
+        assert_eq!(pos.y, 29);
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 3. Footer :line (goto_line) rejects modified digits and places hardware cursor.
+        app.handle_key(key(KeyCode::Char(':'), KeyModifiers::NONE));
+        assert!(app.has_active_text_input());
+        app.handle_key(key(KeyCode::Char('4'), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('2'), KeyModifiers::ALT));
+        app.handle_key(key(KeyCode::Char('9'), KeyModifiers::SUPER));
+        let (screen, pos) = assert_cursor_clean(&app, "goto_line");
+        assert!(screen.contains("Go to line  :4") && !screen.contains(":42") && !screen.contains(":49"));
+        assert_eq!(pos.y, 29);
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 4. QuickSearch (Files, Content, Find) + Ctrl+R / Ctrl+D toggles.
+        app.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(app.has_active_text_input());
+        app.handle_paste("e\u{0301}abc".into());
+        let (_, pos_files) = assert_cursor_clean(&app, "QuickSearch::Files");
+        let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        assert!(crate::tui::rect_contains(modal, pos_files.x, pos_files.y));
+        app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let Overlay::QuickSearch(ref qs) = app.overlay else {
+            panic!("expected QuickSearch");
+        };
+        assert!(qs.case_sensitive && qs.changed_only);
+        let (screen, pos_content) = assert_cursor_clean(&app, "QuickSearch::Content");
+        assert!(screen.contains("Ctrl+R case") && screen.contains("Ctrl+D changed"));
+        assert!(crate::tui::rect_contains(modal, pos_content.x, pos_content.y));
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        app.handle_key(key(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(app.has_active_text_input());
+        let (_, pos_find) = assert_cursor_clean(&app, "QuickSearch::Find");
+        let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        assert!(crate::tui::rect_contains(modal, pos_find.x, pos_find.y));
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 5. BranchPicker.
+        app.overlay = Overlay::BranchPicker {
+            selected: 0,
+            filter: "main\u{0301}".into(),
+            branches: Vec::new(),
+        };
+        assert!(app.has_active_text_input());
+        let (_, pos) = assert_cursor_clean(&app, "BranchPicker");
+        let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        assert!(crate::tui::rect_contains(modal, pos.x, pos.y));
+        app.overlay = Overlay::None;
+
+        // 6. CommitPicker.
+        app.overlay = Overlay::CommitPicker {
+            selected: 0,
+            filter: "abc".into(),
+            commits: Vec::new(),
+            endpoint: None,
+        };
+        assert!(app.has_active_text_input());
+        let (_, pos) = assert_cursor_clean(&app, "CommitPicker");
+        let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        assert!(crate::tui::rect_contains(modal, pos.x, pos.y));
+        app.overlay = Overlay::None;
+
+        // 7. RepoSearch + Ctrl+R case toggle.
+        app.handle_key(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.has_active_text_input());
+        app.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Char('z'), KeyModifiers::SUPER));
+        let (screen, pos) = assert_cursor_clean(&app, "RepoSearch");
+        assert!(screen.contains("Ctrl+R Aa"));
+        let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        assert!(crate::tui::rect_contains(modal, pos.x, pos.y));
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 8. Preview overall-note editor: 4 rows reserved, trailing spaces preserved, real cursor.
+        app.overlay = Overlay::Preview {
+            scroll: 0,
+            edit: Some("hello   ".into()),
+        };
+        assert!(app.has_active_text_input());
+        app.handle_key(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.handle_key(key(KeyCode::Char('y'), KeyModifiers::SUPER));
+        let Overlay::Preview { edit: Some(ref note), .. } = app.overlay else {
+            panic!("expected Preview edit");
+        };
+        assert_eq!(note, "hello   ");
+        let (screen, pos) = assert_cursor_clean(&app, "Preview::edit");
+        let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        assert!(screen.contains("hello   "));
+        assert!(crate::tui::rect_contains(modal, pos.x, pos.y));
+        assert_eq!(modal.y, 30 / 6);
+        // Push cursor to exact right edge of inner body width -> wraps to next row cleanly.
+        let inner_w = popup::Popup::picker(Rect::new(0, 0, 100, 30), 96).capacity().width as usize;
+        app.overlay = Overlay::Preview {
+            scroll: 0,
+            edit: Some("a".repeat(inner_w)),
+        };
+        let (_, wrapped_pos) = assert_cursor_clean(&app, "Preview::edit right edge");
+        assert!(wrapped_pos.y > pos.y && wrapped_pos.x < modal.right());
+        app.overlay = Overlay::None;
+
+        // 9. PR lookup: preserves spaces on paste, rejects modified chars, top-anchored Popup::picker.
+        app.overlay = Overlay::PullRequest;
+        assert!(!app.has_active_text_input());
+        let _ = render_to_string(&app, 100, 30);
+        let pr_y_before = app.hit_map.borrow().overlay_modal_area.unwrap().y;
+        assert_eq!(pr_y_before, 30 / 6);
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.has_active_text_input());
+        app.handle_paste(" 123 ".into());
+        app.handle_key(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.handle_key(key(KeyCode::Char('v'), KeyModifiers::SUPER));
+        let (screen, pos) = assert_cursor_clean(&app, "PR lookup");
+        let pr_modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        assert_eq!(pr_modal.y, pr_y_before);
+        assert!(screen.contains("PR   123 "));
+        assert!(crate::tui::rect_contains(pr_modal, pos.x, pos.y));
+        app.overlay = Overlay::None;
+
+        // 10. Standalone workspace repo picker (draw_repo_picker_frame): <40x10 guard + Popup::picker + cursor.
+        let discovered = [crate::vcs::DiscoveredRepo {
+            name: "alpha".into(),
+            rel_path: "alpha".into(),
+            path: "/tmp/alpha".into(),
+            vcs: VcsKind::Git,
+            dirty_count: 2,
+        }];
+        let refs: Vec<&_> = discovered.iter().collect();
+        let mut small = Terminal::new(TestBackend::new(39, 9)).unwrap();
+        small
+            .draw(|f| {
+                crate::tui::draw_repo_picker_frame(
+                    f,
+                    std::path::Path::new("/tmp"),
+                    &refs,
+                    "",
+                    0,
+                    &Theme::no_color(),
+                );
+            })
+            .unwrap();
+        assert!(buffer_to_string(small.backend().buffer()).contains("Resize to 40×10"));
+
+        let mut picker_term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        picker_term
+            .draw(|f| {
+                crate::tui::draw_repo_picker_frame(
+                    f,
+                    std::path::Path::new("/tmp"),
+                    &refs,
+                    "alp",
+                    0,
+                    &Theme::no_color(),
+                );
+            })
+            .unwrap();
+        let picker_screen = buffer_to_string(picker_term.backend().buffer());
+        assert!(picker_screen.contains("alpha") && !picker_screen.contains('▏'));
+        let picker_pos = picker_term.get_cursor_position().unwrap();
+        assert!(picker_pos.x < 90 && picker_pos.y < 24);
+    }
+
+    #[test]
+    fn no_color_theme_emits_zero_rgb_and_uses_reversed_selection_everywhere() {
+        let (_tmp, mut app) = sample_app_with_source_file(120);
+        app.theme = Theme::no_color();
+        app.state.brief = Some(ReviewBrief {
+            summary: "Overview".into(),
+            steps: vec![crate::model::BriefStep {
+                file: "src/main.rs".into(),
+                symbol: None,
+                note: "Inspect entry".into(),
+                group: None,
+            }],
+            annotations: Vec::new(),
+            risks: Vec::new(),
+            checks_run: Vec::new(),
+            updated_at: 0,
+        });
+        app.brief_expanded = true;
+        app.guidance.step = Some(0);
+
+        let assert_no_color_and_reversed = |buf: &ratatui::buffer::Buffer, label: &str| {
+            let mut saw_reversed = false;
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    let cell = &buf[(x, y)];
+                    assert_eq!(
+                        cell.fg,
+                        Color::Reset,
+                        "{label}: non-Reset fg {:?} at ({x},{y})",
+                        cell.fg
+                    );
+                    assert_eq!(
+                        cell.bg,
+                        Color::Reset,
+                        "{label}: non-Reset bg {:?} at ({x},{y})",
+                        cell.bg
+                    );
+                    if cell.modifier.contains(Modifier::REVERSED) {
+                        saw_reversed = true;
+                    }
+                }
+            }
+            assert!(saw_reversed, "{label}: expected Modifier::REVERSED selection");
+        };
+
+        // Main screen with FileRail + Brief active step.
+        let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert_no_color_and_reversed(term.backend().buffer(), "Main + Brief");
+
+        // QuickSearch popup.
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert_no_color_and_reversed(term.backend().buffer(), "QuickSearch");
+        app.overlay = Overlay::None;
+
+        // Preview popup.
+        app.open_preview();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert_no_color_and_reversed(term.backend().buffer(), "Preview");
+        app.overlay = Overlay::None;
+
+        // Markdown preview selected row.
+        app.diffs[0].path = "README.md".into();
+        app.file_lines_cache.insert(
+            "README.md".into(),
+            vec!["# Title".into(), "Body line".into()],
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.preview.is_some());
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert_no_color_and_reversed(term.backend().buffer(), "Markdown preview");
+    }
+
+    #[test]
+    fn modals_block_click_through_and_markdown_title_click_keeps_preview_open() {
+        let (_tmp, mut app) = sample_app_with_source_file(120);
+        let mut second = app.diffs[0].clone();
+        second.path = "src/other.rs".into();
+        let second_idx = app.diffs.len();
+        app.diffs.push(second);
+
+        let _ = render_to_string(&app, 120, 30);
+        let rail_file1 = find_hit_rect(&app, |t| {
+            matches!(t, ClickTarget::RailFileSelect { file_idx, .. } if *file_idx == second_idx)
+        });
+        let scope_pill = find_hit_rect(&app, |t| matches!(t, ClickTarget::OpenScopeMenu));
+
+        // 1. goto_line blocks background rail & header clicks.
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        let _ = render_to_string(&app, 120, 30);
+        app.handle_mouse(click_left(rail_file1.x + 1, rail_file1.y));
+        app.handle_mouse(click_left(scope_pill.x + 1, scope_pill.y));
+        assert_eq!(app.active_file_idx, 0);
+        assert_eq!(app.overlay, Overlay::None);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 2. RepoSearch clears underlying hit map & blocks click-through.
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        let _ = render_to_string(&app, 120, 30);
+        {
+            let map = app.hit_map.borrow();
+            assert!(map.rail_area.is_none());
+            assert!(map.main_area.is_none());
+            assert!(map.brief_area.is_none());
+            assert!(map.code_rows.is_empty());
+        }
+        app.handle_mouse(click_left(0, 0));
+        assert!(app.repo_search.is_none());
+        assert_eq!(app.active_file_idx, 0);
+
+        // 3. Checkout picker clears underlying hit map & rejects modified keys.
+        let wt_tmp = tempfile::tempdir().unwrap();
+        let wt_root = wt_tmp.path().join("primary");
+        std::fs::create_dir_all(&wt_root).unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                git_cmd(&wt_root)
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                    ])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        run(&["init", "-b", "main"]);
+        std::fs::write(wt_root.join("a.rs"), "fn a() {}\n").unwrap();
+        run(&["add", "a.rs"]);
+        run(&["commit", "-m", "init"]);
+        run(&["worktree", "add", "-b", "feat", "../wt2"]);
+        let wt_repo = crate::vcs::detect_repo(&wt_root).unwrap();
+        let wt_state = Store::fresh(
+            wt_repo.root.to_str().unwrap(),
+            wt_repo.vcs,
+            DiffScope::LastCommit,
+            None,
+        );
+        let mut wt_app = crate::tui::prepare_app(wt_repo, None, wt_state, LaunchOptions::default()).unwrap();
+        wt_app.handle_key(KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT));
+        assert!(wt_app.has_active_text_input() && wt_app.has_blocking_modal());
+        wt_app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        wt_app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::SUPER));
+        let _ = render_to_string(&wt_app, 100, 28);
+        assert!(wt_app.hit_map.borrow().rail_area.is_none());
+        assert!(wt_app.hit_map.borrow().main_area.is_none());
+        wt_app.handle_mouse(click_left(0, 0));
+        assert!(wt_app.checkout.is_none());
+
+        // 4. Overlay click arms gate on BOTH active variant AND modal_area bounds.
+        app.overlay = Overlay::Help { scroll: 0 };
+        let _ = render_to_string(&app, 120, 30);
+        let modal = app.hit_map.borrow().overlay_modal_area.unwrap();
+        app.hit_map.borrow_mut().push(
+            Rect::new(modal.x + 1, modal.y + 1, 5, 1),
+            ClickTarget::QuickSearchToggleCase,
+        );
+        app.handle_mouse(click_left(modal.x + 2, modal.y + 1));
+        assert!(matches!(app.overlay, Overlay::Help { .. }));
+        app.overlay = Overlay::None;
+
+        // 5. Markdown preview title-row click keeps preview open and does not fall through.
+        app.diffs[0].path = "README.md".into();
+        app.file_lines_cache.insert(
+            "README.md".into(),
+            vec!["# Heading".into(), "Line 2".into()],
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let _ = render_to_string(&app, 120, 30);
+        let main_area = app.hit_map.borrow().main_area.unwrap();
+        app.handle_mouse(click_left(main_area.x + 4, main_area.y));
+        assert!(
+            app.preview.is_some(),
+            "clicking Markdown preview title row must not close preview"
+        );
+    }
+
+    #[test]
+    fn preview_is_top_anchored_ctrl_shortcuts_work_and_state_only_reload_preserves_markdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run = |args: &[&str]| {
+            assert!(
+                git_cmd(root)
+                    .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        run(&["init", "-b", "main"]);
+        std::fs::write(root.join("README.md"), "# Hello\n\nInitial body.\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "initial"]);
+        std::fs::write(root.join("README.md"), "# Hello\n\nUpdated body.\n").unwrap();
+
+        let repo = crate::vcs::detect_repo(root).unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let store = Store::with_root(state_dir.path().to_path_buf());
+        let state = store
+            .load_or_create(
+                repo.root.to_str().unwrap(),
+                repo.vcs,
+                Some("main".into()),
+                Some(DiffScope::Uncommitted),
+            )
+            .unwrap();
+        let mut app = crate::tui::prepare_app(repo, Some(store), state, LaunchOptions::default()).unwrap();
+
+        // Ctrl+S sends composer without requiring Cmd/Ctrl+Enter.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.handle_paste("Check this".into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.composer.is_none());
+        assert_eq!(app.state.threads.len(), 1);
+        assert!(matches!(app.overlay, Overlay::Preview { .. }));
+
+        // Preview stays top-anchored across expand/collapse.
+        let _ = render_to_string(&app, 100, 30);
+        let y_collapsed = app.hit_map.borrow().overlay_modal_area.unwrap().y;
+        assert_eq!(y_collapsed, 30 / 6);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = render_to_string(&app, 100, 30);
+        let y_expanded = app.hit_map.borrow().overlay_modal_area.unwrap().y;
+        assert_eq!(y_expanded, y_collapsed);
+        app.overlay = Overlay::None;
+
+        // Ctrl+Down / Ctrl+Up and Ctrl+J / Ctrl+K scroll expanded Brief without Alt.
+        app.state.brief = Some(ReviewBrief {
+            summary: (1..=30).map(|i| format!("Line {i} of brief")).collect::<Vec<_>>().join("\n"),
+            steps: Vec::new(),
+            annotations: Vec::new(),
+            risks: Vec::new(),
+            checks_run: Vec::new(),
+            updated_at: 0,
+        });
+        app.brief_expanded = true;
+        let _ = render_to_string(&app, 80, 24);
+        assert!(app.hit_map.borrow().brief_max_scroll > 0);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert!(app.brief_scroll > 0);
+        let after_down = app.brief_scroll;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert!(app.brief_scroll > after_down);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.brief_scroll, after_down);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(app.brief_scroll, 0);
+        app.brief_expanded = false;
+
+        // State-only reload preserves Markdown preview when file content is unchanged,
+        // and closes preview when file content changes on disk.
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.preview.is_some());
+        app.store
+            .as_ref()
+            .unwrap()
+            .mutate(app.state.id.as_str(), |disk| {
+                disk.name = Some("Updated externally".into());
+                Ok(())
+            })
+            .unwrap();
+        app.reload_state_only();
+        assert!(
+            app.preview.is_some(),
+            "state-only reload must preserve Markdown preview when file is unchanged"
+        );
+        assert_eq!(app.state.name.as_deref(), Some("Updated externally"));
+
+        std::fs::write(root.join("README.md"), "# Hello\n\nChanged on disk!\n").unwrap();
+        app.reload_state_only();
+        assert!(
+            app.preview.is_none(),
+            "state-only reload must close Markdown preview if file content changed"
+        );
     }
 }

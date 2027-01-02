@@ -1,9 +1,10 @@
-use super::render::popup::{self, Popup};
+use super::input;
+use super::render::popup::Popup;
 use super::{App, ClickTarget, DiffLayout, DiffRow, Overlay, SplitRow, apply_delta, render};
 use crate::forge::{Forge, GitHub, Location, PullRequest, PullRequestTarget};
 use crate::theme::Theme;
 use anyhow::Result;
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -157,10 +158,12 @@ impl Panel {
     pub(super) fn paste(&mut self, text: &str) {
         if let Some(lookup) = &mut self.lookup {
             lookup.error = None;
-            lookup
-                .input
-                .push_str(text.trim().lines().next().unwrap_or_default());
+            lookup.input.push_str(&input::clean_paste(text, false));
         }
+    }
+
+    pub(super) fn has_lookup(&self) -> bool {
+        self.lookup.is_some()
     }
 
     pub(super) fn resize(&mut self, width: u16, theme: &Theme) {
@@ -234,10 +237,10 @@ impl App {
         true
     }
 
-    pub(super) fn pr_key(&mut self, key: KeyCode) {
+    pub(super) fn pr_key(&mut self, key: KeyEvent) {
         if let Some(lookup) = &mut self.pr.lookup {
             lookup.error = None;
-            match key {
+            match key.code {
                 KeyCode::Esc => self.pr.lookup = None,
                 KeyCode::Enter => match lookup.input.parse() {
                     Ok(target) => self.fetch_pr(target),
@@ -246,12 +249,15 @@ impl App {
                 KeyCode::Backspace => {
                     lookup.input.pop();
                 }
-                KeyCode::Char(c) if !c.is_control() => lookup.input.push(c),
-                _ => {}
+                _ => {
+                    if let Some(c) = input::accepts_text_char(key) {
+                        lookup.input.push(c);
+                    }
+                }
             }
             return;
         }
-        match key {
+        match key.code {
             KeyCode::Char('P' | 'q') | KeyCode::Esc => self.overlay = Overlay::None,
             KeyCode::Char('/') => self.pr.lookup = Some(Lookup::default()),
             KeyCode::Char('r') if !self.pr.loading() => self.fetch_pr(self.pr.target.clone()),
@@ -259,7 +265,7 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => self.pr.scroll(-1),
             KeyCode::PageDown | KeyCode::PageUp | KeyCode::Char(' ') => {
                 let height = self.hit_map.borrow().popup_height.saturating_sub(1).max(1) as isize;
-                self.pr.scroll(if key == KeyCode::PageUp {
+                self.pr.scroll(if key.code == KeyCode::PageUp {
                     -height
                 } else {
                     height
@@ -270,7 +276,7 @@ impl App {
                     return;
                 };
                 page.notice = None;
-                match key {
+                match key.code {
                     KeyCode::Char('g') | KeyCode::Home => page.cursor = 0,
                     KeyCode::Char('G') | KeyCode::End => {
                         page.cursor = page.lines.len().saturating_sub(1)
@@ -289,7 +295,7 @@ impl App {
                             page.cursor = super::next_wrapping_pos(
                                 &starts,
                                 page.cursor,
-                                key == KeyCode::Char('n'),
+                                key.code == KeyCode::Char('n'),
                             );
                         }
                     }
@@ -366,7 +372,7 @@ impl App {
 }
 
 pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let popup = Popup::new(area, 112);
+    let popup = Popup::picker(area, 112);
     let t = &app.theme;
     let mut title = " Pull request ".to_string();
     let mut hint = " / find PR · r refresh · Esc close ".to_string();
@@ -413,9 +419,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let label = "PR  ";
         let area = Rect { height: 1, ..inner };
         let max = usize::from(area.width.saturating_sub(label.width() as u16 + 1));
-        let input = lookup.input.as_str();
-        let value = popup::tail(input, max);
-        let field = if input.is_empty() {
+        let input_text = lookup.input.as_str();
+        let (value, value_w) = input::tail_graphemes(input_text, max);
+        let field = if input_text.is_empty() {
             Span::styled(
                 "Number or pull request URL",
                 Style::default().fg(t.text_muted),
@@ -424,11 +430,18 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled(value, Style::default().fg(t.text))
         };
         let line = Line::from(vec![Span::styled(label, border), field]);
-        frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(t.selected_unfocused_bg)),
+        let row_style = if t.uses_no_color() {
+            Style::default().add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::default().bg(t.selected_unfocused_bg)
+        };
+        frame.render_widget(Paragraph::new(line).style(row_style), area);
+        input::set_hardware_cursor(
+            frame,
             area,
+            area.x.saturating_add(label.width() as u16 + value_w),
+            area.y,
         );
-        frame.set_cursor_position((area.x + (label.width() + value.width()) as u16, area.y));
         inner.y += 1;
         inner.height -= 1;
     }
@@ -456,11 +469,14 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 Paragraph::new("▸").style(border),
                 Rect::new(row.x - 1, row.y, 1, 1),
             );
-            paragraph = paragraph.style(
+            let sel_style = if t.uses_no_color() {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
                 Style::default()
                     .bg(t.selected_unfocused_bg)
-                    .add_modifier(Modifier::BOLD),
-            );
+                    .add_modifier(Modifier::BOLD)
+            };
+            paragraph = paragraph.style(sel_style);
         }
         frame.render_widget(paragraph, row);
     }
