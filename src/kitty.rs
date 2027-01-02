@@ -806,6 +806,7 @@ fn decode_and_resize_png(
 }
 
 /// Maximum pixel count allowed in an uncompressed RGBA pixel-diff canvas (4096×4096 = 64 MiB).
+#[cfg(feature = "kitty-images")]
 const MAX_PIXEL_DIFF_PIXELS: u64 = 4096 * 4096;
 
 /// Builds an RGBA pixel-diff PNG comparing `old_bytes` and `new_bytes`, dimming unchanged
