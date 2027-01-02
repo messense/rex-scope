@@ -520,8 +520,11 @@ mod tests {
         let buf = terminal.backend().buffer();
         let mut output = String::new();
         for y in 0..height {
-            for x in 0..width {
-                output.push_str(buf[(x, y)].symbol());
+            let mut x = 0;
+            while x < width {
+                let symbol = buf[(x, y)].symbol();
+                output.push_str(symbol);
+                x = x.saturating_add(symbol.width().max(1) as u16);
             }
             output.push('\n');
         }
@@ -544,6 +547,8 @@ mod tests {
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .args([
                     "-c",
                     "user.name=Test",

@@ -129,11 +129,6 @@ impl App {
         }
         self.guidance.visible = !self.guidance.visible;
         self.guidance.scroll = 0;
-        if self.guidance.visible {
-            self.show_status("Agent notes visible".into());
-        } else {
-            self.clear_status();
-        }
         true
     }
 

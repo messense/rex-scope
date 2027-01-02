@@ -1,29 +1,44 @@
 use ratatui::Frame;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
+use std::cell::Cell;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
     App, ClickTarget, MouseButton, MouseEvent, MouseEventKind, NARROW_WIDTH_THRESHOLD, Rect,
-    RexClient, rect_contains,
+    RexClient, ThreadIntent, rect_contains,
 };
 
 #[derive(Default)]
 pub(super) struct DisplayState {
     rail_width: Option<u16>,
+    natural_rail_width: Cell<u16>,
     pub(super) drag: Option<Drag>,
     pub(super) wrap_override: Option<bool>,
     pub(super) wrap_offset: usize,
 }
 
 impl DisplayState {
+    pub(super) fn set_natural_width(&self, width: u16) {
+        self.natural_rail_width.set(width);
+    }
+
+    pub(super) fn set_manual_rail_width(&mut self, width: Option<u16>) {
+        self.rail_width = width;
+    }
+
     pub(super) fn rail_width(&self, width: u16) -> u16 {
         let scaled = |percent| (u32::from(width) * percent / 100u32) as u16;
+        let natural = self.natural_rail_width.get();
         let default = if width >= NARROW_WIDTH_THRESHOLD {
-            scaled(26).clamp(25, 34)
+            let max_auto = scaled(36).clamp(25, 42);
+            natural.max(scaled(24)).clamp(25, max_auto)
+        } else if width >= 76 {
+            let max_auto = width.saturating_sub(48).clamp(24, 32);
+            natural.max(scaled(28)).clamp(24, max_auto)
         } else {
-            scaled(25).clamp(16, 22)
+            scaled(28).clamp(16, max_width(width))
         };
         self.rail_width
             .unwrap_or(default)
@@ -74,6 +89,7 @@ impl App {
             let header = self.header_at_cursor();
             self.rail_override = visible;
             self.display.rail_width = size;
+            self.clear_selection();
             if let Some(line) = line {
                 self.position_diff_cursor_at_line(line);
             } else if let Some(idx) = header {
@@ -99,15 +115,22 @@ impl App {
         old != self.display.wrap_offset
     }
 
+    pub(super) fn persist_rail_width(&mut self, width: Option<u16>) {
+        if let Some(store) = &self.store
+            && let Err(err) = store.set_rail_width(&self.state.repo_root, width)
+        {
+            self.show_status(format!("Could not remember rail width: {err}"));
+        }
+    }
+
     pub(super) fn resize_rail(&mut self, delta: i16) {
         let width = self
             .display
             .rail_width(self.last_width)
-            .saturating_add_signed(delta);
-        self.change_rail(
-            self.rail_override,
-            Some(width.clamp(16, max_width(self.last_width))),
-        );
+            .saturating_add_signed(delta)
+            .clamp(16, max_width(self.last_width));
+        self.change_rail(self.rail_override, Some(width));
+        self.persist_rail_width(Some(width));
     }
 
     pub(super) fn handle_display_mouse(&mut self, mouse: MouseEvent, rail: Option<Rect>) -> bool {
@@ -116,11 +139,22 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.display.drag = None;
                 if rail.is_some_and(|r| {
-                    mouse.column.saturating_add(1) == r.right()
+                    r.width >= 8
+                        && mouse.column >= r.right().saturating_sub(2)
+                        && mouse.column <= r.right()
                         && (r.y..r.bottom()).contains(&mouse.row)
                 }) {
+                    let click = self
+                        .hit_map
+                        .borrow()
+                        .hit_test(mouse.column, mouse.row)
+                        .cloned();
                     self.display.wrap_offset = 0;
-                    self.display.drag = Some(Drag::Rail);
+                    self.display.drag = Some(Drag::Rail {
+                        start_col: mouse.column,
+                        moved: false,
+                        click,
+                    });
                     return true;
                 }
                 let map = self.hit_map.borrow();
@@ -150,22 +184,56 @@ impl App {
                 false
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                let mut next_rail_size = None;
                 match &mut self.display.drag {
-                    Some(Drag::Rail) => {
-                        let size = mouse
-                            .column
-                            .saturating_add(1)
-                            .clamp(16, max_width(self.last_width));
-                        self.change_rail(self.rail_override, Some(size));
+                    Some(Drag::Rail {
+                        start_col, moved, ..
+                    }) => {
+                        if *moved || mouse.column != *start_col {
+                            *moved = true;
+                            next_rail_size = Some(
+                                mouse
+                                    .column
+                                    .saturating_add(1)
+                                    .clamp(16, max_width(self.last_width)),
+                            );
+                        }
                     }
                     Some(Drag::Text { end, .. }) => *end = position,
                     None => return false,
+                }
+                if let Some(size) = next_rail_size {
+                    self.change_rail(self.rail_override, Some(size));
                 }
                 true
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 match self.display.drag.take() {
-                    Some(Drag::Rail) => {}
+                    Some(Drag::Rail { moved, click, .. }) => {
+                        if moved {
+                            self.persist_rail_width(self.display.rail_width);
+                        } else if let Some(target) = click {
+                            self.display.wrap_offset = 0;
+                            self.dispatch_click_target(target);
+                            if self.gutter_dragging {
+                                self.gutter_dragging = false;
+                                let prefer_left = self.gutter_drag_prefer_left;
+                                self.gutter_drag_start = None;
+                                if self.selection_anchor.is_none() {
+                                    self.open_new_composer_with_side(
+                                        ThreadIntent::Fix,
+                                        prefer_left,
+                                    );
+                                }
+                            }
+                        } else if self.browse.tree.is_some()
+                            && let Some(r) = rail
+                            && mouse.column < r.right().saturating_sub(1)
+                            && mouse.row > r.y
+                        {
+                            self.browse_select_at_row(mouse.row, r);
+                        }
+                    }
                     Some(Drag::Text {
                         start,
                         end,
@@ -224,7 +292,11 @@ impl App {
 type Point = (u16, u16);
 
 pub(super) enum Drag {
-    Rail,
+    Rail {
+        start_col: u16,
+        moved: bool,
+        click: Option<ClickTarget>,
+    },
     Text {
         start: Point,
         end: Point,

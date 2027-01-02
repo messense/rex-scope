@@ -88,6 +88,14 @@ fn set_dir_mode_0700(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DisplayPrefs {
+    #[serde(default)]
+    pub hide_tests: bool,
+    #[serde(default)]
+    pub rail_width: Option<u16>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
@@ -124,23 +132,83 @@ impl Store {
         self.root.join(repo_hash(repo_root))
     }
 
-    // A repository-local UI preference, independent of review JSON and its watcher.
-    pub(crate) fn tests_hidden(&self, root: &str) -> bool {
-        self.repo_dir(root).join(".hide-tests").is_file()
+    // Repository-local UI preferences, independent of review JSON and its watcher.
+    pub(crate) fn display_prefs(&self, root: &str) -> DisplayPrefs {
+        let dir = self.repo_dir(root);
+        let prefs_path = dir.join(".display-prefs.json");
+        if let Ok(raw) = fs::read_to_string(&prefs_path)
+            && let Ok(prefs) = serde_json::from_str::<DisplayPrefs>(&raw)
+        {
+            return prefs;
+        }
+        DisplayPrefs {
+            hide_tests: dir.join(".hide-tests").is_file(),
+            rail_width: None,
+        }
     }
 
-    pub(crate) fn set_tests_hidden(&self, root: &str, hidden: bool) -> Result<()> {
+    fn save_display_prefs(&self, root: &str, prefs: &DisplayPrefs) -> Result<()> {
         let dir = self.repo_dir(root);
-        let path = dir.join(".hide-tests");
-        if hidden {
-            fs::create_dir_all(&dir)?;
-            OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-        } else if let Err(err) = fs::remove_file(path)
+        let prefs_path = dir.join(".display-prefs.json");
+        let legacy_hide = dir.join(".hide-tests");
+        if *prefs == DisplayPrefs::default() {
+            for path in [&prefs_path, &legacy_hide] {
+                if let Err(err) = fs::remove_file(path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(err.into());
+                }
+            }
+            return Ok(());
+        }
+        fs::create_dir_all(&dir)?;
+        let _ = set_dir_mode_0700(&dir);
+        let payload = serde_json::to_vec_pretty(prefs)?;
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_path = dir.join(format!(".tmp-prefs-{pid}-{seq}"));
+        let write_result = (|| -> Result<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)?;
+            set_mode_0600(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, &prefs_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if !prefs.hide_tests
+            && let Err(err) = fs::remove_file(&legacy_hide)
             && err.kind() != std::io::ErrorKind::NotFound
         {
             return Err(err.into());
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tests_hidden(&self, root: &str) -> bool {
+        self.display_prefs(root).hide_tests
+    }
+
+    pub(crate) fn set_tests_hidden(&self, root: &str, hidden: bool) -> Result<()> {
+        let mut prefs = self.display_prefs(root);
+        prefs.hide_tests = hidden;
+        self.save_display_prefs(root, &prefs)
+    }
+
+    pub(crate) fn set_rail_width(&self, root: &str, width: Option<u16>) -> Result<()> {
+        let mut prefs = self.display_prefs(root);
+        prefs.rail_width = width;
+        self.save_display_prefs(root, &prefs)
     }
 
     fn review_path(&self, repo_root: &str, review_id: &str) -> PathBuf {

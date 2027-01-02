@@ -104,11 +104,6 @@ impl App {
         let before = self.thread_rows();
         self.inline_threads.hidden = !self.inline_threads.hidden;
         self.restore_thread_position(before);
-        self.show_status(if self.inline_threads.hidden {
-            "Inline threads hidden".into()
-        } else {
-            "Inline threads visible".into()
-        });
     }
 
     pub(super) fn toggle_resolved_thread(&mut self) -> bool {

@@ -60,6 +60,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use unicode_width::UnicodeWidthStr;
 
 pub const NARROW_WIDTH_THRESHOLD: u16 = 96;
 pub const SPLIT_MIN_WIDTH: u16 = 100;
@@ -839,8 +840,13 @@ impl App {
             explicit_quit: false,
         };
 
-        app.nav.hide_tests = app.store.as_ref().is_some_and(|store| store.tests_hidden(&app.state.repo_root));
+        if let Some(store) = &app.store {
+            let prefs = store.display_prefs(&app.state.repo_root);
+            app.nav.hide_tests = prefs.hide_tests;
+            app.display.set_manual_rail_width(prefs.rail_width);
+        }
         app.select_initial_target(launch.file.as_deref(), launch.symbol.as_deref(), is_narrow);
+        app.refresh_natural_rail_width();
         app.ensure_active_file_cached();
         app.refresh_linked_agent_label();
         app
@@ -1328,6 +1334,9 @@ impl App {
         } else {
             None
         };
+        if reflow {
+            self.clear_selection();
+        }
         self.last_width = width;
         if self.wraps_code() { self.code_offset = 0; }
         if let Some(line) = line {
@@ -1360,7 +1369,15 @@ impl App {
 
     pub fn active_symbol(&self) -> Option<&SymbolNode> {
         let file = self.active_file()?;
-        file.symbols.get(self.symbol_index)
+        let idx = if self.view_mode == ViewMode::SymbolTree {
+            self.symbol_tree_rows()
+                .get(self.symbol_row_cursor)
+                .and_then(SymbolTreeRow::sym_idx)
+                .unwrap_or(self.symbol_index)
+        } else {
+            self.symbol_index
+        };
+        file.symbols.get(idx)
     }
 
     pub fn is_symbol_expanded(&self, file_path: &str, sym_id: &str) -> bool {
@@ -1514,6 +1531,48 @@ impl App {
 
     pub fn rail_entries(&self) -> Vec<RailEntry> {
         self.build_rail_entries(false)
+    }
+
+    pub(super) fn natural_rail_width_for_entries(&self, entries: &[RailEntry]) -> u16 {
+        let mut max_inner = 0usize;
+        for entry in entries {
+            let inner_w = match entry {
+                RailEntry::File {
+                    file_idx,
+                    depth,
+                    name,
+                } => {
+                    let focus_w = if self
+                        .diffs
+                        .get(*file_idx)
+                        .and_then(|f| self.file_salience(&f.path))
+                        .is_some_and(|(p, _)| p == ReviewSalience::Focus)
+                    {
+                        2
+                    } else {
+                        0
+                    };
+                    5 + depth * 2 + focus_w + name.width() + 1
+                }
+                RailEntry::Folder { label, depth, .. } => 5 + depth * 2 + label.width() + 1,
+                RailEntry::MutedHeader(count) => format!(" ▸ Muted ({count}) [M]").width() + 1,
+            };
+            max_inner = max_inner.max(inner_w);
+        }
+        if max_inner == 0 {
+            0
+        } else {
+            (max_inner + 2).min(u16::MAX as usize) as u16
+        }
+    }
+
+    pub(super) fn refresh_natural_rail_width(&self) {
+        let w = if let Some(tree) = &self.browse.tree {
+            tree.natural_width()
+        } else {
+            self.natural_rail_width_for_entries(&self.rail_entries())
+        };
+        self.display.set_natural_width(w);
     }
 
     fn build_rail_entries(&self, include_hidden: bool) -> Vec<RailEntry> {
@@ -1693,6 +1752,9 @@ impl App {
             self.symbol_row_cursor = pos;
         } else {
             self.symbol_row_cursor = 0;
+            if let Some(sym_idx) = rows.first().and_then(SymbolTreeRow::sym_idx) {
+                self.symbol_index = sym_idx;
+            }
         }
     }
 
@@ -2557,7 +2619,9 @@ impl App {
                 KeyCode::Char('~') => {
                     self.display.wrap_override = None;
                     self.code_offset = 0;
-                    self.show_status("Automatic wrapping".into());
+                    self.change_rail(self.rail_override, None);
+                    self.persist_rail_width(None);
+                    self.show_status("Automatic layout restored.".into());
                     return;
                 }
                 KeyCode::Char('b') => { self.jump_back(); return; }
@@ -2764,6 +2828,7 @@ impl App {
                 self.show_muted = !self.show_muted;
                 let max = self.rail_entries().len().saturating_sub(1);
                 self.rail_index = self.rail_index.min(max);
+                self.refresh_natural_rail_width();
             }
             KeyCode::Char('u') => {
                 self.toggle_unchanged_symbols();
@@ -2777,11 +2842,6 @@ impl App {
             KeyCode::Char('E') => {
                 self.expand_all_context = !self.expand_all_context;
                 self.clamp_diff_cursor();
-                self.show_status(if self.expand_all_context {
-                    "Expanded all unchanged file context.".into()
-                } else {
-                    "Collapsed unchanged file context.".into()
-                });
             }
             KeyCode::Char('1') => {
                 self.clear_selection();
@@ -3231,20 +3291,15 @@ impl App {
                 entry_idx,
                 file_idx,
             } => {
-                let already_active =
-                    self.active_file_idx == file_idx && self.rail_index == entry_idx;
                 self.rail_index = entry_idx;
                 self.select_file_by_idx(file_idx);
-                if already_active {
-                    self.focus = Focus::Main;
-                } else {
-                    self.focus = Focus::FileRail;
-                }
+                self.focus = Focus::Main;
             }
             ClickTarget::RailMutedToggle { entry_idx } => {
                 self.focus = Focus::FileRail;
                 self.rail_index = entry_idx;
                 self.show_muted = !self.show_muted;
+                self.refresh_natural_rail_width();
             }
             ClickTarget::SymbolToggleReviewed { row_idx, sym_idx } => {
                 self.focus = Focus::Main;
@@ -3641,11 +3696,8 @@ impl App {
         self.focus_only = !self.focus_only;
         let entries = self.rail_entries();
         self.rail_index = self.rail_index.min(entries.len().saturating_sub(1));
-        self.show_status(if self.focus_only {
-            "File rail filtered to Focus items (press I to show all).".into()
-        } else {
-            "Showing all files in rail.".into()
-        });
+        self.display
+            .set_natural_width(self.natural_rail_width_for_entries(&entries));
     }
 
     fn ensure_repo_files_cached(&mut self) {
@@ -4883,11 +4935,6 @@ impl App {
         } else {
             self.clamp_diff_cursor();
         }
-        self.show_status(if self.is_split_degraded(self.last_width) {
-            "Diff layout: Split→Unified (narrow code pane).".into()
-        } else {
-            format!("Diff layout: {}.", self.diff_layout.label())
-        });
     }
 
     fn current_diff_cursor_line(&self) -> Option<u32> {
@@ -5102,8 +5149,11 @@ impl App {
         if !self.collapsed_folders.remove(key) {
             self.collapsed_folders.insert(key.to_string());
         }
-        let max = self.rail_entries().len().saturating_sub(1);
+        let entries = self.rail_entries();
+        let max = entries.len().saturating_sub(1);
         self.rail_index = self.rail_index.min(max);
+        self.display
+            .set_natural_width(self.natural_rail_width_for_entries(&entries));
     }
 
     fn handle_left(&mut self) {
@@ -5811,7 +5861,7 @@ impl App {
         let has_symbols = self.active_file().is_some_and(|f| !f.symbols.is_empty());
         if has_symbols {
             self.select_first_changed_symbol();
-            if self.view_mode == ViewMode::SymbolDiff || self.last_width < NARROW_WIDTH_THRESHOLD {
+            if self.view_mode == ViewMode::SymbolDiff {
                 self.view_mode = ViewMode::SymbolTree;
             }
         } else {
@@ -7041,6 +7091,7 @@ impl App {
             self.nav.revealed_test = None;
         }
         self.sync_rail_to_active_file();
+        self.refresh_natural_rail_width();
         self.ensure_active_file_cached();
 
         let new_file_sig = self.active_file().map(|f| {
@@ -7063,15 +7114,18 @@ impl App {
                 self.view_mode = ViewMode::FullFileDiff;
             }
         } else {
-            if !same_active_file_content
-                && let Some(ref sym_id) = prev_symbol_id
-                && let Some(new_idx) = self
-                    .active_file()
-                    .and_then(|f| f.symbols.iter().position(|s| &s.id == sym_id))
-            {
-                self.symbol_index = new_idx;
-                if self.view_mode == ViewMode::SymbolTree {
-                    self.sync_symbol_row_cursor_to_symbol();
+            if !same_active_file_content {
+                if let Some(ref sym_id) = prev_symbol_id
+                    && let Some(new_idx) = self
+                        .active_file()
+                        .and_then(|f| f.symbols.iter().position(|s| &s.id == sym_id))
+                {
+                    self.symbol_index = new_idx;
+                    if self.view_mode == ViewMode::SymbolTree {
+                        self.sync_symbol_row_cursor_to_symbol();
+                    }
+                } else {
+                    self.select_first_changed_symbol();
                 }
             }
             if self.symbol_index >= sym_len {

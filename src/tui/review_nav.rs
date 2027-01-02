@@ -112,6 +112,7 @@ impl App {
             self.select_file_by_idx(*first);
         }
         self.sync_rail_to_active_file();
+        self.refresh_natural_rail_width();
         if visible.is_empty() {
             self.show_status(if self.nav.hide_tests {
                 "No visible files · gt tests · g/ paths".into()
@@ -146,14 +147,6 @@ impl App {
             }
             KeyCode::Char('A') => {
                 self.nav.advance = !self.nav.advance;
-                self.show_status(
-                    if self.nav.advance {
-                        "Advance after marking reviewed."
-                    } else {
-                        "Stay after marking reviewed."
-                    }
-                    .into(),
-                );
             }
             KeyCode::Char('[' | ']') => self.next_unreviewed(key == KeyCode::Char(']')),
             _ => return false,
@@ -226,6 +219,7 @@ impl App {
         self.browse.tree = None;
         self.select_file_by_idx(idx);
         self.sync_rail_to_active_file();
+        self.refresh_natural_rail_width();
         self.focus = Focus::Main;
         if let Some(symbol) = sym {
             self.view_mode = ViewMode::SymbolTree;

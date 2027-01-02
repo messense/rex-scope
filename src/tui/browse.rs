@@ -58,7 +58,18 @@ impl FileTree {
             .min(self.rows.len().saturating_sub(h))
     }
 
-    pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App) {
+    pub(super) fn natural_width(&self) -> u16 {
+        let mut max_w = UnicodeWidthStr::width(" All Files [4]") + 2;
+        for row in &self.rows {
+            let depth = row.path.matches('/').count();
+            let name = row.path.rsplit('/').next().unwrap_or_default();
+            let w = depth * 2 + 2 + name.width() + usize::from(row.directory) + 2;
+            max_w = max_w.max(w);
+        }
+        max_w.min(u16::MAX as usize) as u16
+    }
+
+    pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
         let t = &app.theme;
         let focused = app.focus == Focus::FileRail;
         let block = Block::default()
@@ -71,10 +82,28 @@ impl FileTree {
             .style(Style::default().fg(t.text).bg(t.canvas_bg));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        let show_close = frame_width < NARROW_WIDTH_THRESHOLD && inner.width >= 18;
+        let header_budget = if show_close {
+            usize::from(inner.width).saturating_sub(5)
+        } else {
+            usize::from(inner.width).saturating_sub(1)
+        };
         frame.render_widget(
-            Paragraph::new(" All Files [4]").style(Style::default().fg(t.accent)),
-            inner,
+            Paragraph::new(render::truncate_ellipsis(" All Files [4]", header_budget))
+                .style(Style::default().fg(t.accent)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
         );
+        if show_close {
+            let close_x = inner.right().saturating_sub(4);
+            let close_rect = Rect::new(close_x, inner.y, 3, 1);
+            frame.render_widget(
+                Paragraph::new("[×]").style(Style::default().fg(t.text_muted)),
+                close_rect,
+            );
+            app.hit_map
+                .borrow_mut()
+                .push(close_rect, ClickTarget::ToggleRail);
+        }
         if self.rows.is_empty() {
             frame.render_widget(
                 Paragraph::new("\n No files").style(Style::default().fg(t.text_muted)),
@@ -83,6 +112,7 @@ impl FileTree {
             return;
         }
         let start = self.start(inner);
+        let max_label_w = usize::from(inner.width).saturating_sub(1);
         for (i, row) in self
             .rows
             .iter()
@@ -101,7 +131,7 @@ impl FileTree {
             let indent = "  ".repeat(depth.min(inner.width.saturating_sub(10) as usize / 2));
             let name = row.path.rsplit('/').next().unwrap_or_default();
             let suffix = if row.directory { "/" } else { "" };
-            let label = format!("{indent}{icon} {name}{suffix}");
+            let label = render::truncate_ellipsis(&format!("{indent}{icon} {name}{suffix}"), max_label_w);
             let style = render::list_selection_style(t, self.selected == i, focused);
             frame.render_widget(
                 Paragraph::new(label).style(style),
@@ -120,6 +150,7 @@ impl App {
                     .get_or_insert_default()
                     .rebuild(&files, reveal);
                 self.repo_files_cache = Some(files);
+                self.refresh_natural_rail_width();
             }
             Err(e) => self.show_status(format!("Cannot list worktree files: {e}")),
         }
@@ -137,6 +168,7 @@ impl App {
                 tree.closed.insert(row.path.clone());
             }
             tree.rebuild(self.repo_files_cache.as_deref().unwrap_or_default(), None);
+            self.refresh_natural_rail_width();
         } else {
             let path = row.path.clone();
             self.push_jump_origin();
@@ -148,6 +180,7 @@ impl App {
         if key.code == KeyCode::Char('4') && key.modifiers.is_empty() {
             if self.browse.tree.take().is_some() {
                 self.sync_rail_to_active_file();
+                self.refresh_natural_rail_width();
             } else {
                 let path = self.active_file().map(|f| f.path.clone());
                 self.refresh_tree(path.as_deref());
@@ -195,6 +228,21 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    pub(super) fn browse_select_at_row(&mut self, row: u16, area: Rect) {
+        let Some(tree) = &mut self.browse.tree else {
+            return;
+        };
+        if row <= area.y {
+            return;
+        }
+        let i = tree.start(area) + (row - area.y - 1) as usize;
+        if i < tree.rows.len() {
+            tree.selected = i;
+            self.focus = Focus::FileRail;
+            self.open_tree_row();
+        }
     }
 
     pub(super) fn browse_mouse(&mut self, mouse: MouseEvent, rail: Option<Rect>) -> bool {

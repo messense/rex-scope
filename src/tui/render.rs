@@ -599,24 +599,40 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {
     if app.is_rail_visible(area.width) {
+        let entries = app.browse.tree.is_none().then(|| app.rail_entries());
+        let natural = match &entries {
+            Some(entries) => app.natural_rail_width_for_entries(entries),
+            None => app
+                .browse
+                .tree
+                .as_ref()
+                .map_or(0, |tree| tree.natural_width()),
+        };
+        app.display.set_natural_width(natural);
         let rail_width = app.display.rail_width(area.width);
         let panes = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(rail_width), Constraint::Min(24)])
             .split(area);
 
-        draw_file_rail(frame, panes[0], app);
+        draw_file_rail(frame, panes[0], app, frame_width, entries.as_deref());
         draw_main_pane(frame, panes[1], app, frame_width);
     } else {
         draw_main_pane(frame, area, app, frame_width);
     }
 }
 
-fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn draw_file_rail(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    frame_width: u16,
+    precomputed: Option<&[RailEntry]>,
+) {
     let t = &app.theme;
     app.hit_map.borrow_mut().rail_area = Some(area);
     if let Some(tree) = &app.browse.tree {
-        tree.draw(frame, area, app);
+        tree.draw(frame, area, app, frame_width);
         return;
     }
 
@@ -634,7 +650,9 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         format!(" Files ({}) ", app.diffs.len())
     };
-    let block = Block::default()
+    let show_close = frame_width < NARROW_WIDTH_THRESHOLD && area.width >= 10 && area.height >= 4;
+    let has_header_row = area.height >= 22 || show_close;
+    let mut block = Block::default()
         .title(rail_title)
         .title_style(if focused {
             Style::default().fg(t.text).add_modifier(Modifier::BOLD)
@@ -642,14 +660,33 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(t.text_dim)
         })
         .borders(Borders::RIGHT)
-        .padding(Padding::new(1, 0, u16::from(area.height >= 22), 0))
+        .padding(Padding::new(1, 0, u16::from(has_header_row), 0))
         .border_style(border_style)
         .style(Style::default().fg(t.text).bg(t.canvas_bg));
 
+    if show_close {
+        block = block.title_top(
+            Line::from(Span::styled("[×] ", Style::default().fg(t.text_muted))).right_aligned(),
+        );
+    }
+
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if show_close {
+        let close_x = area.right().saturating_sub(5);
+        app.hit_map
+            .borrow_mut()
+            .push(Rect::new(close_x, area.y, 3, 1), ClickTarget::ToggleRail);
+    }
 
-    let entries = app.rail_entries();
+    let owned_entries;
+    let entries = match precomputed {
+        Some(entries) => entries,
+        None => {
+            owned_entries = app.rail_entries();
+            &owned_entries
+        }
+    };
     if entries.is_empty() {
         let msg = if app.nav.hide_tests { " gt show tests" } else if app.nav.filtered() {
             " No matches · g/ paths"
@@ -734,10 +771,15 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     stat_parts.push((format!("-{deleted}"), Style::default().fg(t.deleted_fg)));
                 }
 
+                // Prefix: " {indent}{caret} {rev_icon} "
+                let prefix_w = 1 + indent.width() + 1 + 1 + 1 + 1;
+                if !stat_parts.is_empty()
+                    && prefix_w + label.width() + stat_parts_width(&stat_parts) + 2 > total_w
+                {
+                    stat_parts.clear();
+                }
                 let right_len = stat_parts_width(&stat_parts);
                 let min_gap = usize::from(right_len > 0);
-                // Prefix: " {indent}{caret} {rev_icon} "
-                let prefix_w = 1 + indent.chars().count() + 1 + 1 + 1 + 1;
                 let avail_label = total_w
                     .saturating_sub(prefix_w + right_len + min_gap + 1)
                     .max(3);
@@ -810,9 +852,19 @@ fn draw_file_rail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 let focus_prefix_w = if is_focus { 2 } else { 0 };
                 let indent_w = indent.width();
                 let prefix_w = 5 + indent_w + focus_prefix_w;
-                // Keep the thread badge and a recognizable filename on narrow rails.
-                if prefix_w + name.width().min(8) + stat_parts_width(&stat_parts) + 2 > total_w {
+                // Drop +/- stats before truncating filenames, then drop [repo], keeping [NT] unless total_w < 14.
+                if !stat_parts.is_empty()
+                    && prefix_w + name.width() + stat_parts_width(&stat_parts) + 2 > total_w
+                {
                     stat_parts.retain(|(label, _)| label.starts_with('['));
+                    if !stat_parts.is_empty()
+                        && prefix_w + name.width() + stat_parts_width(&stat_parts) + 2 > total_w
+                    {
+                        stat_parts.retain(|(label, _)| label != "[repo]");
+                    }
+                    if total_w < 14 {
+                        stat_parts.clear();
+                    }
                 }
                 let right_len = stat_parts_width(&stat_parts);
                 let min_gap = usize::from(right_len > 0);
@@ -2639,10 +2691,9 @@ fn draw_diff_row_slice(
                 );
             }
             DiffRow::EmptyNotice(msg) => {
-                items.push(ListItem::new(Line::from(Span::styled(
-                    format!(" {msg}"),
-                    Style::default().fg(t.text_muted),
-                ))));
+                let lines = render_empty_notice_lines(t, msg, total_w, remaining_h);
+                item_h = lines.len().max(1);
+                items.push(ListItem::new(Text::from(lines)));
             }
         }
 
@@ -2858,10 +2909,9 @@ fn draw_split_diff_rows(
                     );
                 }
                 DiffRow::EmptyNotice(msg) => {
-                    items.push(ListItem::new(Line::from(Span::styled(
-                        format!(" {msg}"),
-                        Style::default().fg(t.text_muted),
-                    ))));
+                    let lines = render_empty_notice_lines(t, msg, total_w, remaining_h);
+                    item_h = lines.len().max(1);
+                    items.push(ListItem::new(Text::from(lines)));
                 }
                 DiffRow::Line { .. } => {}
             },
@@ -2902,6 +2952,7 @@ fn draw_split_diff_rows(
                     in_range,
                     focused,
                     true,
+                    true,
                 );
 
                 let show_chips = app.composer.is_none() && !app.wraps_code() && selected && focused && range_info.is_none() && right_w >= 34;
@@ -2924,6 +2975,7 @@ fn draw_split_diff_rows(
                     in_range,
                     focused,
                     false,
+                    left.is_none(),
                 );
 
                 for (mut spans, right) in left_rows.into_iter().zip(right_rows) {
@@ -3126,6 +3178,7 @@ fn render_split_side(
     in_range: bool,
     focused: bool,
     is_left: bool,
+    show_pointer: bool,
 ) -> Vec<Vec<Span<'static>>> {
     let width = area.width as usize;
     let height = area.height as usize;
@@ -3142,9 +3195,9 @@ fn render_split_side(
     let base_bg = diff_selection_bg(t, selected, in_range, focused);
     let emph_bg = diff_emphasis_bg(t, s.kind);
 
-    let pointer = if in_range && is_left {
+    let pointer = if in_range && show_pointer {
         "┃"
-    } else if selected && focused && is_left {
+    } else if selected && focused && show_pointer {
         "▸"
     } else {
         " "
@@ -3772,8 +3825,36 @@ fn symbol_tree_row_visual_height(row: &SymbolTreeRow, total_w: usize) -> usize {
     }
 }
 
+fn render_empty_notice_lines(
+    t: &Theme,
+    msg: &str,
+    total_w: usize,
+    remaining_h: usize,
+) -> Vec<Line<'static>> {
+    let inner_w = total_w.saturating_sub(2).max(1);
+    let mut wrapped = wrap_display_text(msg, inner_w, inner_w);
+    if wrapped.is_empty() {
+        return vec![Line::from(Span::styled(" ", Style::default().fg(t.text_muted)))];
+    }
+    let limit = remaining_h.max(1);
+    if wrapped.len() > limit {
+        wrapped.truncate(limit);
+        if let Some(last) = wrapped.last_mut() {
+            *last = truncate_ellipsis(&format!("{last}…"), inner_w);
+        }
+    }
+    wrapped
+        .into_iter()
+        .map(|s| Line::from(Span::styled(format!(" {s}"), Style::default().fg(t.text_muted))))
+        .collect()
+}
+
 fn diff_row_visual_height(row: &DiffRow, total_w: usize) -> usize {
     match row {
+        DiffRow::EmptyNotice(msg) => {
+            let inner_w = total_w.saturating_sub(2).max(1);
+            wrap_display_text(msg, inner_w, inner_w).len().max(1)
+        }
         DiffRow::ThreadBody { text, .. } => {
             let is_thinking = text.starts_with("Thinking…");
             let bar_w = 2 + thread_bar(total_w).width();
@@ -5963,12 +6044,24 @@ mod tests {
         let buf = terminal.backend().buffer();
         let mut out = String::new();
         for y in 0..height {
-            for x in 0..width {
-                out.push_str(buf[(x, y)].symbol());
+            let mut x = 0;
+            while x < width {
+                let symbol = buf[(x, y)].symbol();
+                out.push_str(symbol);
+                x = x.saturating_add(symbol.width().max(1) as u16);
             }
             out.push('\n');
         }
         out
+    }
+
+    fn git_cmd(dir: &std::path::Path) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "commit.gpgsign=false"]);
+        cmd
     }
 
     fn click_left(col: u16, row: u16) -> MouseEvent {
@@ -6014,7 +6107,7 @@ mod tests {
         let (tmp, mut app) = sample_app(120);
         fs::create_dir_all(tmp.path().join("docs")).unwrap();
         fs::write(tmp.path().join("docs/demo.md"), "# Hello from the worktree").unwrap();
-        assert!(Command::new("git").args(["init", "-q"]).current_dir(tmp.path()).status().unwrap().success());
+        assert!(git_cmd(tmp.path()).args(["init", "-q"]).status().unwrap().success());
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         app.handle_key(key(KeyCode::Char('4')));
         assert!(render_to_string(&app, 120, 25).contains("demo.md"));
@@ -6033,7 +6126,7 @@ mod tests {
     #[test]
     fn worktree_search_opens_unchanged_text_and_excludes_ignored_and_binary() {
         let (tmp, mut app) = sample_app(72);
-        assert!(Command::new("git").args(["init", "-q"]).current_dir(tmp.path()).status().unwrap().success());
+        assert!(git_cmd(tmp.path()).args(["init", "-q"]).status().unwrap().success());
         fs::write(tmp.path().join(".gitignore"), "ignored.txt").unwrap();
         fs::write(tmp.path().join("ignored.txt"), "needle").unwrap();
         fs::write(tmp.path().join("binary"), "needle\0").unwrap();
@@ -7070,9 +7163,8 @@ mod tests {
         let root = tmp.path();
 
         let git = |args: &[&str]| {
-            let status = Command::new("git")
+            let status = git_cmd(root)
                 .args(args)
-                .current_dir(root)
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "Test")
@@ -7846,9 +7938,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let run_git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = git_cmd(root)
                 .args(args)
-                .current_dir(root)
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "Test")
@@ -7959,9 +8050,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let run_git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = git_cmd(root)
                 .args(args)
-                .current_dir(root)
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "Test")
@@ -8092,9 +8182,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let run_git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = git_cmd(root)
                 .args(args)
-                .current_dir(root)
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "Test")
@@ -8230,9 +8319,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let run_git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = git_cmd(root)
                 .args(args)
-                .current_dir(root)
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "Test")
@@ -8580,13 +8668,12 @@ while True:
                 let screen = render_to_string(&app, width, height);
                 let footer = screen.lines().last().unwrap();
                 assert_eq!(app.hit_map.borrow().main_area, Some(viewport));
-                assert_eq!(footer.starts_with(" Agent notes visible"), visible, "{screen}");
+                assert_eq!(app.guidance.visible, visible);
+                assert!(app.status_message.is_none());
                 assert!(footer.ends_with("? help "), "{screen}");
-                if visible {
-                    assert!(footer.contains("   gn next"), "{screen}");
-                    if width >= 80 {
-                        assert!(footer.contains("gn next note") && footer.contains("c comment"), "{screen}");
-                    }
+                assert_eq!(footer.contains("gn next"), visible, "{screen}");
+                if visible && width >= 80 {
+                    assert!(footer.contains("gn next note") && footer.contains("c comment"), "{screen}");
                 }
             }
         }
@@ -8621,7 +8708,7 @@ while True:
         app.show_status("Opened 文件.rs in Full Diff.".into());
         let standard = render_to_string(&app, 60, 24);
         let rows: Vec<_> = standard.lines().collect();
-        assert!(rows[23].contains("Opened") && rows[23].contains(".rs in Full Diff."));
+        assert!(rows[23].contains("Opened 文件.rs in Full Diff."), "{}", rows[23]);
         assert_eq!(truncate_ellipsis("文件.rs", 5), "文件…");
         assert!(rows[23].contains("c comment") && rows[23].contains("? help"));
 
@@ -9111,7 +9198,7 @@ while True:
         let (tmp, mut app) = sample_app(100);
         let root = tmp.path().join("work");
         fs::create_dir(&root).unwrap();
-        assert!(Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+        assert!(git_cmd(&root).args(["init","-q"]).status().unwrap().success());
         app.repo.root = root;
         let mock = tmp.path().join("local-mock");
         let log = tmp.path().join("delivery");
@@ -9422,16 +9509,14 @@ esac
     #[test]
     fn shift_o_editor_entry_preserves_o_viewer_guards_deleted_historical_and_reanchors_after_edit() {
         use std::os::unix::fs::PermissionsExt;
-        use std::process::Command;
 
         let tmp = tempfile::tempdir().unwrap();
         let repo_dir = tmp.path().join("repo");
         fs::create_dir_all(repo_dir.join("src")).unwrap();
 
         let git = |args: &[&str]| {
-            let st = Command::new("git")
+            let st = git_cmd(&repo_dir)
                 .args(args)
-                .current_dir(&repo_dir)
                 .status()
                 .unwrap();
             assert!(st.success(), "git {:?} failed", args);
@@ -9645,5 +9730,361 @@ EOF\n",
         assert!(crate::tui::should_ignore_watch_path(Path::new("/repo/src/#app.rs#")));
         assert!(crate::tui::should_ignore_watch_path(Path::new("/repo/src/4913")));
         assert!(!crate::tui::should_ignore_watch_path(Path::new("/repo/src/app.rs")));
+    }
+
+    #[test]
+    fn ipad_files_rail_keeps_filenames_and_folders_untruncated_and_persists_manual_width() {
+        let (tmp, mut app) = sample_app(103);
+        let template = app.diffs[0].clone();
+        let make_file = |path: &str, added: usize, deleted: usize| {
+            let mut f = template.clone();
+            f.path = path.into();
+            f.added = added;
+            f.deleted = deleted;
+            f
+        };
+        app.diffs = vec![
+            make_file("src/tui/actions.rs", 120, 14),
+            make_file("src/tui/browse.rs", 85, 19),
+            make_file("src/tui/inline_threads.rs", 210, 44),
+            make_file("src/tui/render/composer.rs", 412, 9),
+            make_file("src/tui/render/footer.rs", 517, 8),
+        ];
+        app.state.threads[0].anchor.file = "src/tui/actions.rs".into();
+        app.refresh_natural_rail_width();
+
+        // At 103x57, rail opens automatically and fits every filename and folder without .min(8) truncation.
+        app.on_resize(103);
+        let wide_ipad = render_to_string(&app, 103, 57);
+        for name in [
+            "actions.rs",
+            "browse.rs",
+            "inline_threads.rs",
+            "composer.rs",
+            "footer.rs",
+            "render/",
+        ] {
+            assert!(
+                wide_ipad.contains(name),
+                "expected untruncated `{name}` at 103x57:\n{wide_ipad}"
+            );
+        }
+        assert!(!wide_ipad.contains("rend…"), "folder must drop stats before truncating:\n{wide_ipad}");
+        let rail_103 = app.hit_map.borrow().rail_area.unwrap();
+        assert!((25..=37).contains(&rail_103.width), "unexpected 103 rail width: {}", rail_103.width);
+
+        // At 83x57 iPad split with [Files z] toggled open, rail sizes within 24..=32 leaving >= 51 cols for diff.
+        app.on_resize(83);
+        assert!(!app.is_rail_visible(83));
+        app.toggle_rail();
+        assert!(app.is_rail_visible(83));
+        let narrow_ipad = render_to_string(&app, 83, 57);
+        let rail_83 = app.hit_map.borrow().rail_area.unwrap();
+        assert!((24..=32).contains(&rail_83.width), "unexpected 83 rail width: {}", rail_83.width);
+        assert!(83 - rail_83.width >= 51, "main pane must keep >= 51 cols on 83x57");
+        for name in [
+            "actions.rs",
+            "browse.rs",
+            "inline_threads.rs",
+            "composer.rs",
+            "footer.rs",
+            "render/",
+        ] {
+            assert!(
+                narrow_ipad.contains(name),
+                "expected untruncated `{name}` at 83x57:\n{narrow_ipad}"
+            );
+        }
+
+        // Narrow rail header exposes a clickable `[×]` close control matching exact rendered cells.
+        let close_rect = find_hit_rect(&app, |t| matches!(t, ClickTarget::ToggleRail));
+        assert_eq!(close_rect.y, rail_83.y);
+        assert!(narrow_ipad.contains("[×]"), "expected [×] close button on narrow rail:\n{narrow_ipad}");
+        app.handle_mouse(click_left(close_rect.x, close_rect.y));
+        assert!(!app.is_rail_visible(83));
+
+        // All Files [4] truncates overly long names cleanly leaving 1-column margin before `│`.
+        fs::create_dir_all(tmp.path().join("very/deep")).unwrap();
+        fs::write(
+            tmp.path().join("very/deep/extremely_long_filename_that_exceeds_narrow_rail.rs"),
+            "fn f() {}\n",
+        )
+        .unwrap();
+        assert!(git_cmd(tmp.path()).args(["init", "-q"]).status().unwrap().success());
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        let tree_screen = render_to_string(&app, 83, 30);
+        let tree_rail = app.hit_map.borrow().rail_area.unwrap();
+        let long_row = tree_screen
+            .lines()
+            .find(|line| line.contains("extremely_long"))
+            .expect("expected truncated long file row in All Files");
+        let rail_prefix: String = long_row.chars().take(usize::from(tree_rail.width)).collect();
+        assert!(
+            rail_prefix.ends_with("… │"),
+            "All Files row must truncate with ellipsis and 1-col margin before border: {rail_prefix:?}"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+
+        // Manual rail width via `>` persists in repo DisplayPrefs, restores on relaunch, and resets on `g~`.
+        app.on_resize(130);
+        app.rail_override = None;
+        let store = app.store.clone().unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE));
+        let saved_width = store.display_prefs(&app.state.repo_root).rail_width;
+        assert!(saved_width.is_some());
+        assert_eq!(store.display_prefs("other-repo").rail_width, None);
+        let restored = App::new(
+            app.repo.clone(),
+            store.clone(),
+            app.state.clone(),
+            app.diffs.clone(),
+            None,
+            130,
+            &LaunchOptions::default(),
+        );
+        assert_eq!(restored.display.rail_width(130), saved_width.unwrap());
+        for ch in ['g', '~'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(store.display_prefs(&app.state.repo_root).rail_width, None);
+
+        // --no-persist (store == None) never writes DisplayPrefs.
+        app.store = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE));
+        assert_eq!(store.display_prefs(&app.state.repo_root).rail_width, None);
+    }
+
+    #[test]
+    fn rail_divider_three_column_drag_vs_tap_and_single_tap_focus_main() {
+        let (_tmp, mut app) = sample_app_with_source_file(130);
+        let mut second = app.diffs[0].clone();
+        second.path = "src/other.rs".into();
+        let second_idx = app.diffs.len();
+        app.diffs.push(second);
+        app.focus = Focus::FileRail;
+        render_to_string(&app, 130, 36);
+
+        // Single tap on a non-active file immediately selects it and moves focus to Main.
+        let other_rect = find_hit_rect(&app, |t| {
+            matches!(t, ClickTarget::RailFileSelect { file_idx, .. } if *file_idx == second_idx)
+        });
+        app.handle_mouse(click_left(other_rect.x + 2, other_rect.y));
+        assert_eq!(app.active_file_idx, second_idx);
+        assert_eq!(app.focus, Focus::Main);
+
+        // Tap (Down + Up without horizontal movement) inside the 3-col drag strip at `rail.right() - 2`
+        // dispatches the underlying file click without resizing the rail.
+        render_to_string(&app, 130, 36);
+        let rail = app.hit_map.borrow().rail_area.unwrap();
+        let first_rect = find_hit_rect(&app, |t| {
+            matches!(t, ClickTarget::RailFileSelect { file_idx: 0, .. })
+        });
+        app.handle_mouse(click_left(rail.right() - 2, first_rect.y));
+        app.handle_mouse(release_left(rail.right() - 2, first_rect.y));
+        assert_eq!(app.active_file_idx, 0);
+        assert_eq!(app.focus, Focus::Main);
+        assert_eq!(app.display.rail_width(130), rail.width);
+
+        // Horizontal drag starting from 1 col left (`rail.right() - 2`) and 1 col right (`rail.right()`) resizes.
+        for (start_col, target_col, expected_w) in [
+            (rail.right() - 2, 39, 40),
+            (40, 34, 35),
+        ] {
+            render_to_string(&app, 130, 36);
+            app.handle_mouse(click_left(start_col, rail.y + 1));
+            app.handle_mouse(drag_left(target_col, rail.y + 1));
+            app.handle_mouse(release_left(target_col, rail.y + 1));
+            assert_eq!(app.display.rail_width(130), expected_w);
+        }
+    }
+
+    #[test]
+    fn preview_symbol_stays_synced_after_reload_with_hidden_unchanged_first_symbol_and_empty_notice_wraps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let status = git_cmd(root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-b", "main"]);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "mod notes;\n\nenum Commands {\n    Init,\n}\n\nfn main() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/other.rs"), "fn alpha() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        fs::write(root.join("src/other.rs"), "fn alpha() { let _ = 1; }\n").unwrap();
+        run_git(&["add", "src/other.rs"]);
+        run_git(&["commit", "-m", "touch other"]);
+
+        fs::write(
+            root.join("src/main.rs"),
+            "mod notes;\n\nenum Commands {\n    Init,\n    Review,\n}\n\nfn main() {}\n",
+        )
+        .unwrap();
+        run_git(&["add", "src/main.rs"]);
+        run_git(&["commit", "-m", "touch Commands only"]);
+
+        let repo = crate::vcs::detect_repo(root).unwrap();
+        let store = Store::with_root(tmp.path().join("state"));
+        let commits = crate::vcs::list_recent_commits(&repo, 5).unwrap();
+        let mut state = store
+            .load_or_create(
+                &repo.root.to_string_lossy(),
+                repo.vcs,
+                Some("main".into()),
+                Some(DiffScope::Commit),
+            )
+            .unwrap();
+        state.commit_ref = Some(commits[1].sha.clone());
+        let diffs = crate::vcs::load_diffs(&repo, state.scope, state.active_ref(), None).unwrap();
+        let mut app = App::new(repo, store, state, diffs, None, 103, &LaunchOptions::default());
+        assert_eq!(app.active_symbol().map(|s| s.name.as_str()), Some("alpha"));
+
+        // Switch commit via reload_all to commit where `mod notes;` is unchanged (symbols[0]) and `Commands` is changed.
+        app.state.commit_ref = Some(commits[0].sha.clone());
+        app.reload_all(false);
+        assert_eq!(
+            app.active_symbol().map(|s| s.name.as_str()),
+            Some("Commands"),
+            "active_symbol must align with first changed symbol after reload"
+        );
+        let screen = render_to_string(&app, 103, 36);
+        assert!(
+            screen.contains("Preview · Commands"),
+            "Preview title must match highlighted symbol `Commands`:\n{screen}"
+        );
+        assert!(
+            !screen.contains("Preview · notes"),
+            "Preview must never point at hidden unchanged `mod notes;`:\n{screen}"
+        );
+
+        // Even if symbol_index were stale, active_symbol() in SymbolTree derives from symbol_row_cursor.
+        app.symbol_index = 0;
+        assert_eq!(app.active_symbol().map(|s| s.name.as_str()), Some("Commands"));
+
+        // EmptyNotice wraps cleanly on narrow panes without mid-letter clipping like `"3 for F"`.
+        app.diffs[0].hunks.clear();
+        app.view_mode = ViewMode::SymbolDiff;
+        let narrow = render_to_string(&app, 48, 24);
+        assert!(
+            narrow.contains("No diff hunks overlap")
+                && narrow.contains("3 for Full Diff."),
+            "expected wrapped EmptyNotice text:\n{narrow}"
+        );
+        assert!(
+            !narrow.contains("3 for F\n"),
+            "EmptyNotice must not clip mid-word:\n{narrow}"
+        );
+    }
+
+    #[test]
+    fn split_pure_added_cursor_reflow_selection_clear_narrow_full_diff_and_quiet_toggles() {
+        let (_tmp, mut app) = sample_app_with_source_file(140);
+        // Make hunk pure-added lines so SplitRow::Pair has left: None, right: Some(_).
+        app.diffs[0].hunks[0].lines = vec![
+            DiffLine {
+                kind: DiffLineKind::Add,
+                old_line: None,
+                new_line: Some(1),
+                text: "let first = 1;".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Add,
+                old_line: None,
+                new_line: Some(2),
+                text: "let second = 2;".into(),
+            },
+        ];
+        app.view_mode = ViewMode::FullFileDiff;
+        app.diff_layout = DiffLayout::Split;
+        app.focus = Focus::Main;
+        let first_add_row = app
+            .split_diff_rows()
+            .iter()
+            .position(|r| matches!(r, SplitRow::Pair { left: None, right: Some(s) } if s.text == "let first = 1;"))
+            .expect("expected pure-added Split row");
+        app.diff_cursor = first_add_row;
+        let split_single = render_to_string(&app, 140, 28);
+        assert!(
+            split_single.lines().any(|l| l.contains("▸") && l.contains("let first = 1;")),
+            "pure-added Split row must render ▸ cursor on right half:\n{split_single}"
+        );
+
+        // Multi-line range selection over pure-added Split rows renders ┃ on right half.
+        app.selection_anchor = Some(first_add_row);
+        app.diff_cursor = first_add_row + 1;
+        let split_range = render_to_string(&app, 140, 28);
+        assert!(
+            split_range.lines().any(|l| l.contains("┃") && l.contains("let first = 1;"))
+                && split_range.lines().any(|l| l.contains("┃") && l.contains("let second = 2;")),
+            "pure-added Split range must render ┃ on right half:\n{split_range}"
+        );
+
+        // Automatic Split->Unified reflow in on_resize clears selection_anchor.
+        app.on_resize(80);
+        assert_eq!(app.effective_diff_layout(80), DiffLayout::Unified);
+        assert!(app.selection_anchor.is_none());
+
+        // Automatic Split->Unified reflow in change_rail (via resize_rail) also clears selection_anchor.
+        app.on_resize(140);
+        assert_eq!(app.effective_diff_layout(140), DiffLayout::Split);
+        app.selection_anchor = Some(first_add_row);
+        app.resize_rail(60);
+        assert_eq!(app.effective_diff_layout(140), DiffLayout::Unified);
+        assert!(app.selection_anchor.is_none());
+
+        // Narrow `[` / `]` stepping preserves FullFileDiff instead of resetting to SymbolTree.
+        let mut second = app.diffs[0].clone();
+        second.path = "src/second.rs".into();
+        let second_idx = app.diffs.len();
+        app.diffs.push(second);
+        app.on_resize(78);
+        app.view_mode = ViewMode::FullFileDiff;
+        app.focus = Focus::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert_eq!(app.active_file_idx, second_idx);
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        assert_eq!(app.active_file_idx, 0);
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+
+        // Persistent state toggles do not spam transient footer status text.
+        app.state.agent_notes.push(crate::model::AgentNote {
+            id: "N1".into(),
+            anchor: app.state.threads[0].anchor.clone(),
+            kind: crate::model::NoteKind::Risk,
+            body: "Check boundary".into(),
+            dismissed: false,
+        });
+        app.clear_status();
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(app.inline_threads.hidden && app.status_message.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
+        assert!(app.focus_only && app.status_message.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('|'), KeyModifiers::NONE));
+        assert!(app.status_message.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
+        assert!(app.expand_all_context && app.status_message.is_none());
+        for ch in ['g', 'a'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.guidance.visible && app.status_message.is_none());
+        for ch in ['g', 'A'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.nav.advance && app.status_message.is_none());
     }
 }
