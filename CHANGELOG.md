@@ -1,14 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.1.2
 
-- Send directly to an agent on stable Rex, which has no `rex send --submit` yet. Scope pastes the prompt, waits until the agent shows it, then presses Enter.
+- Send directly to an agent on stable Rex, which has no `rex send --submit` yet. Scope pastes the prompt, waits until the agent shows it, then presses `Enter`.
 - Refuse to apply a suggestion when its lines changed after you wrote it. Save suggestions that have no comment, keep the editor open when it is empty, and make `Ctrl+C` cancel a comment before it quits.
-- Scroll with `PageUp`, `PageDown`, `Ctrl+U`, `Ctrl+D`, `Home` and `End`. Clicking a line no longer moves the view, and each file reopens where you left it. Unbound `Ctrl` and `Alt` combinations no longer act as the plain letter.
-- Edit comments, notes, searches and filters with a movable cursor, word movement and line deletion. `Ctrl+J` inserts a newline in every terminal, and `Shift+Enter` and `Ctrl+Enter` now work in Rex and other terminals with the Kitty keyboard protocol.
+- Scroll with `PageUp`, `PageDown`, `Ctrl+U`, `Ctrl+D`, `Home`, and `End`. Clicking a line no longer moves the view, and each file reopens where you left it. Unbound `Ctrl` and `Alt` combinations no longer act as the plain letter.
+- Edit comments, notes, searches, and filters with a movable cursor, word movement, and line deletion. `Ctrl+J` inserts a newline in every terminal, and `Shift+Enter` and `Ctrl+Enter` now work in Rex and other terminals with the Kitty keyboard protocol.
 - Keep the TUI responsive while a language server starts or answers, and cancel the request with `Esc`.
-- Show an `A`, `M` or `D` marker next to the line counts of files, symbols and hunks. Untracked files count as added.
-- Find shortcuts with `/` in Help, which now opens on the current pane, uses the full screen height and shows two columns on wide screens. Narrow headers keep drafts and the linked agent visible, view tabs show their names, and muted text meets a 4.5 contrast ratio.
+- Show an `A`, `M`, or `D` marker next to the line counts of files, symbols, and hunks. Untracked files count as added.
+- Find shortcuts with `/` in Help, which now opens on the current pane, uses the full screen height, and shows two columns on wide screens. Narrow headers keep drafts and the linked agent visible, view tabs show their names, and muted text meets a 4.5 contrast ratio.
 - Show feedback as an error only when something failed, so file names such as `error.rs` no longer turn it red.
 
 ## 1.1.1
