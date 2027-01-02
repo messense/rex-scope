@@ -235,6 +235,10 @@ mod local {
             let stale = dir.join(format!("{}stale", prefix("block:first").unwrap()));
             fs::create_dir(&stale).unwrap();
             drop(UnixListener::bind(stale.join("s")).unwrap());
+            // A process another test is spawning holds a copy of the socket until it execs.
+            while UnixStream::connect(stale.join("s")).is_ok() {
+                std::thread::yield_now();
+            }
 
             let client = connect(dir, "block:first").unwrap();
             let (mut stream, _) = first.socket.accept().unwrap();
