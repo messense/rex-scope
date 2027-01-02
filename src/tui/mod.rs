@@ -3,6 +3,7 @@ pub mod actions;
 mod input;
 mod code_intel;
 pub(crate) mod keymap;
+pub mod plan;
 mod pr;
 pub mod render;
 mod display;
@@ -1097,6 +1098,7 @@ pub struct App {
     pub diff_layout: DiffLayout,
     pub focus: Focus,
     pub overlay: Overlay,
+    pub finish_proposal_selected: usize,
     pub composer: Option<ComposerState>,
 
     pub active_file_idx: usize,
@@ -1245,6 +1247,7 @@ impl App {
                 Focus::FileRail
             },
             overlay: Overlay::None,
+            finish_proposal_selected: 0,
             composer: None,
             active_file_idx: 0,
             rail_index: 0,
@@ -7566,7 +7569,12 @@ impl App {
             self.show_status("No pending threads to copy.".into());
             return;
         }
-        let prompt = agent::build_dispatch_prompt(&self.state, &drafts, DispatchMode::Inline);
+        let prompt = agent::build_dispatch_prompt_with_verdict(
+            &self.state,
+            &drafts,
+            DispatchMode::Inline,
+            self.batch.verdict,
+        );
         let count = drafts.len();
         match RexClient::copy_to_clipboard(&prompt) {
             Ok(()) => self.show_status(format!("Copied {} · drafts kept", render::plural(count, "comment"))),
@@ -8397,6 +8405,95 @@ impl App {
     /// does what it always does there.
     fn handle_finish_key(&mut self, key: KeyEvent) -> bool {
         let modified = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let proposal_len = self
+            .state
+            .commit_proposal
+            .as_ref()
+            .map_or(0, |p| p.groups.len());
+        if proposal_len > 0 && !modified {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.finish_proposal_selected =
+                        (self.finish_proposal_selected + 1) % proposal_len;
+                    return true;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.finish_proposal_selected = if self.finish_proposal_selected == 0 {
+                        proposal_len - 1
+                    } else {
+                        self.finish_proposal_selected - 1
+                    };
+                    return true;
+                }
+                KeyCode::Char(' ') => {
+                    let idx = self.finish_proposal_selected.min(proposal_len - 1);
+                    let group = self
+                        .state
+                        .commit_proposal
+                        .as_ref()
+                        .and_then(|p| p.groups.get(idx))
+                        .cloned();
+                    if let Some(group) = group {
+                        if self.repo.vcs != crate::model::VcsKind::Git {
+                            self.show_error(
+                                "Staging commit proposals is only supported in Git repositories."
+                                    .into(),
+                            );
+                            return true;
+                        }
+                        match crate::propose::stage_commit_group(&self.repo.root, &self.diffs, &group)
+                        {
+                            Ok(count) => {
+                                if let Some(proposal) = &mut self.state.commit_proposal
+                                    && let Some(slot) = proposal.groups.get_mut(idx)
+                                {
+                                    slot.staged = true;
+                                }
+                                if let Some(store) = &self.store {
+                                    let group_id = group.id.clone();
+                                    let _ = store.mutate(self.state.id.as_str(), |disk| {
+                                        if let Some(p) = &mut disk.commit_proposal
+                                            && let Some(slot) =
+                                                p.groups.iter_mut().find(|g| g.id == group_id)
+                                        {
+                                            slot.staged = true;
+                                        }
+                                        Ok(())
+                                    });
+                                }
+                                self.show_status(format!(
+                                    "Staged {} ({}) for commit.",
+                                    group.id,
+                                    render::plural(count, "hunk")
+                                ));
+                            }
+                            Err(err) => {
+                                self.show_error(format!("Could not stage {}: {err}", group.id));
+                            }
+                        }
+                    }
+                    return true;
+                }
+                KeyCode::Char('C') => {
+                    let idx = self.finish_proposal_selected.min(proposal_len - 1);
+                    if let Some(group) = self
+                        .state
+                        .commit_proposal
+                        .as_ref()
+                        .and_then(|p| p.groups.get(idx))
+                    {
+                        match RexClient::copy_to_clipboard(&group.message) {
+                            Ok(()) => self
+                                .show_status(format!("Copied commit message for {}.", group.id)),
+                            Err(err) => self
+                                .show_error(format!("Could not copy commit message: {err}")),
+                        }
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Enter if !modified && !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.explicit_quit = true;
@@ -10325,7 +10422,20 @@ fn run_editor_request(
             app.show_editor_outcome(&req, &outcome);
         }
         LaunchMode::BlockingTerminal => {
-            if let (Some(rex), Some(anchor_block)) = (app.rex.as_ref(), app.review_block_id()) {
+            let label = Path::new(&req.display_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&req.display_path);
+            let rex_anchor = app
+                .rex
+                .as_ref()
+                .and_then(|_| app.review_block_id().map(str::to_owned));
+            let active_host = if rex_anchor.is_some() {
+                Some(crate::host::Host::Rex)
+            } else {
+                crate::host::Host::detect()
+            };
+            if let Some(host) = active_host {
                 let Some(resolved) = editor::resolve_program_in_path(
                     &req.program,
                     std::env::var_os("PATH").as_deref(),
@@ -10336,13 +10446,18 @@ fn run_editor_request(
                     app.show_editor_outcome(&req, &outcome);
                     return;
                 };
-                let label = Path::new(&req.display_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&req.display_path);
-                if let Ok(block_id) =
-                    rex.open_editor_split(anchor_block, &req.cwd, label, &resolved, &req.args)
+                let split_result = if let (Some(rex), Some(anchor_block)) =
+                    (app.rex.as_ref(), rex_anchor.as_deref())
                 {
+                    rex.open_editor_split(anchor_block, &req.cwd, label, &resolved, &req.args)
+                } else {
+                    let mut argv = Vec::with_capacity(1 + req.args.len());
+                    argv.push(resolved.to_string_lossy().into_owned());
+                    argv.extend(req.args.iter().cloned());
+                    let beside = host.own_pane();
+                    host.split_beside(beside.as_deref(), &req.cwd, label, &argv)
+                };
+                if let Ok(block_id) = split_result {
                     let outcome = EditorExecOutcome::OpenedInPane { block_id };
                     app.show_editor_outcome(&req, &outcome);
                     return;
@@ -10734,7 +10849,7 @@ pub fn run_tui(
     run_result
 }
 
-fn probe_standalone_theme() -> Theme {
+pub(crate) fn probe_standalone_theme() -> Theme {
     if theme::no_color_requested() {
         return Theme::no_color();
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::ReviewVerdict;
 use crate::rex::Delivery;
 
 #[derive(Default)]
@@ -9,6 +10,7 @@ pub(super) struct Batch {
     pub expanded: HashSet<ThreadId>,
     pub picking: bool,
     pub offer: Option<QueueOffer>,
+    pub verdict: Option<ReviewVerdict>,
 }
 
 pub(super) struct QueueOffer {
@@ -240,6 +242,9 @@ impl App {
                 };
             }
             KeyCode::Char('y') => self.copy_review(),
+            KeyCode::Char('v') => {
+                self.batch.verdict = ReviewVerdict::cycle(self.batch.verdict);
+            }
             KeyCode::Char('@') if self.rex.is_some() => self.open_agent_picker(),
             KeyCode::Char('Q') => {
                 if let Some(offer) = self.batch.offer.take()
@@ -436,7 +441,12 @@ impl App {
         let mut submitted = false;
         if !queue {
             let refs = originals.iter().collect::<Vec<_>>();
-            let prompt = agent::build_dispatch_prompt(&self.state, &refs, DispatchMode::Auto);
+            let prompt = agent::build_dispatch_prompt_with_verdict(
+                &self.state,
+                &refs,
+                DispatchMode::Auto,
+                self.batch.verdict,
+            );
             let delivery = rex.send_to_block(&block, &prompt, submit);
             submitted = matches!(delivery, Ok(Delivery::Submitted));
             if let Err(error) = delivery {

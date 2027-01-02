@@ -5241,6 +5241,7 @@ mod tests {
                 checks_run: vec!["cargo test".into()],
                 updated_at: 1_700_000_000,
             }),
+            commit_proposal: None,
             created_at: 1_700_000_000,
             updated_at: 1_700_000_010,
         };

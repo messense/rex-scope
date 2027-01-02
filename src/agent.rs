@@ -1,5 +1,5 @@
 use crate::model::{
-    DiffLineKind, FileDiff, ReplyAuthor, ReviewState, ReviewThread, ThreadStatus,
+    DiffLineKind, FileDiff, ReplyAuthor, ReviewState, ReviewThread, ReviewVerdict, ThreadStatus,
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -27,6 +27,15 @@ pub fn build_dispatch_prompt(
     threads: &[&ReviewThread],
     mode: DispatchMode,
 ) -> String {
+    build_dispatch_prompt_with_verdict(state, threads, mode, None)
+}
+
+pub fn build_dispatch_prompt_with_verdict(
+    state: &ReviewState,
+    threads: &[&ReviewThread],
+    mode: DispatchMode,
+    verdict: Option<ReviewVerdict>,
+) -> String {
     let resolved_mode = match mode {
         DispatchMode::Auto => {
             let total_body: usize = threads.iter().map(|t| t.body.chars().count()).sum();
@@ -46,6 +55,9 @@ pub fn build_dispatch_prompt(
         threads.iter().copied().partition(|t| t.intent.is_read_only());
 
     let mut out = String::new();
+    if let Some(v) = verdict {
+        out.push_str(&format!("{}\n\n", v.sentence()));
+    }
     out.push_str(&format!("{}\n\n", format_review_baseline(state)));
 
     let mut included = HashSet::new();
@@ -557,6 +569,7 @@ mod tests {
             reviewed_hashes: BTreeMap::new(),
             agent_notes: Vec::new(),
             brief: None,
+            commit_proposal: None,
             created_at: 1_700_000_000,
             updated_at: 1_700_000_100,
         }
@@ -711,6 +724,24 @@ mod tests {
         assert!(md.contains("Review: rev-42 | Repo: /tmp/repo | Scope: commit [ref: abc1234] | Round: 2"));
         assert!(md.contains("src/auth.rs:42-47 (`verify_token`)"));
         assert!(md.contains("src/auth.rs:12\n"));
+    }
+
+    #[test]
+    fn dispatch_prompt_with_verdict_prepends_sentence_and_leaves_none_unchanged() {
+        let t1 = sample_thread(1, ThreadIntent::Fix, ThreadStatus::Sent, "Check bounds.");
+        let state = sample_state(vec![t1.clone()]);
+        let plain = build_dispatch_prompt(&state, &[&t1], DispatchMode::Inline);
+        let none = build_dispatch_prompt_with_verdict(&state, &[&t1], DispatchMode::Inline, None);
+        assert_eq!(plain, none);
+
+        let with_verdict = build_dispatch_prompt_with_verdict(
+            &state,
+            &[&t1],
+            DispatchMode::Inline,
+            Some(ReviewVerdict::RequestChanges),
+        );
+        assert!(with_verdict.starts_with(ReviewVerdict::RequestChanges.sentence()));
+        assert!(with_verdict.contains(&plain));
     }
 
     #[test]

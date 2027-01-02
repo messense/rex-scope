@@ -351,6 +351,7 @@ impl Store {
             reviewed_hashes: BTreeMap::new(),
             agent_notes: Vec::new(),
             brief: None,
+            commit_proposal: None,
             created_at: now,
             updated_at: now,
         }

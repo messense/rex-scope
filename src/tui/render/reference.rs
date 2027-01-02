@@ -243,6 +243,7 @@ fn scenario_app(screen: &str, width: u16) -> (TempDir, App) {
             checks_run: list("checks_run").map(|c| c.as_str().unwrap().into()).collect(),
             updated_at: now,
         }),
+        commit_proposal: None,
         created_at: now,
         updated_at: now,
     };

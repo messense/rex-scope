@@ -135,6 +135,62 @@ impl ThreadIntent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Approve,
+    ApproveWithNotes,
+    RequestChanges,
+}
+
+impl ReviewVerdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Approve => "Approve",
+            Self::ApproveWithNotes => "Approve with notes",
+            Self::RequestChanges => "Request changes",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::ApproveWithNotes => "approve_with_notes",
+            Self::RequestChanges => "request_changes",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "approve" | "approved" => Some(Self::Approve),
+            "approve_with_notes" | "approve_notes" | "notes" => Some(Self::ApproveWithNotes),
+            "request_changes" | "changes" | "reject" => Some(Self::RequestChanges),
+            _ => None,
+        }
+    }
+
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::Approve => "Verdict: Approve — looks good to proceed.",
+            Self::ApproveWithNotes => {
+                "Verdict: Approve with notes — proceed while taking these notes into account."
+            }
+            Self::RequestChanges => {
+                "Verdict: Request changes — please revise according to the feedback below before proceeding."
+            }
+        }
+    }
+
+    pub fn cycle(current: Option<Self>) -> Option<Self> {
+        match current {
+            None => Some(Self::Approve),
+            Some(Self::Approve) => Some(Self::ApproveWithNotes),
+            Some(Self::ApproveWithNotes) => Some(Self::RequestChanges),
+            Some(Self::RequestChanges) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThreadStatus {
     Draft,
     Queued,
@@ -505,6 +561,21 @@ impl fmt::Display for ReviewStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitGroup {
+    pub id: String,
+    pub message: String,
+    pub hunks: Vec<String>,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitProposal {
+    pub groups: Vec<CommitGroup>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewState {
     pub id: ReviewId,
     #[serde(default)]
@@ -537,6 +608,8 @@ pub struct ReviewState {
     pub reviewed_hashes: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief: Option<ReviewBrief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_proposal: Option<CommitProposal>,
     pub created_at: u64,
     pub updated_at: u64,
 }

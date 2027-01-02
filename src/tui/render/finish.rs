@@ -110,6 +110,43 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::default());
     }
 
+    if let Some(proposal) = app.state.commit_proposal.as_ref()
+        && !proposal.groups.is_empty()
+    {
+        let selected = app
+            .finish_proposal_selected
+            .min(proposal.groups.len().saturating_sub(1));
+        lines.push(Line::from(vec![
+            Span::styled("Proposed commits", bold),
+            Span::styled("  j/k select · Space stage · C copy message", dim),
+        ]));
+        for (idx, group) in proposal.groups.iter().enumerate() {
+            let active = idx == selected;
+            let first = group.message.lines().next().unwrap_or_default();
+            let hunks = plural(group.hunks.len(), "hunk");
+            let prefix_w = group.id.width() + hunks.width() + 8;
+            let msg = truncate_ellipsis(first, width.saturating_sub(prefix_w));
+            let mark = if group.staged { "✓ " } else { "· " };
+            let mark_style = if group.staged {
+                Style::default().fg(t.added_fg)
+            } else {
+                dim
+            };
+            let line = Line::from(vec![
+                Span::styled(mark, mark_style),
+                Span::styled(
+                    format!("{} ", group.id),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(msg, Style::default().fg(t.text)),
+                Span::styled(format!("  ({hunks})"), dim),
+            ])
+            .style(list_selection_style(t, active, true));
+            lines.push(line);
+        }
+        lines.push(Line::default());
+    }
+
     let body_h = area.height.saturating_sub(1);
     let body = Rect { height: body_h, ..area };
     let y = area.y + lines.len().min(usize::from(body_h)) as u16;

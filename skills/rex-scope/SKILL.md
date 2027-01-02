@@ -101,3 +101,32 @@ rex-scope note import --review "$id" notes.json
 ```
 
 Batch input is a JSON array of objects with `file`, `message` and optional `kind` (`rationale`, `trade-off`, `risk`, `verification`). Target one `symbol`, a one-based `hunk`, or a `line` with optional `end_line` within one hunk. Use the new side except for deletion-only hunks. A symbol whose `change` is `removed` reports old-file line numbers, so target it by `symbol`. Omit the target for a whole-file note. Leave dismissals and review marks to the reviewer.
+
+## 7. Review a Markdown plan interactively
+
+Ask the human reviewer to annotate a written plan (comments, removals, replacement proposals, global note, and verdict) before coding:
+
+```sh
+rex-scope plan PLAN.md --wait --title "Auth Migration"
+```
+
+When run from an agent without a TTY inside Rex, Herdr, or tmux, `rex-scope plan` opens a sibling pane for the human reviewer. Pass `--wait` to block and receive the formatted verdict and numbered block notes on stdout, or omit `--wait` to deliver the review back to your pane with `--reply-to`. Drafts persist across rounds and round 2+ highlights added and modified blocks.
+
+## 8. Propose hunk-to-commit groupings
+
+When a change spans multiple logical commits, read deterministic hunk IDs (`<path>#h<N>`) from `rex-scope review outline --review "$id" --json` and attach a commit proposal:
+
+```sh
+rex-scope propose --review "$id" <<'EOF'
+{
+  "groups": [
+    {"message": "feat(auth): validate token length", "hunks": ["src/auth.rs#h1"]},
+    {"message": "test(auth): cover empty tokens", "hunks": ["src/auth.rs#h2"]}
+  ]
+}
+EOF
+rex-scope propose list --review "$id" --json
+rex-scope propose clear --review "$id"
+```
+
+The reviewer can inspect proposed groups on the Finish screen, stage a group's hunks non-destructively into the Git index (`Space`), and copy its commit message (`C`).

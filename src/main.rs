@@ -102,10 +102,69 @@ enum Commands {
     /// Run the Rex 1.1 external block plugin host over REX_PLUGIN_PIPES
     #[command(name = "rex-block")]
     RexBlock(RexBlockArgs),
+    /// Review a Markdown plan in an interactive TUI with block annotations and verdicts
+    Plan(PlanArgs),
+    /// Propose, list, or clear hunk-to-commit groupings for a review
+    Propose(ProposeArgs),
     /// Inspect and validate user config.toml
     Config {
         #[command(subcommand)]
         command: ConfigCommands,
+    },
+}
+
+#[derive(Debug, Args)]
+struct PlanArgs {
+    /// Path to the Markdown plan file
+    file: PathBuf,
+    /// Wait for the human reviewer to submit and print the review to stdout
+    #[arg(long, conflicts_with = "print")]
+    wait: bool,
+    /// Print the formatted review to stdout on submit
+    #[arg(long)]
+    print: bool,
+    /// Deliver the submitted review back to this multiplexer pane ID
+    #[arg(long)]
+    reply_to: Option<String>,
+    /// Write the submitted review output to this file path
+    #[arg(long)]
+    result: Option<PathBuf>,
+    /// Override the plan title shown in the TUI header and review output
+    #[arg(long)]
+    title: Option<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct ProposeArgs {
+    #[command(subcommand)]
+    command: Option<ProposeCommands>,
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long)]
+    review: Option<String>,
+    /// JSON file containing {"groups":[{"message":"...","hunks":["path#h1"]}]} (reads stdin by default)
+    #[arg(long)]
+    file: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProposeCommands {
+    /// List proposed commit groups for a review
+    List {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        review: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the saved commit proposal for a review
+    Clear {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        review: Option<String>,
     },
 }
 
@@ -1502,6 +1561,77 @@ fn cmd_config(cmd: ConfigCommands) -> Result<()> {
     }
 }
 
+fn cmd_propose(args: ProposeArgs) -> Result<()> {
+    let store = Store::new()?;
+    match args.command {
+        Some(ProposeCommands::List { cwd, review, json }) => {
+            let (_repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
+            if json {
+                write_stdout_line(&serde_json::to_string_pretty(&state.commit_proposal)?)?;
+                return Ok(());
+            }
+            let Some(proposal) = state.commit_proposal else {
+                write_stdout_line(&format!("No commit proposal saved for {}.", state.id))?;
+                return Ok(());
+            };
+            for group in &proposal.groups {
+                let mark = if group.staged { "✓" } else { "·" };
+                let first_line = group.message.lines().next().unwrap_or_default();
+                write_stdout_line(&format!(
+                    "{mark} {}  {}  [{}]",
+                    group.id,
+                    first_line,
+                    group.hunks.join(", ")
+                ))?;
+            }
+            Ok(())
+        }
+        Some(ProposeCommands::Clear { cwd, review }) => {
+            let (_repo, state) = load_review_context(&store, cwd.as_deref(), review.as_deref())?;
+            store.mutate(state.id.as_str(), |disk| {
+                disk.commit_proposal = None;
+                Ok(())
+            })?;
+            write_stdout_line(&format!("Cleared commit proposal for {}.", state.id))?;
+            Ok(())
+        }
+        None => {
+            let (repo, state) =
+                load_review_context(&store, args.cwd.as_deref(), args.review.as_deref())?;
+            let snap = state.snapshot_ref(state.scope);
+            let diffs = vcs::load_diffs(&repo, state.scope, state.active_ref(), snap)?;
+            let raw = match args.file {
+                Some(path) if path.as_os_str() != "-" => fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read {}", path.display()))?,
+                _ => {
+                    let mut buf = String::new();
+                    io::Read::read_to_string(&mut io::stdin().lock(), &mut buf)
+                        .context("failed to read commit proposal JSON from stdin")?;
+                    buf
+                }
+            };
+            let input: rex_scope::propose::ProposalInput = serde_json::from_str(&raw)
+                .context("expected JSON object {\"groups\":[{\"message\":\"...\",\"hunks\":[\"path#h1\"]}]}")?;
+            let proposal = rex_scope::propose::build_commit_proposal(
+                input,
+                &diffs,
+                unix_now().to_string(),
+            )?;
+            let count = proposal.groups.len();
+            store.mutate(state.id.as_str(), |disk| {
+                disk.commit_proposal = Some(proposal);
+                Ok(())
+            })?;
+            write_stdout_line(&format!(
+                "Saved {count} proposed commit group{} for {}.",
+                if count == 1 { "" } else { "s" },
+                state.id
+            ))?;
+            Ok(())
+        }
+    }
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -1523,6 +1653,15 @@ fn run() -> Result<()> {
         Some(Commands::Uninstall) => cmd_uninstall(),
         Some(Commands::Skill { command }) => cmd_skill(command),
         Some(Commands::RexBlock(args)) => rex_scope::rex_block::run_plugin_host(args.no_resume),
+        Some(Commands::Plan(args)) => tui::plan::run_plan_command(tui::plan::PlanLaunchOptions {
+            file: args.file,
+            title: args.title,
+            wait: args.wait,
+            print: args.print,
+            reply_to: args.reply_to,
+            result: args.result,
+        }),
+        Some(Commands::Propose(args)) => cmd_propose(args),
         Some(Commands::Config { command }) => cmd_config(command),
     }
 }
@@ -1544,6 +1683,20 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+        assert!(Cli::try_parse_from(["rex-scope", "plan", "PLAN.md", "--wait"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "rex-scope",
+            "plan",
+            "PLAN.md",
+            "--reply-to",
+            "%12",
+            "--title",
+            "Rollout"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["rex-scope", "propose", "--review", "rev_1", "--file", "p.json"]).is_ok());
+        assert!(Cli::try_parse_from(["rex-scope", "propose", "list", "--review", "rev_1", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["rex-scope", "propose", "clear", "--review", "rev_1"]).is_ok());
     }
 
     #[test]

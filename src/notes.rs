@@ -95,6 +95,7 @@ pub fn outline(store: &Store, review: &str, json: bool) -> Result<()> {
                     "end_line": s.end_line, "change": s.change,
                 })).collect::<Vec<_>>(),
                 "hunks": hunks.map(|(i, h)| json!({
+                    "id": rex_scope::propose::hunk_id(&file.path, i + 1),
                     "hunk": i + 1, "old_start": h.old_start, "old_count": h.old_count,
                     "new_start": h.new_start, "new_count": h.new_count,
                 })).collect::<Vec<_>>(),

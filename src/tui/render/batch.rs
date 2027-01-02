@@ -113,6 +113,18 @@ pub(super) fn draw(
         if notes.is_empty() {
             lines.push(Line::styled("   e adds a note for the batch", dim));
         }
+        if let Some(verdict) = app.batch.verdict {
+            let color = match verdict {
+                crate::model::ReviewVerdict::Approve => t.added_fg,
+                crate::model::ReviewVerdict::ApproveWithNotes => t.accent,
+                crate::model::ReviewVerdict::RequestChanges => t.changed_fg,
+            };
+            lines.push(Line::from(vec![
+                Span::styled("   Verdict: ", dim),
+                Span::styled(verdict.label(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                Span::styled("  (v cycles)", dim),
+            ]));
+        }
     }
 
     let gap = u16::from(area.height >= 16);
