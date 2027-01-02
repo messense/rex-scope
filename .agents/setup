@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb: Rust with Clippy, and built dependencies for the tests.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+step() {
+  local start=$SECONDS
+  echo "==> $*"
+  "$@"
+  echo "    took $((SECONDS - start))s"
+}
+
+# Tree-sitter grammars compile C and C++.
+packages=()
+command -v curl >/dev/null || packages+=(curl ca-certificates)
+command -v c++ >/dev/null || packages+=(build-essential)
+if ((${#packages[@]})); then
+  step sudo apt-get update -qq
+  step sudo apt-get install -y -qq "${packages[@]}"
+fi
+
+export PATH="$HOME/.cargo/bin:$PATH"
+install_rustup() {
+  curl --proto '=https' --tlsv1.2 --compressed -fsSL https://sh.rustup.rs |
+    sh -s -- -y --profile minimal --component clippy
+}
+if command -v rustup >/dev/null; then
+  # CI uses the latest stable toolchain.
+  step rustup toolchain install stable --profile minimal --component clippy
+else
+  step install_rustup
+fi
+
+step cargo fetch --locked
+step cargo test --locked --no-run
