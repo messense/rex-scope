@@ -15,6 +15,7 @@ pub(super) struct FileTree {
     closed: HashSet<String>,
     selected: usize,
     top: Cell<usize>,
+    natural_width: u16,
 }
 
 struct TreeRow {
@@ -51,6 +52,21 @@ impl FileTree {
             .iter()
             .position(|r| Some(r.path.as_str()) == target)
             .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
+
+        // Auto rail width caps at 42 cols (`DisplayState::rail_width`), so stop scanning early.
+        const MAX_AUTO_RAIL: usize = 42;
+        let mut max_w = UnicodeWidthStr::width(" All Files [4]") + 2;
+        for row in &self.rows {
+            let depth = row.path.matches('/').count();
+            let name = row.path.rsplit('/').next().unwrap_or_default();
+            let w = depth * 2 + 2 + name.width() + usize::from(row.directory) + 2;
+            max_w = max_w.max(w);
+            if max_w >= MAX_AUTO_RAIL {
+                max_w = MAX_AUTO_RAIL;
+                break;
+            }
+        }
+        self.natural_width = max_w as u16;
     }
 
     fn start(&self, area: Rect) -> usize {
@@ -63,14 +79,7 @@ impl FileTree {
     }
 
     pub(super) fn natural_width(&self) -> u16 {
-        let mut max_w = UnicodeWidthStr::width(" All Files [4]") + 2;
-        for row in &self.rows {
-            let depth = row.path.matches('/').count();
-            let name = row.path.rsplit('/').next().unwrap_or_default();
-            let w = depth * 2 + 2 + name.width() + usize::from(row.directory) + 2;
-            max_w = max_w.max(w);
-        }
-        max_w.min(u16::MAX as usize) as u16
+        self.natural_width
     }
 
     pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App, frame_width: u16) {

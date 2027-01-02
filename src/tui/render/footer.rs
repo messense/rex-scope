@@ -14,9 +14,9 @@ fn actions(
     image_meta: Option<&BinaryImageMeta>,
 ) -> Vec<Hint> {
     let rail_visible = app.is_rail_visible(area.width);
-    let multi_files = app.visible_file_count() > 1;
+    let multi_files = app.has_multiple_visible_files();
     let multi_hunks = app.visible_hunks().take(2).count() > 1;
-    let can_fold = app.file_folded().is_some();
+    let can_fold = app.can_fold_file();
     let esc_hint = if app.active_file_has_symbols() {
         Some((key_for(Leave), "symbols"))
     } else if rail_visible && app.focus == Focus::Main {
@@ -43,7 +43,7 @@ fn actions(
             }
             out.push(("j/k", "move"));
         }
-        (Focus::FileRail, _, true) => match app.rail_entries().get(app.rail_index) {
+        (Focus::FileRail, _, true) => match hits.active_rail_entry.as_ref() {
             Some(RailEntry::MutedHeader(_)) => {
                 out.push((key_for(Activate), if app.show_muted {
                         "hide muted"
@@ -130,8 +130,7 @@ fn actions(
             let active_transient = app
                 .active_file()
                 .is_none_or(|f| app.transient_paths.contains(&f.path));
-            let rows = app.symbol_tree_rows();
-            match rows.get(app.symbol_row_cursor) {
+            match hits.active_symbol_row.as_ref() {
                 Some(SymbolTreeRow::SymbolHeader { expanded, .. }) => {
                     out.push((key_for(Activate), if *expanded { "collapse" } else { "expand" }));
                     if !active_transient {

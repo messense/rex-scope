@@ -620,8 +620,14 @@ pub struct DiffHunk {
 impl DiffHunk {
     /// What the hunk does to the code, with its added and deleted line counts.
     pub fn change(&self) -> (SymbolChange, usize, usize) {
-        let count = |kind| self.lines.iter().filter(|l| l.kind == kind).count();
-        let (added, deleted) = (count(DiffLineKind::Add), count(DiffLineKind::Delete));
+        let (mut added, mut deleted) = (0usize, 0usize);
+        for line in &self.lines {
+            match line.kind {
+                DiffLineKind::Add => added += 1,
+                DiffLineKind::Delete => deleted += 1,
+                DiffLineKind::Context => {}
+            }
+        }
         let change = match (added, deleted) {
             (0, 0) => SymbolChange::Unchanged,
             (_, 0) => SymbolChange::Added,

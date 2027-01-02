@@ -1,6 +1,8 @@
 use crate::languages::{LangKind, detect_lang, ts_language};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -185,6 +187,12 @@ fn is_recognized_code_path(path: &str) -> bool {
 const MAX_WORD_DIFF_CELLS: usize = 250_000;
 /// Larger replaced blocks pair their lines by position.
 const MAX_PAIRED_LINE_CELLS: usize = 40_000;
+/// Lines with more visible tokens skip fuzzy pairing to avoid O(pairs * tokens) stalls.
+const MAX_SORTED_WORDS: usize = 256;
+/// Replaced blocks with more paired lines skip per-line word diffing to keep huge hunks instant.
+const MAX_INLINE_DIFF_PAIRS: usize = 512;
+/// Bounds `AlignedBlocks` memory across large multi-file review sessions.
+const MAX_ALIGNED_BLOCK_CACHE: usize = 512;
 
 fn is_spaceless(c: char) -> bool {
     matches!(
@@ -199,29 +207,37 @@ fn is_spaceless(c: char) -> bool {
     )
 }
 
-/// Splits a line into words and single grapheme clusters for everything else, so re-indenting a
-/// line only marks the indent that was added and multi-codepoint emojis or combining sequences
-/// stay intact. Scripts written without spaces get one token per grapheme cluster.
-fn word_tokens(line: &str) -> Vec<&str> {
+/// Splits a line into words and single grapheme clusters for everything else, paired with each
+/// token's non-whitespace grapheme count.
+fn word_tokens_counted(line: &str) -> Vec<(&str, usize)> {
     let mut tokens = Vec::new();
     let mut start = 0;
     let mut in_word = false;
+    let mut vis = 0usize;
     for (i, grapheme) in line.grapheme_indices(true) {
         let word = grapheme.chars().next().is_some_and(|c| {
             (c.is_alphanumeric() || c == '_')
                 && !is_spaceless(c)
                 && !grapheme.contains(['\u{fe0f}', '\u{20e3}'])
         });
+        let g_vis = usize::from(!grapheme.trim().is_empty());
         if i > 0 && !(word && in_word) {
-            tokens.push(&line[start..i]);
+            tokens.push((&line[start..i], vis));
             start = i;
+            vis = g_vis;
+        } else {
+            vis += g_vis;
         }
         in_word = word;
     }
     if !line.is_empty() {
-        tokens.push(&line[start..]);
+        tokens.push((&line[start..], vis));
     }
     tokens
+}
+
+fn word_tokens(line: &str) -> Vec<&str> {
+    word_tokens_counted(line).into_iter().map(|(t, _)| t).collect()
 }
 
 /// Marks the tokens of each side that belong to their longest common subsequence.
@@ -300,11 +316,20 @@ pub fn inline_diff_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range
     if old.len().max(new.len()) > MAX_HIGHLIGHT_LINE_BYTES || old == new {
         return Default::default();
     }
-    let (a, b) = (word_tokens(old), word_tokens(new));
+    let a_counted = word_tokens_counted(old);
+    let b_counted = word_tokens_counted(new);
+    let a: Vec<&str> = a_counted.iter().map(|(t, _)| *t).collect();
+    let b: Vec<&str> = b_counted.iter().map(|(t, _)| *t).collect();
     let (kept_a, kept_b) = common_tokens(&a, &b);
-    let visible = |text: &str| text.graphemes(true).filter(|g| !g.trim().is_empty()).count();
-    let shared: usize = a.iter().zip(&kept_a).filter(|(_, kept)| **kept).map(|(t, _)| visible(t)).sum();
-    if shared * 3 < visible(old).min(visible(new)).max(1) {
+    let vis_old: usize = a_counted.iter().map(|(_, v)| *v).sum();
+    let vis_new: usize = b_counted.iter().map(|(_, v)| *v).sum();
+    let shared: usize = a_counted
+        .iter()
+        .zip(&kept_a)
+        .filter(|(_, kept)| **kept)
+        .map(|((_, v), _)| *v)
+        .sum();
+    if shared * 3 < vis_old.min(vis_new).max(1) {
         return Default::default();
     }
     (changed_ranges(&a, &kept_a), changed_ranges(&b, &kept_b))
@@ -317,12 +342,18 @@ fn sorted_words(line: &str) -> Vec<&str> {
     }
     let mut words = word_tokens(line);
     words.retain(|word| !word.trim().is_empty());
+    if words.len() > MAX_SORTED_WORDS {
+        return Vec::new();
+    }
     words.sort_unstable();
     words
 }
 
 /// The bytes two lines share, or zero when that is less than half of them.
-fn line_similarity(old: &[&str], new: &[&str]) -> usize {
+fn line_similarity(old: &[&str], new: &[&str], total: usize) -> usize {
+    if old.is_empty() || new.is_empty() {
+        return 0;
+    }
     let (mut i, mut j, mut shared) = (0, 0, 0);
     while i < old.len() && j < new.len() {
         match old[i].cmp(new[j]) {
@@ -335,7 +366,6 @@ fn line_similarity(old: &[&str], new: &[&str]) -> usize {
             }
         }
     }
-    let total: usize = old.iter().chain(new).map(|word| word.len()).sum();
     if shared * 4 >= total { shared } else { 0 }
 }
 
@@ -346,13 +376,15 @@ pub fn pair_lines(old: &[&str], new: &[&str]) -> Vec<(Option<usize>, Option<usiz
     if (1..=MAX_PAIRED_LINE_CELLS).contains(&(old.len() * new.len())) {
         let a: Vec<_> = old.iter().map(|line| sorted_words(line)).collect();
         let b: Vec<_> = new.iter().map(|line| sorted_words(line)).collect();
+        let a_bytes: Vec<usize> = a.iter().map(|w| w.iter().map(|t| t.len()).sum()).collect();
+        let b_bytes: Vec<usize> = b.iter().map(|w| w.iter().map(|t| t.len()).sum()).collect();
         let width = new.len() + 1;
         let mut score = vec![0usize; old.len() * new.len()];
         // `best[i * width + j]` is the highest total for `old[i..]` and `new[j..]`.
         let mut best = vec![0usize; (old.len() + 1) * width];
         for i in (0..old.len()).rev() {
             for j in (0..new.len()).rev() {
-                let here = line_similarity(&a[i], &b[j]);
+                let here = line_similarity(&a[i], &b[j], a_bytes[i] + b_bytes[j]);
                 score[i * new.len() + j] = here;
                 let matched = if here > 0 { best[(i + 1) * width + j + 1] + here } else { 0 };
                 best[i * width + j] = matched.max(best[(i + 1) * width + j]).max(best[i * width + j + 1]);
@@ -396,11 +428,13 @@ pub struct LinePair {
 }
 
 fn compare_lines(old: &[&str], new: &[&str]) -> Rc<[LinePair]> {
-    pair_lines(old, new)
+    let pairs = pair_lines(old, new);
+    let diff_words = pairs.len() <= MAX_INLINE_DIFF_PAIRS;
+    pairs
         .into_iter()
         .map(|(i, j)| {
             let (old_changes, new_changes) = match (i, j) {
-                (Some(i), Some(j)) => inline_diff_ranges(old[i], new[j]),
+                (Some(i), Some(j)) if diff_words => inline_diff_ranges(old[i], new[j]),
                 _ => Default::default(),
             };
             LinePair { old: i, new: j, old_changes, new_changes }
@@ -408,9 +442,34 @@ fn compare_lines(old: &[&str], new: &[&str]) -> Rc<[LinePair]> {
         .collect()
 }
 
+type BlockKey = (u64, u64, usize, usize);
+
+fn block_key(old: &[&str], new: &[&str]) -> BlockKey {
+    let mut sip = DefaultHasher::new();
+    let mut fnv: u64 = 0xcbf29ce484222325;
+    let feed = |sip: &mut DefaultHasher, fnv: &mut u64, lines: &[&str]| {
+        lines.len().hash(sip);
+        for line in lines {
+            line.hash(sip);
+            for &b in line.as_bytes() {
+                *fnv ^= u64::from(b);
+                *fnv = fnv.wrapping_mul(0x100000001b3);
+            }
+            *fnv ^= 0xff;
+            *fnv = fnv.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(&mut sip, &mut fnv, old);
+    0xfe_u8.hash(&mut sip);
+    fnv ^= 0xfe;
+    fnv = fnv.wrapping_mul(0x100000001b3);
+    feed(&mut sip, &mut fnv, new);
+    (sip.finish(), fnv, old.len(), new.len())
+}
+
 /// Remembers aligned blocks, because diff rows are rebuilt on every key press and frame.
 #[derive(Default)]
-pub struct AlignedBlocks(RefCell<HashMap<String, Rc<[LinePair]>>>);
+pub struct AlignedBlocks(RefCell<HashMap<BlockKey, Rc<[LinePair]>>>);
 
 impl AlignedBlocks {
     /// Aligns a block of deleted lines with the added lines that replaced it.
@@ -419,9 +478,17 @@ impl AlignedBlocks {
         if old.is_empty() || new.is_empty() {
             return compare_lines(old, new);
         }
-        // Lines hold no newlines, so an empty line between the sides keeps keys unique.
-        let key = format!("{}\n\n{}", old.join("\n"), new.join("\n"));
-        self.0.borrow_mut().entry(key).or_insert_with(|| compare_lines(old, new)).clone()
+        let key = block_key(old, new);
+        let mut cache = self.0.borrow_mut();
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+        if cache.len() >= MAX_ALIGNED_BLOCK_CACHE {
+            cache.clear();
+        }
+        let aligned = compare_lines(old, new);
+        cache.insert(key, aligned.clone());
+        aligned
     }
 
     pub fn clear(&self) {
@@ -924,6 +991,7 @@ fn materialize_spans(
 
     let mut spans: Vec<StyledSpan> = Vec::with_capacity(cuts.len());
     let mut remaining = tokens;
+    let mut rem_em = emphasis;
     for pair in cuts.windows(2) {
         let s = pair[0];
         let e = pair[1];
@@ -938,7 +1006,10 @@ fn materialize_spans(
             .filter(|(r, _)| r.start <= s && e <= r.end)
             .map(|(_, k)| *k)
             .unwrap_or(TokenKind::Plain);
-        let emphasized = emphasis.iter().any(|em| em.start <= s && e <= em.end);
+        while rem_em.first().is_some_and(|em| em.end <= s) {
+            rem_em = &rem_em[1..];
+        }
+        let emphasized = rem_em.first().is_some_and(|em| em.start <= s && e <= em.end);
         let slice = &text[s..e];
         if let Some(last) = spans.last_mut()
             && last.kind == kind

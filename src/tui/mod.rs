@@ -866,6 +866,8 @@ pub struct UiHitMap {
     active_note: Option<String>,
     note_outdated: bool,
     note_max_scroll: usize,
+    active_rail_entry: Option<RailEntry>,
+    active_symbol_row: Option<SymbolTreeRow>,
     pub composer_max_scroll: usize,
     composer_width: usize,
     pub overlay_modal_area: Option<Rect>,
@@ -884,6 +886,8 @@ impl UiHitMap {
         self.active_note = None;
         self.note_outdated = false;
         self.note_max_scroll = 0;
+        self.active_rail_entry = None;
+        self.active_symbol_row = None;
         self.composer_max_scroll = 0;
         self.composer_width = 0;
         self.overlay_modal_area = None;
@@ -2458,18 +2462,28 @@ impl App {
         let Some(sym) = self.active_symbol() else {
             return Vec::new();
         };
-        self.build_diff_rows_for(file, Some(sym))
+        self.build_diff_rows_for(file, Some(sym), true)
     }
 
     pub fn rail_entries(&self) -> Vec<RailEntry> {
         self.build_rail_entries(false)
     }
 
-    pub(super) fn visible_file_count(&self) -> usize {
-        self.rail_entries()
-            .into_iter()
-            .filter(|e| matches!(e, RailEntry::File { .. }))
-            .count()
+    pub(super) fn has_multiple_visible_files(&self) -> bool {
+        let mut count = 0usize;
+        for diff in &self.diffs {
+            if !self.passes_filters(diff) {
+                continue;
+            }
+            if diff.muted && !self.show_muted {
+                continue;
+            }
+            count += 1;
+            if count >= 2 {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn natural_rail_width_for_entries(&self, entries: &[RailEntry]) -> u16 {
@@ -2564,7 +2578,9 @@ impl App {
         depth: usize,
         include_hidden: bool,
         out: &mut Vec<RailEntry>,
-    ) {
+    ) -> (usize, usize, usize, usize) {
+        let (mut total_added, mut total_deleted, mut total_reviewed, mut total_files) =
+            (0usize, 0usize, 0usize, 0usize);
         for (dir_name, child) in &node.subdirs {
             let mut label = dir_name.clone();
             let mut key = if prefix.is_empty() {
@@ -2585,32 +2601,59 @@ impl App {
                 }
             }
 
-            let (added, deleted, reviewed_count, total_count) = self.aggregate_dir_stats(cur);
             let collapsed = self.collapsed_folders.contains(&key);
-
+            let folder_idx = out.len();
             out.push(RailEntry::Folder {
                 key: key.clone(),
                 label: format!("{label}/"),
                 depth,
                 collapsed,
+                added: 0,
+                deleted: 0,
+                reviewed_count: 0,
+                total_count: 0,
+            });
+
+            let (a, d, r, t) = if include_hidden || !collapsed {
+                self.emit_dir_children(cur, &key, depth + 1, include_hidden, out)
+            } else {
+                self.aggregate_dir_stats(cur)
+            };
+            if let RailEntry::Folder {
                 added,
                 deleted,
                 reviewed_count,
                 total_count,
-            });
-
-            if include_hidden || !collapsed {
-                self.emit_dir_children(cur, &key, depth + 1, include_hidden, out);
+                ..
+            } = &mut out[folder_idx]
+            {
+                *added = a;
+                *deleted = d;
+                *reviewed_count = r;
+                *total_count = t;
             }
+            total_added += a;
+            total_deleted += d;
+            total_reviewed += r;
+            total_files += t;
         }
 
         for (file_idx, name) in &node.files {
+            if let Some(file) = self.diffs.get(*file_idx) {
+                total_added += file.added;
+                total_deleted += file.deleted;
+                total_files += 1;
+                if self.is_file_reviewed(file) {
+                    total_reviewed += 1;
+                }
+            }
             out.push(RailEntry::File {
                 file_idx: *file_idx,
                 depth,
                 name: name.clone(),
             });
         }
+        (total_added, total_deleted, total_reviewed, total_files)
     }
 
     fn aggregate_dir_stats(&self, node: &DirNode) -> (usize, usize, usize, usize) {
@@ -2788,6 +2831,14 @@ impl App {
     }
 
     pub fn diff_rows(&self) -> Vec<DiffRow> {
+        self.diff_rows_inner(true)
+    }
+
+    pub(super) fn diff_rows_without_emphasis(&self) -> Vec<DiffRow> {
+        self.diff_rows_inner(false)
+    }
+
+    fn diff_rows_inner(&self, compute_emphasis: bool) -> Vec<DiffRow> {
         let Some(file) = self.active_file() else {
             return vec![DiffRow::EmptyNotice(format!(
                 "No changed files in `{}` scope. Press v for scope menu.",
@@ -2800,11 +2851,11 @@ impl App {
         } else {
             None
         };
-        self.build_diff_rows_for(file, symbol_filter)
+        self.build_diff_rows_for(file, symbol_filter, compute_emphasis)
     }
 
     pub fn split_diff_rows(&self) -> Vec<SplitRow> {
-        let unified = self.diff_rows();
+        let unified = self.diff_rows_without_emphasis();
         build_split_rows(&self.aligned_blocks, &unified)
     }
 
@@ -2844,7 +2895,7 @@ impl App {
         if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
             self.split_diff_rows().len()
         } else {
-            self.diff_rows().len()
+            self.diff_rows_without_emphasis().len()
         }
     }
 
@@ -2861,6 +2912,7 @@ impl App {
         &self,
         file: &FileDiff,
         symbol_filter: Option<&SymbolNode>,
+        compute_emphasis: bool,
     ) -> Vec<DiffRow> {
         let matching_threads = self.inline_threads_for(file, symbol_filter);
         if file.binary {
@@ -3003,7 +3055,12 @@ impl App {
             }
 
             // Compute intra-line emphasis on hunk lines before filtering / interleaving threads.
-            let hunk_emphases = line_emphasis(&self.aligned_blocks, hunk.lines.iter().map(|l| (l.kind, l.text.as_str())));
+            let hunk_emphases = compute_emphasis.then(|| {
+                line_emphasis(
+                    &self.aligned_blocks,
+                    hunk.lines.iter().map(|l| (l.kind, l.text.as_str())),
+                )
+            });
             let hunk_new_lines: BTreeSet<u32> = if matching_threads.is_empty() {
                 BTreeSet::new()
             } else {
@@ -3038,7 +3095,9 @@ impl App {
                     old_line: line.old_line,
                     new_line: line.new_line,
                     text: line.text.clone(),
-                    emphasis: hunk_emphases[line_idx].clone(),
+                    emphasis: hunk_emphases
+                        .as_ref()
+                        .map_or_else(Vec::new, |e| e[line_idx].clone()),
                 });
 
                 if let Some(ln) = match_ln {

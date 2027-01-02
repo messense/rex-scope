@@ -32,6 +32,19 @@ impl App {
             })
     }
 
+    pub(super) fn can_fold_file(&self) -> bool {
+        let Some(file) = self.active_file() else {
+            return false;
+        };
+        if self.view_mode == ViewMode::SymbolTree {
+            return file
+                .symbols
+                .iter()
+                .any(|s| self.show_unchanged_symbols || s.change != SymbolChange::Unchanged);
+        }
+        self.visible_hunks().next().is_some()
+    }
+
     pub(super) fn file_folded(&self) -> Option<bool> {
         let file = self.active_file()?;
         if self.view_mode == ViewMode::SymbolTree {

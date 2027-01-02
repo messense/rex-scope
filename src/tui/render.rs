@@ -495,6 +495,7 @@ fn draw_file_rail(
     let visible_height = inner.height as usize;
     let scroll = keep_visible(&app.display.rail_top, app.rail_index, entries.len(), visible_height);
     let total_w = inner.width as usize;
+    app.hit_map.borrow_mut().active_rail_entry = entries.get(app.rail_index).cloned();
 
     // Align diff-stat and thread-badge columns across visible rail rows.
     let (mut rail_added_w, mut rail_deleted_w, mut rail_thread_w) = (0usize, 0usize, 0usize);
@@ -2221,6 +2222,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
 
     let rows = app.symbol_tree_rows();
     let cursor = app.symbol_row_cursor.min(rows.len().saturating_sub(1));
+    app.hit_map.borrow_mut().active_symbol_row = rows.get(cursor).cloned();
     let active_thread_id = rows.get(cursor).and_then(|r| r.thread_id());
     let range_info = active_multiline_range(app);
 
@@ -2686,6 +2688,7 @@ fn draw_diff_rows(
         return;
     }
 
+    let is_split = app.effective_diff_layout(frame_width) == DiffLayout::Split;
     // One screen on either side preserves centering and end-of-file backfill.
     let (first, rows) = if let Some(hunk) = app.whole_file_hunk() {
         let cursor = app.diff_cursor.min(hunk.lines.len());
@@ -2708,10 +2711,13 @@ fn draw_diff_rows(
             }
         }).collect();
         (first, rows)
+    } else if is_split {
+        // Split view computes its own line alignment; skip unified emphasis to avoid double work.
+        (0, app.diff_rows_without_emphasis())
     } else {
         (0, app.diff_rows())
     };
-    if app.effective_diff_layout(frame_width) == DiffLayout::Split {
+    if is_split {
         let split_rows = super::build_split_rows(&app.aligned_blocks, &rows);
         let cursor = app
             .diff_cursor
@@ -4930,8 +4936,14 @@ fn compute_visual_scroll(
     };
 
     // Never leave blank space below the last row while rows above could fill it.
-    let mut tail_h: usize = row_heights[start..].iter().sum();
-    while start > 0 {
+    let mut tail_h: usize = 0;
+    for h in &row_heights[start..] {
+        tail_h += (*h).max(1);
+        if tail_h >= visible_height {
+            break;
+        }
+    }
+    while start > 0 && tail_h < visible_height {
         tail_h += row_heights[start - 1].max(1);
         if tail_h > visible_height {
             break;
