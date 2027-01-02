@@ -15,7 +15,18 @@ impl App {
     }
 
     pub(super) fn has_in_scope_notes(&self) -> bool {
-        self.state.agent_notes.iter().any(|n| self.note_in_scope(n))
+        let active_files: HashSet<&str> = self
+            .state
+            .agent_notes
+            .iter()
+            .filter(|n| !n.dismissed)
+            .map(|n| n.anchor.file.as_str())
+            .collect();
+        !active_files.is_empty()
+            && self
+                .diffs
+                .iter()
+                .any(|f| active_files.contains(f.path.as_str()))
     }
 
     pub(super) fn step_note(&mut self, forward: bool) {

@@ -173,7 +173,6 @@ impl Store {
                 .open(&tmp_path)?;
             set_mode_0600(&tmp_path)?;
             file.write_all(&payload)?;
-            file.sync_all()?;
             Ok(())
         })();
         if let Err(err) = write_result {

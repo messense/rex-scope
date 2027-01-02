@@ -57,6 +57,7 @@ impl Question {
         path: &str,
         content: &str,
         line: u32,
+        cancelled: &AtomicBool,
     ) -> Result<Answer> {
         let candidates = match self {
             Self::Hover { column } => {
@@ -69,6 +70,9 @@ impl Question {
         let mut server = String::new();
         let mut here: Vec<LspLocation> = Vec::new();
         for (symbol, column) in candidates.into_iter().take(6) {
+            if cancelled.load(Ordering::Relaxed) {
+                anyhow::bail!("cancelled");
+            }
             let found = servers.definition(root, path, content, line, column)?;
             server = found.server_name;
             let mut elsewhere: Vec<LspLocation> = Vec::new();
@@ -127,12 +131,12 @@ impl App {
         let Some(path) = self.active_file().map(|f| f.path.clone()) else {
             return;
         };
-        let content = self.read_view_file(&path).or_else(|_| {
-            self.file_lines_cache
-                .get(&path)
-                .map(|lines| lines.join("\n"))
-                .context("file not readable on disk")
-        });
+        let content = self
+            .file_lines_cache
+            .get(&path)
+            .map(|lines| lines.join("\n"))
+            .ok_or_else(|| anyhow::anyhow!("not cached"))
+            .or_else(|_| self.read_view_file(&path));
         let content = match content {
             Ok(content) => content,
             Err(e) => {
@@ -160,7 +164,14 @@ impl App {
             let mut servers = servers.lock().unwrap_or_else(PoisonError::into_inner);
             // An earlier request can hold the servers until it times out.
             if !cancelled.load(Ordering::Relaxed) {
-                let _ = tx.send(question.ask(&mut servers, &root, &path, &content, line));
+                let _ = tx.send(question.ask(
+                    &mut servers,
+                    &root,
+                    &path,
+                    &content,
+                    line,
+                    &cancelled,
+                ));
             }
         });
     }

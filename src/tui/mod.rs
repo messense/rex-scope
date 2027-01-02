@@ -963,6 +963,7 @@ pub struct App {
     pub theme: Theme,
     pub kitty: crate::kitty::KittySession,
     csi16t_cell_px: Option<crate::kitty::CellPixelSize>,
+    rex_cell_px: Option<Option<(u16, u16)>>,
     pub image_diff_mode: ImageDiffViewMode,
     pub svg_preview_active: bool,
     active_image_cache: RefCell<Option<BinaryImageCacheEntry>>,
@@ -1096,6 +1097,7 @@ impl App {
             theme: Theme::ansi_fallback(),
             kitty: crate::kitty::KittySession::disabled(),
             csi16t_cell_px: None,
+            rex_cell_px: None,
             image_diff_mode: ImageDiffViewMode::Compare,
             svg_preview_active: false,
             active_image_cache: RefCell::new(None),
@@ -1446,8 +1448,14 @@ impl App {
             .and_then(|(c, r, x, y)| crate::kitty::CellPixelSize::from_winsize(c, r, x, y))
             .is_some();
         let rex_px = if !has_tioc_px && self.csi16t_cell_px.is_none() {
-            if let (Some(rex), Some(block_id)) = (self.rex.as_ref(), self.review_block_id()) {
-                rex.query_block_size(block_id).ok().flatten()
+            if let Some(cached) = self.rex_cell_px {
+                cached
+            } else if let (Some(rex), Some(block_id)) =
+                (self.rex.as_ref(), self.review_block_id().map(str::to_owned))
+            {
+                let queried = rex.query_block_size(&block_id).ok().flatten();
+                self.rex_cell_px = Some(queried);
+                queried
             } else {
                 None
             }
@@ -2866,13 +2874,16 @@ impl App {
     }
 
     pub fn threads_for_symbol(&self, file: &FileDiff, sym: &SymbolNode) -> Vec<&ReviewThread> {
+        let has_removed =
+            file.status != FileStatus::Deleted && file.symbols.iter().any(SymbolNode::is_removed);
         // Old and new line numbers only compare with their own side.
         let same_side = |t: &ReviewThread| {
             file.status == FileStatus::Deleted
                 || sym.is_removed()
-                    == t.anchor.symbol_path.as_ref().is_some_and(|id| {
-                        file.symbols.iter().any(|s| s.is_removed() && s.id == *id)
-                    })
+                    == (has_removed
+                        && t.anchor.symbol_path.as_ref().is_some_and(|id| {
+                            file.symbols.iter().any(|s| s.is_removed() && s.id == *id)
+                        }))
         };
         self.state
             .threads
@@ -7807,17 +7818,92 @@ impl App {
             || disk.rex.viewer_block_id != self.state.rex.viewer_block_id
     }
 
+    fn merge_shared_state(&mut self, fresh_state: ReviewState) {
+        self.reconcile_batch(&fresh_state);
+        self.state.name = fresh_state.name;
+        self.state.status = fresh_state.status;
+        self.state.threads = fresh_state.threads;
+        self.state.reviewed_hashes = fresh_state.reviewed_hashes;
+        self.state.agent_notes = fresh_state.agent_notes;
+        if self.state.brief != fresh_state.brief {
+            self.guidance.step = None;
+        }
+        self.state.brief = fresh_state.brief;
+        self.state.round = fresh_state.round;
+        self.state.snapshots = fresh_state.snapshots;
+        self.state.updated_at = fresh_state.updated_at;
+        self.state.rex.agent_block_id = fresh_state.rex.agent_block_id;
+        if fresh_state.rex.viewer_block_id.is_some() {
+            self.state.rex.viewer_block_id = fresh_state.rex.viewer_block_id;
+        }
+        if let Some(ref pending) = self.pending_paste_submit {
+            let any_progressed = pending.thread_ids.iter().any(|tid| {
+                self.state
+                    .threads
+                    .iter()
+                    .find(|t| &t.id == tid)
+                    .is_none_or(|t| t.status != ThreadStatus::Sent)
+            });
+            if any_progressed {
+                self.pending_paste_submit = None;
+            }
+        }
+    }
+
     pub fn reload_state_only(&mut self) {
-        let prev_preview = self.preview.take();
-        let prev_preview_lines = prev_preview
+        let Some(fresh_state) = self
+            .store
             .as_ref()
-            .and_then(|p| self.file_lines_cache.get(p.path()).cloned());
-        self.reload_all(false);
-        if let Some(preview) = prev_preview
-            && self.active_file().is_some_and(|f| f.path == preview.path())
-            && self.file_lines_cache.get(preview.path()) == prev_preview_lines.as_ref()
+            .and_then(|s| s.load_by_id(self.state.id.as_str()).ok())
+        else {
+            return;
+        };
+        // Snapshot-scoped diffs depend on `snapshots`; fall back to full reload when they change.
+        if matches!(self.state.scope, DiffScope::LastTurn | DiffScope::Interdiff)
+            && fresh_state.snapshots != self.state.snapshots
         {
-            self.preview = Some(preview);
+            let prev_preview = self.preview.take();
+            let prev_preview_lines = prev_preview
+                .as_ref()
+                .and_then(|p| self.file_lines_cache.get(p.path()).cloned());
+            self.reload_all(false);
+            if let Some(preview) = prev_preview
+                && self.active_file().is_some_and(|f| f.path == preview.path())
+                && self.file_lines_cache.get(preview.path()) == prev_preview_lines.as_ref()
+            {
+                self.preview = Some(preview);
+            }
+            return;
+        }
+
+        self.progress.take();
+        self.merge_shared_state(fresh_state);
+        if let Some(preview_path) = self.preview.as_ref().map(|p| p.path().to_owned()) {
+            let current_lines = self
+                .read_view_file(&preview_path)
+                .ok()
+                .map(|text| text.lines().map(str::to_string).collect::<Vec<_>>());
+            if current_lines.as_ref() != self.file_lines_cache.get(&preview_path) {
+                self.preview = None;
+                if let Some(lines) = current_lines {
+                    self.file_lines_cache.insert(preview_path, lines);
+                } else {
+                    self.file_lines_cache.remove(&preview_path);
+                }
+            }
+        }
+        let threads_before = self.state.threads.clone();
+        store::recompute_drift(&mut self.state, &self.diffs);
+        if self.state.threads != threads_before {
+            let _ = self.save_review();
+        }
+        self.refresh_natural_rail_width();
+        self.clamp_diff_cursor();
+        let sym_rows_len = self.symbol_tree_rows().len();
+        if sym_rows_len == 0 {
+            self.symbol_row_cursor = 0;
+        } else if self.symbol_row_cursor >= sym_rows_len {
+            self.symbol_row_cursor = sym_rows_len - 1;
         }
     }
 
@@ -7853,35 +7939,7 @@ impl App {
         if let Some(store) = &self.store
             && let Ok(fresh_state) = store.load_by_id(self.state.id.as_str())
         {
-            self.reconcile_batch(&fresh_state);
-            self.state.name = fresh_state.name;
-            self.state.status = fresh_state.status;
-            self.state.threads = fresh_state.threads;
-            self.state.reviewed_hashes = fresh_state.reviewed_hashes;
-            self.state.agent_notes = fresh_state.agent_notes;
-            if self.state.brief != fresh_state.brief {
-                self.guidance.step = None;
-            }
-            self.state.brief = fresh_state.brief;
-            self.state.round = fresh_state.round;
-            self.state.snapshots = fresh_state.snapshots;
-            self.state.updated_at = fresh_state.updated_at;
-            self.state.rex.agent_block_id = fresh_state.rex.agent_block_id;
-            if fresh_state.rex.viewer_block_id.is_some() {
-                self.state.rex.viewer_block_id = fresh_state.rex.viewer_block_id;
-            }
-            if let Some(ref pending) = self.pending_paste_submit {
-                let any_progressed = pending.thread_ids.iter().any(|tid| {
-                    self.state
-                        .threads
-                        .iter()
-                        .find(|t| &t.id == tid)
-                        .is_none_or(|t| t.status != ThreadStatus::Sent)
-                });
-                if any_progressed {
-                    self.pending_paste_submit = None;
-                }
-            }
+            self.merge_shared_state(fresh_state);
         }
         if let Some(cur) = self
             .rex

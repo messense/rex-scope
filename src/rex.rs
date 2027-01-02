@@ -1,13 +1,15 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 const KNOWN_AGENTS: &[&str] = &[
     "claude",
@@ -453,16 +455,22 @@ impl RexClient {
             .spawn()
             .with_context(|| format!("failed to spawn {}", self.rex_bin.display()))?;
 
-        // Rex can reject its arguments and exit before it reads a long prompt. Its own error
-        // explains that better than the broken pipe does.
-        let written = match child.stdin.take() {
-            Some(mut stdin) => stdin.write_all(stdin_bytes),
-            None => Ok(()),
-        };
-
-        let output = child
-            .wait_with_output()
-            .context("failed to wait for rex process")?;
+        // Write stdin on a scoped thread while wait_with_output drains stdout/stderr so prompts
+        // larger than the OS pipe buffer (64 KiB) cannot deadlock.
+        let (written, output) = std::thread::scope(|s| {
+            let writer = child.stdin.take().map(|mut stdin| {
+                s.spawn(move || stdin.write_all(stdin_bytes))
+            });
+            let output = child
+                .wait_with_output()
+                .context("failed to wait for rex process");
+            let written = match writer {
+                Some(handle) => handle.join().unwrap_or(Ok(())),
+                None => Ok(()),
+            };
+            (written, output)
+        });
+        let output = output?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -553,12 +561,24 @@ impl RexClient {
 
     /// Delivers a review prompt. An error means that nothing reached the block.
     pub fn send_to_block(&self, block_id: &str, text: &str, submit: bool) -> Result<Delivery> {
-        if submit {
+        static NO_SUBMIT_BINS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        let no_submit_cache = NO_SUBMIT_BINS.get_or_init(|| Mutex::new(HashSet::new()));
+        let skip_submit_flag = no_submit_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&self.rex_bin);
+
+        if submit && !skip_submit_flag {
             let args = ["send", "--submit", "-b", block_id];
             match self.run_rex_with_stdin(&args, text.as_bytes()) {
                 Ok(_) => return Ok(Delivery::Submitted),
                 // Rex Server before 1.0.2 cannot paste and press Enter in one step.
-                Err(err) if err.to_string().contains("unknown flag: --submit") => {}
+                Err(err) if err.to_string().contains("unknown flag: --submit") => {
+                    no_submit_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(self.rex_bin.clone());
+                }
                 Err(err) => return Err(err),
             }
         }
