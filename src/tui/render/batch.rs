@@ -28,7 +28,8 @@ pub(super) fn draw(
     let text = Style::default().fg(t.text);
     let you = Style::default().fg(t.you_fg).add_modifier(Modifier::BOLD);
     let detail = |body: &str, style| {
-        wrap_display_text(body, width - 6, width - 6)
+        let wrap_w = width.saturating_sub(6).max(1);
+        wrap_display_text(body, wrap_w, wrap_w)
             .into_iter()
             .map(move |s| Line::styled(format!("   {s}"), style))
     };
@@ -70,7 +71,11 @@ pub(super) fn draw(
                 crate::model::AnchorKind::File => name.to_owned(),
                 _ => format!("{name}:{}", tr.anchor.start_line),
             };
-            let place_w = if width >= 64 { place.width() + 2 } else { 0 };
+            let place_w = if width >= 64 && place.width() + 2 + 15 + 12 <= width {
+                place.width() + 2
+            } else {
+                0
+            };
             let first = body.lines().next().unwrap_or_default();
             left.push(Span::styled(
                 truncate_ellipsis(first, width.saturating_sub(15 + place_w)),

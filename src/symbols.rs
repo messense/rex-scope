@@ -155,6 +155,12 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
 
 /// The kind of entry that stands for changed lines outside every symbol, such as imports.
 pub const LOOSE_KIND: &str = "lines";
+const LOOSE_ID_PREFIX: &str = "(lines)";
+
+/// Reports whether `id` identifies a synthetic loose-change entry rather than a parsed symbol.
+pub fn is_loose_id(id: &str) -> bool {
+    id.split('#').next() == Some(LOOSE_ID_PREFIX)
+}
 
 /// Adds one entry per hunk for its changed lines that no symbol covers, so every change is listed
 /// and counts toward progress.
@@ -201,7 +207,11 @@ fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<S
             (false, false) => SymbolChange::Changed,
         };
         let shown = if added.is_empty() { &deleted } else { &added };
-        let Some((_, name)) = shown.iter().find(|(_, text)| !text.is_empty()) else {
+        let Some((_, name)) = shown
+            .iter()
+            .chain(deleted.iter())
+            .find(|(_, text)| !text.is_empty())
+        else {
             continue;
         };
         let mut hasher = Sha256::new();
@@ -210,8 +220,8 @@ fn with_loose_changes(mut symbols: Vec<SymbolNode>, hunks: &[DiffHunk]) -> Vec<S
             hasher.update(b"\n");
         }
         let id = match loose.len() {
-            0 => LOOSE_KIND.to_string(),
-            n => format!("{LOOSE_KIND}#{}", n + 1),
+            0 => LOOSE_ID_PREFIX.to_string(),
+            n => format!("{LOOSE_ID_PREFIX}#{}", n + 1),
         };
         let signature: String = name.chars().take(120).collect();
         let node = SymbolNode {
@@ -1220,6 +1230,39 @@ mod tests {
                 ("changed", 9, 11, 1, 1),
             ]
         );
+    }
+
+    #[test]
+    fn loose_changes_do_not_collide_with_lines_symbol_and_keep_blank_replacements() {
+        let patch = concat!(
+            "diff --git a/a.rs b/a.rs\n",
+            "--- a/a.rs\n",
+            "+++ b/a.rs\n",
+            "@@ -1,4 +1,4 @@\n",
+            "-use std::fs;\n",
+            "+\n",
+            " \n",
+            "-pub fn lines() -> usize { 1 }\n",
+            "+pub fn lines() -> usize { 2 }\n",
+        );
+        let hunks = crate::vcs::parse_unified_diff(patch).remove(0).hunks;
+        let src = "\n\npub fn lines() -> usize { 2 }\n";
+        let symbols = extract_symbols("a.rs", src, &hunks);
+        let loose = symbols.iter().find(|s| s.kind == LOOSE_KIND).unwrap();
+        let func = symbols.iter().find(|s| s.kind == "fn").unwrap();
+        assert_ne!(loose.id, func.id);
+        assert!(is_loose_id(&loose.id));
+        assert!(!is_loose_id(&func.id));
+        assert_eq!(loose.name, "use std::fs;");
+        assert_eq!((loose.added, loose.deleted), (1, 1));
+    }
+
+    #[test]
+    fn rust_const_static_and_macro_are_extracted_as_symbols() {
+        let src = "const LIMIT: usize = 10;\nstatic NAME: &str = \"x\";\nmacro_rules! greet { () => {}; }\n";
+        let symbols = extract_symbols("a.rs", src, &[]);
+        let items: Vec<_> = symbols.iter().map(|s| (s.kind.as_str(), s.name.as_str())).collect();
+        assert_eq!(items, [("const", "LIMIT"), ("static", "NAME"), ("macro", "greet")]);
     }
 
     #[test]

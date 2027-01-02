@@ -12,9 +12,9 @@ pub enum Action {
     ToggleNotes,
     /// Go to a file or symbol
     Open {
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         file: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         symbol: Option<String>,
     },
 }
@@ -274,6 +274,23 @@ mod local {
             server.write_all(b"scope/0").unwrap();
             assert!(exchange(client, Action::Threads).is_err());
             assert_eq!(server.read(&mut [0; 32]).unwrap(), 0);
+        }
+
+        #[test]
+        fn open_action_round_trips_over_ipc_with_symbol() {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let sent = Action::Open {
+                file: "-leading.rs".into(),
+                symbol: Some("-heading".into()),
+            };
+            let worker = std::thread::spawn(move || exchange(client, sent));
+            assert!(matches!(
+                receive(&mut server),
+                Ok(Action::Open { file, symbol }) if file == "-leading.rs" && symbol.as_deref() == Some("-heading")
+            ));
+            server.write_all(b"ok Opened").unwrap();
+            drop(server);
+            assert_eq!(worker.join().unwrap().unwrap(), "Opened");
         }
     }
 }

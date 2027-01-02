@@ -834,7 +834,6 @@ fn is_pinned_revision_scope(scope: DiffScope) -> bool {
 pub enum ClickTarget {
     SetView(ViewMode),
     SetImageDiffMode(ImageDiffViewMode),
-    ToggleUnchangedSymbols,
     ToggleDiffLayout,
     OpenScopeMenu,
     OpenThreadsOverlay,
@@ -843,7 +842,6 @@ pub enum ClickTarget {
     SendAllPending,
     OpenAgentPicker,
     ToggleFocusOnly,
-    ToggleFocus,
     ToggleRail,
     ToggleBrief,
     JumpBriefStep(usize),
@@ -1038,6 +1036,7 @@ pub struct App {
     diff_snapshots: Vec<tempfile::TempDir>,
     pub pending_editor_launch: Option<EditorLaunchRequest>,
     pub theme: Theme,
+    theme_refresh_requested: bool,
     pub kitty: crate::kitty::KittySession,
     csi16t_cell_px: Option<crate::kitty::CellPixelSize>,
     rex_cell_px: Option<Option<(u16, u16)>>,
@@ -1177,6 +1176,7 @@ impl App {
             diff_snapshots: Vec::new(),
             pending_editor_launch: None,
             theme: Theme::ansi_fallback(),
+            theme_refresh_requested: false,
             kitty: crate::kitty::KittySession::disabled(),
             csi16t_cell_px: None,
             rex_cell_px: None,
@@ -1543,9 +1543,13 @@ impl App {
 
         if self.raw_mode_active {
             let caps = theme::probe_pty_capabilities(THEME_PROBE_TIMEOUT);
-            self.kitty.set_supported(caps.kitty_graphics);
-            KITTY_ACTIVE_FOR_PANIC.store(caps.kitty_graphics, Ordering::SeqCst);
-            self.csi16t_cell_px = caps.csi16t_cell_px;
+            if caps.kitty_graphics || !self.kitty.is_supported() {
+                self.kitty.set_supported(caps.kitty_graphics);
+                KITTY_ACTIVE_FOR_PANIC.store(caps.kitty_graphics, Ordering::SeqCst);
+            }
+            if caps.csi16t_cell_px.is_some() {
+                self.csi16t_cell_px = caps.csi16t_cell_px;
+            }
             self.refresh_cell_pixel_size();
 
             if let Some(mut pal) = caps.palette {
@@ -3351,19 +3355,28 @@ impl App {
 
     fn uncollapse_ancestors_of_file(&mut self, path: &str) {
         let mut to_remove = Vec::new();
-        for key in &self.collapsed_folders {
-            let prefix = format!("{key}/");
-            let group = || {
+        let group = self
+            .collapsed_folders
+            .iter()
+            .any(|key| key.starts_with('/'))
+            .then(|| {
                 let entries = self.build_rail_entries(true);
                 let file = entries.iter().position(|e| {
                     matches!(e, RailEntry::File { file_idx, .. } if self.diffs[*file_idx].path == path)
                 })?;
-                entries[..file].iter().rev().find_map(|e| match e {
-                    RailEntry::Folder { key, .. } => Some(key.clone()),
-                    _ => None,
-                })
-            };
-            if path.starts_with(&prefix) || (key.starts_with('/') && group().as_ref() == Some(key)) {
+                entries[..file]
+                    .iter()
+                    .rev()
+                    .take_while(|e| !matches!(e, RailEntry::MutedHeader { .. }))
+                    .find_map(|e| match e {
+                        RailEntry::Folder { key, .. } => Some(key.clone()),
+                        _ => None,
+                    })
+            })
+            .flatten();
+        for key in &self.collapsed_folders {
+            let prefix = format!("{key}/");
+            if path.starts_with(&prefix) || (key.starts_with('/') && group.as_ref() == Some(key)) {
                 to_remove.push(key.clone());
             }
         }
@@ -4225,7 +4238,7 @@ impl App {
                 return;
             }
             Overlay::Finish => {
-                if self.handle_finish_key(key.code) {
+                if self.handle_finish_key(key) {
                     return;
                 }
             }
@@ -4522,7 +4535,7 @@ impl App {
             // The header and the rail stay usable next to the finish screen.
             match hit {
                 Some(ClickTarget::FinishAction(key)) => {
-                    self.handle_finish_key(key);
+                    self.handle_finish_key(KeyEvent::new(key, KeyModifiers::NONE));
                 }
                 Some(target) => {
                     self.overlay = Overlay::None;
@@ -4755,14 +4768,13 @@ impl App {
                     self.focus = Focus::Main;
                 }
             },
-            ClickTarget::ToggleUnchangedSymbols => self.toggle_unchanged_symbols(),
             ClickTarget::ToggleDiffLayout => self.toggle_diff_layout(),
             ClickTarget::OpenScopeMenu => self.open_scope_menu(),
             ClickTarget::OpenThreadsOverlay => {
                 self.open_threads();
             }
             ClickTarget::FinishAction(key) => {
-                self.handle_finish_key(key);
+                self.handle_finish_key(KeyEvent::new(key, KeyModifiers::NONE));
             }
             ClickTarget::OpenFinish => self.overlay = Overlay::Finish,
             ClickTarget::SendAllPending => self.preview_or_submit_paste(),
@@ -4771,15 +4783,6 @@ impl App {
             }
             ClickTarget::ToggleFocusOnly => {
                 self.toggle_focus_only();
-            }
-            ClickTarget::ToggleFocus => {
-                self.clear_selection();
-                if self.is_rail_visible(self.last_width) {
-                    self.focus = match self.focus {
-                        Focus::FileRail => Focus::Main,
-                        Focus::Main => Focus::FileRail,
-                    };
-                }
             }
             ClickTarget::ToggleRail => {
                 self.toggle_rail();
@@ -7664,7 +7667,7 @@ impl App {
     ) -> Option<(ThreadAnchor, Option<DiffLineKind>)> {
         let (mut anchor, kind) = self.anchor_at_cursor(prefer_left_in_split)?;
         // Loose changes are numbered by position, so their ID cannot find them again.
-        anchor.symbol_path.take_if(|id| id.split('#').next() == Some(LOOSE_KIND));
+        anchor.symbol_path.take_if(|id| crate::symbols::is_loose_id(id));
         Some((anchor, kind))
     }
 
@@ -8017,24 +8020,25 @@ impl App {
 
     /// Returns false for a key that is not about finishing, which goes back to the review and
     /// does what it always does there.
-    fn handle_finish_key(&mut self, key: KeyCode) -> bool {
-        match key {
-            KeyCode::Enter => {
+    fn handle_finish_key(&mut self, key: KeyEvent) -> bool {
+        let modified = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Enter if !modified && !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.explicit_quit = true;
                 self.should_quit = true;
             }
-            KeyCode::Char('y') => match RexClient::copy_to_clipboard(&render::finish_summary(self)) {
+            KeyCode::Char('y') if !modified => match RexClient::copy_to_clipboard(&render::finish_summary(self)) {
                 Ok(()) => self.show_status("Copied the summary.".into()),
                 Err(err) => self.show_error(format!("Could not copy the summary: {err}")),
             },
-            KeyCode::Char('p') => {
+            KeyCode::Char('p') if !modified => {
                 self.overlay = Overlay::None;
                 self.open_preview();
             }
-            KeyCode::Char('d') => self.open_threads(),
+            KeyCode::Char('d') if !modified => self.open_threads(),
             _ => {
                 self.overlay = Overlay::None;
-                return key == KeyCode::Esc;
+                return key.code == KeyCode::Esc && !modified;
             }
         }
         true
@@ -8729,7 +8733,11 @@ impl App {
         }
 
         if harvest_replies {
-            self.refresh_theme();
+            if self.raw_mode_active {
+                self.theme_refresh_requested = true;
+            } else {
+                self.refresh_theme();
+            }
             self.refresh_linked_agent_label();
         }
 
@@ -10075,7 +10083,8 @@ pub fn run_tui(
                     }
                 }
 
-                theme_changed |= theme_rx.as_ref().is_some_and(|rx| rx.try_iter().count() > 0);
+                theme_changed |= std::mem::take(&mut app.theme_refresh_requested)
+                    || theme_rx.as_ref().is_some_and(|rx| rx.try_iter().count() > 0);
                 // The colors come back through the same input that carries key presses.
                 if theme_changed && !event::poll(Duration::ZERO)? {
                     theme_changed = false;
@@ -10097,7 +10106,8 @@ pub fn run_tui(
                 if app.expire_status(now) {
                     break;
                 }
-                let polling = listening || watcher_rx.is_some() || app.repo_search_running()
+                let polling = listening || watcher_rx.is_some() || theme_rx.is_some()
+                    || app.repo_search_running()
                     || app.lsp.waiting() || app.pr.loading() || app.graphics_loading()
                     || app.rounds.as_ref().is_some_and(rounds::Panel::loading);
                 let timeout = app.status_deadline.map(|deadline| deadline.saturating_duration_since(now));
@@ -10142,6 +10152,7 @@ pub fn run_tui(
                         KITTY_ACTIVE_FOR_PANIC
                             .store(app.kitty.is_supported(), Ordering::SeqCst);
                         watcher = start_fs_watcher(&app.repo, state_dir.as_deref());
+                        app.watch_agent();
                         sync.invalidate_titles();
                         sync.last_viewer_file = None;
                     }

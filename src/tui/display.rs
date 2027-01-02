@@ -449,7 +449,7 @@ fn row_starts(text: &str, width: usize, limit: usize) -> Vec<usize> {
     for word in text.split_inclusive(char::is_whitespace) {
         let at = word.as_ptr() as usize - text.as_ptr() as usize;
         let cells = word.trim_end().width();
-        if col > 0 && col + cells > room && cells <= rest {
+        if col > 0 && cells > 0 && col + cells > room && cells <= rest {
             starts.push(at);
             (col, room) = (0, rest);
         }
@@ -531,5 +531,7 @@ mod tests {
         assert_eq!(rows("let value = compute(first);", 27), ["let value = compute(first);"]);
         assert_eq!(rows(&"x".repeat(60), 26), ["x".repeat(26), "x".repeat(24), "x".repeat(10)]);
         assert_eq!(rows("界界 界界界界界界界界界界界", 24), ["界界 ", "界界界界界界界界界界界"]);
+        assert_eq!(rows("0123456789  ", 10), ["0123456789  "]);
+        assert_eq!(rows("0123456789   abc", 10), ["0123456789   ", "abc"]);
     }
 }

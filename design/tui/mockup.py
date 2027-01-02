@@ -10,7 +10,7 @@
 
 Screens: review, symbols, compose, send, finish, help. README.md describes the workflow.
 """
-import argparse, difflib, html, json, re, shutil, sys, textwrap, time, unicodedata
+import argparse, difflib, html, itertools, json, re, shutil, sys, textwrap, time, unicodedata
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -122,7 +122,11 @@ def header(s, who, state, tab, right, done=None):
     total = len(SCENARIO["open"]["symbols"]) + sum(f.get("changes", 1) for f in rest)
     done = total if done == "all" else sum(f.get("reviewed", False) for f in SCENARIO["files"])
     bar = 12 if wide else 6
-    full = done * bar // total
+    full = (done * bar + total // 2) // total
+    if full == 0 and done > 0:
+        full = 1
+    elif full == bar and done < total:
+        full = bar - 1
     s.right(
         s.w - 2, 0,
         (f"round {SCENARIO['round']}   " if wide else "", "dim"),
@@ -575,7 +579,7 @@ def changes(folder, wanted):
         found = True
         print(f"\n{name}")
         part, row = "", 0
-        for a, b in zip(want.splitlines(), have.splitlines() or [""] * len(want.splitlines())):
+        for a, b in itertools.zip_longest(want.splitlines(), have.splitlines(), fillvalue=""):
             if a.startswith("# "):
                 part, row = a[2:], 0
                 continue

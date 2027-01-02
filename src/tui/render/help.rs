@@ -195,7 +195,12 @@ pub(super) fn draw_short(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 Span::styled(label.to_owned(), Style::default().fg(t.text_dim)),
             ])
         }));
-        let rect = Rect::new(inner.x + x, inner.y + y, inner.width.saturating_sub(x), 7);
+        let col_w = if columns == 2 && i == 0 {
+            (width / 2).saturating_sub(2)
+        } else {
+            inner.width.saturating_sub(x)
+        };
+        let rect = Rect::new(inner.x + x, inner.y + y, col_w, 7);
         frame.render_widget(Paragraph::new(lines), rect.intersection(inner));
     }
 }

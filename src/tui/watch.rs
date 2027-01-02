@@ -86,7 +86,13 @@ impl Changes {
         self.rescan |= event.need_rescan();
         for path in event.paths {
             if state_dir.is_some_and(|dir| path.starts_with(dir)) {
-                self.state = true;
+                let ignore = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with(".resume-") || name.starts_with(".tmp-"));
+                if !ignore {
+                    self.state = true;
+                }
                 continue;
             }
             let relative = path.strip_prefix(&repo.root).unwrap_or(&path);
@@ -119,6 +125,11 @@ impl Changes {
     }
 }
 
+fn palette_fingerprint(reply: &str) -> Option<&str> {
+    // What follows the palette is the text on the screen.
+    reply.rsplit_once("\x1b]4;").map(|(palette, _)| palette)
+}
+
 /// Reports when Rex gives this pane other colors, such as after a light or dark switch.
 ///
 /// Terminals can announce that with mode 2031, but crossterm 0.29 swallows every key after the
@@ -128,9 +139,8 @@ pub(super) fn start_theme_watcher(rex: RexClient, block: String) -> mpsc::Receiv
     std::thread::spawn(move || {
         let mut last = None;
         loop {
-            // What follows the palette is the text on the screen.
             if let Ok(reply) = rex.query_terminal_palette(&block)
-                && let Some((palette, _)) = reply.rsplit_once("\x1b]4;")
+                && let Some(palette) = palette_fingerprint(&reply)
                 && last.as_deref() != Some(palette)
                 && last.replace(palette.to_owned()).is_some()
                 && tx.send(()).is_err()
@@ -239,6 +249,9 @@ mod tests {
         changes.add(change("build/build log"), &repo, Some(&state));
         changes.add(change("build/cache"), &repo, Some(&state));
         assert_eq!(changes.kind(&repo), None);
+        changes.add(change("state/.resume-rev_1.json"), &repo, Some(&state));
+        changes.add(change("state/.tmp-prefs-1-0"), &repo, Some(&state));
+        assert_eq!(changes.kind(&repo), None);
         changes.add(change("state/review.json"), &repo, Some(&state));
         assert_eq!(changes.kind(&repo), Some(WatchKind::State));
         changes.add(change("Cargo.lock"), &repo, Some(&state));
@@ -246,5 +259,16 @@ mod tests {
         changes.paths.remove(&repo.root.join("Cargo.lock"));
         changes.add(change("new.rs"), &repo, Some(&state));
         assert_eq!(changes.kind(&repo), Some(WatchKind::Repo));
+    }
+
+    #[test]
+    fn palette_fingerprint_ignores_screen_text_after_osc4() {
+        let dark = "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b]4;0;rgb:1111/1111/1111\x1b\\\x1b]4;255;rgb:eeee/eeee/eeee\x1b\\screen A";
+        let dark_different_screen =
+            "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b]4;0;rgb:1111/1111/1111\x1b\\\x1b]4;255;rgb:eeee/eeee/eeee\x1b\\screen B";
+        let light = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b]4;0;rgb:1111/1111/1111\x1b\\\x1b]4;255;rgb:eeee/eeee/eeee\x1b\\screen B";
+        assert_eq!(palette_fingerprint(dark), palette_fingerprint(dark_different_screen));
+        assert_ne!(palette_fingerprint(dark), palette_fingerprint(light));
+        assert_eq!(palette_fingerprint("no osc palette"), None);
     }
 }

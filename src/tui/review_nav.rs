@@ -146,7 +146,7 @@ impl App {
 
     pub(super) fn after_mark(&mut self, mark: bool) {
         let (reviewed, total, _) = self.review_progress();
-        if mark && reviewed == total {
+        if mark && total > 0 && reviewed == total {
             self.overlay = Overlay::Finish;
             self.clamp_rail_index();
             return;

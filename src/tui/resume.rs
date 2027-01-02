@@ -33,6 +33,7 @@ impl App {
         else {
             return;
         };
+        self.resume = saved.clone();
         if place && let Some(location) = saved.location {
             self.go_to(location);
         }
@@ -54,17 +55,25 @@ impl App {
         self.goto_line = None;
         self.nav.draft = None;
         self.pending_g = false;
+        self.gutter_dragging = false;
+        self.display.drag = None;
+        self.batch.picking = false;
+        self.close_markdown_preview();
         let kept = self.keep_composer();
         self.push_jump_origin();
         self.open_repo_file(file, None);
-        if let Some(file) = self.active_file()
-            && let Some(idx) = symbol.and_then(|name| file.find_symbol(name))
+        let opened = self.active_file().is_some_and(|active| active.path == file);
+        if opened
+            && let Some(active) = self.active_file()
+            && let Some(idx) = symbol.and_then(|name| active.find_symbol(name))
         {
             self.symbol_index = idx;
+            self.sync_symbol_row_cursor_to_symbol();
             self.view_mode = ViewMode::SymbolDiff;
             self.diff_cursor = 0;
+            self.code_offset = 0;
         }
-        if kept {
+        if opened && kept {
             self.show_status("Kept your unfinished comment · U to recover".into());
         }
     }
