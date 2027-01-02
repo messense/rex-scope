@@ -10,6 +10,11 @@ pub(super) trait AnchorRow {
 
 fn matches_line(file: &FileDiff, note: &AgentNote, old: Option<u32>, new: Option<u32>) -> bool {
     let anchor = &note.anchor;
+    if let Some(id) = &anchor.symbol_path
+        && file.symbols.iter().any(|s| s.is_removed() && s.id == *id)
+    {
+        return old == Some(anchor.end_line);
+    }
     anchor.kind == AnchorKind::Lines
         && (new == Some(anchor.end_line)
             || (new.is_none()

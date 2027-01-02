@@ -109,8 +109,11 @@ pub fn outline(store: &Store, review: &str, json: bool) -> Result<()> {
             ))?;
             for sym in symbols {
                 write_stdout_line(&format!(
-                    "  {}  L{}–{}",
-                    sym.id, sym.start_line, sym.end_line
+                    "  {}  L{}–{}{}",
+                    sym.id,
+                    sym.start_line,
+                    sym.end_line,
+                    if sym.is_removed() { " (removed)" } else { "" }
                 ))?;
             }
             for (i, h) in hunks {
@@ -212,6 +215,7 @@ impl NoteInput {
                 let symbol = file
                     .symbols
                     .iter()
+                    .filter(|s| s.is_removed() == (hunk.new_count == 0))
                     .filter(|s| s.start_line <= start && end <= s.end_line)
                     .max_by_key(|s| s.depth);
                 Ok(ThreadAnchor {

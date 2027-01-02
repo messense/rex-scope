@@ -2194,7 +2194,7 @@ fn draw_symbol_tree(frame: &mut Frame<'_>, area: Rect, app: &App, focused: bool)
                 let reviewed = app.state.is_reviewed(&key, &sym.span_hash);
                 let salience = app.symbol_salience(&file.path, &sym.id).map(|(p, _)| p);
                 let sym_threads: Vec<&ReviewThread> = app
-                    .threads_for_symbol(&file.path, sym)
+                    .threads_for_symbol(file, sym)
                     .into_iter()
                     .filter(|tr| tr.status != ThreadStatus::Resolved)
                     .collect();
@@ -5754,6 +5754,7 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
     use std::fs;
     use std::process::Command;
@@ -7399,6 +7400,117 @@ mod tests {
             let end = render_to_string(&app, 140, 28);
             assert!(end.contains("TAIL"), "{end}");
         }
+    }
+
+    #[test]
+    fn removed_symbols_use_old_lines_for_display_threads_and_navigation() {
+        let (tmp, mut app) = sample_app(100);
+        app.state.threads.clear();
+        app.state.brief = None;
+        // `gone` was on old lines 5 to 9. `kept` is on the same lines of the new file.
+        let content = "fn kept_a() {}\n\n\n\nfn kept() {\n    k1();\n    k2();\n    k3();\n}\n";
+        let patch = "diff --git a/demo.rs b/demo.rs
+--- a/demo.rs
++++ b/demo.rs
+@@ -2,12 +2,6 @@
+ 
+ 
+ 
+-fn gone() {
+-    g1();
+-    g2();
+-    g3();
+-}
+-
+ fn kept() {
+     k1();
+     k2();
+";
+        fs::write(tmp.path().join("demo.rs"), content).unwrap();
+        app.diffs = crate::vcs::parse_unified_diff(patch);
+        app.diffs[0].symbols = crate::symbols::extract_symbols("demo.rs", content, &app.diffs[0].hunks);
+        app.active_file_idx = 0;
+        let names: Vec<_> = app.diffs[0].symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["kept_a", "gone", "kept"]);
+        app.view_mode = ViewMode::SymbolTree;
+        app.symbol_index = 1;
+        app.symbol_row_cursor = 0;
+        app.expanded_symbols.insert("demo.rs::gone".into());
+        app.ensure_active_file_cached();
+
+        let code: Vec<_> = app
+            .symbol_tree_rows()
+            .into_iter()
+            .filter_map(|r| match r {
+                SymbolTreeRow::CodeLine { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(code, ["fn gone() {", "    g1();", "    g2();", "    g3();", "}"]);
+
+        let gone = app.diffs[0].symbols[1].clone();
+        let kept = app.diffs[0].symbols[2].clone();
+        let anchor = ThreadAnchor {
+            symbol_path: Some(gone.id.clone()),
+            start_line: 6,
+            end_line: 6,
+            kind: crate::model::AnchorKind::Lines,
+            ..ThreadAnchor::file(&app.diffs[0])
+        };
+        crate::store::add_thread(&mut app.state, anchor, ThreadIntent::Question, "Why?".into(), None);
+        let file = &app.diffs[0];
+        assert_eq!(app.threads_for_symbol(file, &gone).len(), 1);
+        assert!(app.threads_for_symbol(file, &kept).is_empty());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(app.view_mode, ViewMode::FullFileDiff);
+        assert!(matches!(&app.diff_rows()[app.diff_cursor],
+            DiffRow::Line { text, .. } if text == "fn gone() {"));
+    }
+
+    #[test]
+    fn a_suggestion_on_a_deleted_symbol_never_overwrites_its_surviving_namesake() {
+        let (tmp, mut app) = sample_app(100);
+        app.state.threads.clear();
+        // The first `d` is deleted. The second moves up to the line where the first one started.
+        let content = "fn d() {\n    two();\n}\n";
+        let patch = "diff --git a/demo.rs b/demo.rs
+--- a/demo.rs
++++ b/demo.rs
+@@ -1,6 +1,3 @@
+-fn d() {
+-    one();
+-}
+ fn d() {
+     two();
+ }
+";
+        fs::write(tmp.path().join("demo.rs"), content).unwrap();
+        app.diffs = crate::vcs::parse_unified_diff(patch);
+        app.diffs[0].file_sha = hex::encode(Sha256::digest(content.as_bytes()));
+        app.diffs[0].symbols = crate::symbols::extract_symbols("demo.rs", content, &app.diffs[0].hunks);
+        app.active_file_idx = 0;
+        let gone = app.diffs[0].symbols.iter().find(|s| s.is_removed()).unwrap().clone();
+        let anchor = ThreadAnchor {
+            kind: crate::model::AnchorKind::Lines,
+            symbol_path: Some(gone.id.clone()),
+            start_line: gone.start_line,
+            end_line: gone.end_line,
+            snippet: gone.signature.clone(),
+            ..ThreadAnchor::file(&app.diffs[0])
+        };
+        crate::store::add_thread(
+            &mut app.state,
+            anchor,
+            ThreadIntent::Suggestion,
+            "Restore it".into(),
+            Some("fn restored() {}".into()),
+        );
+        app.view_mode = ViewMode::SymbolDiff;
+        app.symbol_index = app.diffs[0].symbols.iter().position(|s| s.is_removed()).unwrap();
+        app.diff_cursor = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(fs::read_to_string(tmp.path().join("demo.rs")).unwrap(), content);
     }
 
     fn app_with_long_files(width: u16) -> (TempDir, App) {

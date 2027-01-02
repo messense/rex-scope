@@ -41,13 +41,9 @@ impl Report {
                 let bytes = vcs::read_revision(repo, &revision, path)?;
                 extract_symbols(path, &String::from_utf8_lossy(&bytes), &[])
             };
-            let after = if file.status == FileStatus::Deleted {
-                &[][..]
-            } else {
-                &file.symbols
-            };
+            let after = || file.symbols.iter().filter(|s| !s.is_removed());
             let prior: HashSet<_> = before.iter().map(|s| &s.id).collect();
-            let current: HashMap<_, _> = after.iter().map(|s| (&s.id, &s.span_hash)).collect();
+            let current: HashMap<_, _> = after().map(|s| (&s.id, &s.span_hash)).collect();
             if let Some(baseline) = &snap.baseline {
                 for sym in &before {
                     if baseline
@@ -65,7 +61,7 @@ impl Report {
                     }
                 }
             }
-            for sym in after {
+            for sym in after() {
                 if !prior.contains(&sym.id) {
                     items.push(Item::Symbol {
                         file: idx,
@@ -637,7 +633,7 @@ impl App {
                                 .symbols
                                 .iter()
                                 .find(|s| s.id == *name)
-                                .map(|s| s.start_line),
+                                .map(|s| file.working_line(s)),
                             _ => file.hunks.first().map(|h| h.new_start.max(1)),
                         };
                         let path = file.path.clone();

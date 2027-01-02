@@ -668,6 +668,7 @@ pub struct SymbolNode {
     pub kind: String,
     pub name: String,
     pub signature: String,
+    /// Lines in the new file, or in the old file when `change` is `Removed`.
     pub start_line: u32,
     pub end_line: u32,
     pub depth: usize,
@@ -675,6 +676,17 @@ pub struct SymbolNode {
     pub added: usize,
     pub deleted: usize,
     pub span_hash: String,
+}
+
+impl SymbolNode {
+    pub fn is_removed(&self) -> bool {
+        self.change == SymbolChange::Removed
+    }
+
+    /// The side of a diff line that this symbol's range counts in.
+    pub fn line_of(&self, old: Option<u32>, new: Option<u32>) -> Option<u32> {
+        if self.is_removed() { old } else { new.or(old) }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,6 +741,33 @@ impl FileDiff {
             .iter()
             .filter(|s| s.change != SymbolChange::Unchanged)
             .count()
+    }
+
+    /// Finds a symbol by ID or name. A name prefers code that still exists over a removed namesake.
+    pub fn find_symbol(&self, query: &str) -> Option<usize> {
+        let position = |matches: &dyn Fn(&SymbolNode) -> bool| self.symbols.iter().position(matches);
+        position(&|s| s.id == query)
+            .or_else(|| position(&|s| s.name == query && !s.is_removed()))
+            .or_else(|| position(&|s| s.name == query))
+    }
+
+    /// Where `symbol` starts in the new file, or where it used to be when it was removed.
+    pub fn working_line(&self, symbol: &SymbolNode) -> u32 {
+        if !symbol.is_removed() {
+            return symbol.start_line;
+        }
+        for hunk in &self.hunks {
+            let mut next_new = hunk.new_start;
+            for line in &hunk.lines {
+                if line.old_line == Some(symbol.start_line) {
+                    return next_new.max(1);
+                }
+                if let Some(new) = line.new_line {
+                    next_new = new + 1;
+                }
+            }
+        }
+        1
     }
 }
 

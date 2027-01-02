@@ -83,7 +83,7 @@ impl App {
         }
     }
 
-    fn set_hunk_fold(&mut self, idx: usize, folded: bool) {
+    pub(super) fn set_hunk_fold(&mut self, idx: usize, folded: bool) {
         let file = &self.diffs[self.active_file_idx];
         let hash = &file.hunks[idx].hash;
         if folded {

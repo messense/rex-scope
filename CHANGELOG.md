@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- List functions and other symbols deleted from a file that still exists, marked `D` where they used to be. They count toward review progress and appear in `review outline` as `removed`.
+- Read Git diffs the same way whatever `diff.external`, `diff.mnemonicPrefix`, or `diff.noprefix` is set to, and show file names with non-ASCII characters correctly.
+
 ## 1.1.2
 
 - Send directly to an agent on stable Rex, which has no `rex send --submit` yet. Scope pastes the prompt, waits until the agent shows it, then presses `Enter`.

@@ -1197,10 +1197,7 @@ impl App {
 
         if let Some(sym_arg) = target_symbol
             && let Some(file) = self.active_file()
-            && let Some(sym_idx) = file
-                .symbols
-                .iter()
-                .position(|s| s.id == sym_arg || s.name == sym_arg)
+            && let Some(sym_idx) = file.find_symbol(sym_arg)
         {
             self.symbol_index = sym_idx;
             self.sync_symbol_row_cursor_to_symbol();
@@ -2231,10 +2228,7 @@ impl App {
         }
         if let Some(sym_name) = step.symbol.as_deref()
             && let Some(file) = self.active_file()
-            && let Some(sym_idx) = file
-                .symbols
-                .iter()
-                .position(|s| s.id == sym_name || s.name == sym_name)
+            && let Some(sym_idx) = file.find_symbol(sym_name)
         {
             let key = format!("{}::{}", file.path, file.symbols[sym_idx].id);
             if file.symbols[sym_idx].change == SymbolChange::Unchanged {
@@ -2396,6 +2390,7 @@ impl App {
 
                 for cl in code_lines {
                     let match_ln = match cl.new_line {
+                        _ if sym.is_removed() => cl.old_line,
                         Some(n) => Some(n),
                         None => cl.old_line.filter(|o| !new_lines_present.contains(o)),
                     };
@@ -2720,15 +2715,24 @@ impl App {
             .collect()
     }
 
-    pub fn threads_for_symbol(&self, path: &str, sym: &SymbolNode) -> Vec<&ReviewThread> {
+    pub fn threads_for_symbol(&self, file: &FileDiff, sym: &SymbolNode) -> Vec<&ReviewThread> {
+        // Old and new line numbers only compare with their own side.
+        let same_side = |t: &ReviewThread| {
+            file.status == FileStatus::Deleted
+                || sym.is_removed()
+                    == t.anchor.symbol_path.as_ref().is_some_and(|id| {
+                        file.symbols.iter().any(|s| s.is_removed() && s.id == *id)
+                    })
+        };
         self.state
             .threads
             .iter()
             .filter(|t| {
-                t.anchor.file == path
+                t.anchor.file == file.path
                     && (t.anchor.symbol_path.as_deref() == Some(sym.id.as_str())
                         || (t.anchor.start_line >= sym.start_line
-                            && t.anchor.start_line <= sym.end_line))
+                            && t.anchor.start_line <= sym.end_line
+                            && same_side(t)))
             })
             .collect()
     }
@@ -2932,6 +2936,7 @@ impl App {
                     .filter_map(|l| l.new_line)
                     .find(|&n| n >= sym.start_line.saturating_sub(2) && n <= sym.end_line.saturating_add(2));
                 if let Some(next_new) = first_new
+                    && !sym.is_removed()
                     && next_new > prev_new + 1
                 {
                     let gap_count = (next_new - prev_new - 1) as usize;
@@ -3006,11 +3011,10 @@ impl App {
 
             for (line_idx, line) in hunk.lines.iter().enumerate() {
                 if let Some(sym) = symbol_filter {
-                    let line_no = line.new_line.or(line.old_line).unwrap_or(0);
                     let margin = 2u32;
                     let lo = sym.start_line.saturating_sub(margin);
                     let hi = sym.end_line.saturating_add(margin);
-                    if line_no != 0 && (line_no < lo || line_no > hi) {
+                    if !sym.line_of(line.old_line, line.new_line).is_some_and(|n| (lo..=hi).contains(&n)) {
                         continue;
                     }
                     if let Some(n) = line.new_line {
@@ -3022,6 +3026,7 @@ impl App {
                 }
 
                 let match_ln = match line.new_line {
+                    _ if symbol_filter.is_some_and(SymbolNode::is_removed) => line.old_line,
                     Some(n) => Some(n),
                     None => line.old_line.filter(|o| !hunk_new_lines.contains(o)),
                 };
@@ -5142,7 +5147,7 @@ impl App {
                 let rows = self.symbol_tree_rows();
                 match rows.get(self.symbol_row_cursor)? {
                     SymbolTreeRow::SymbolHeader { sym_idx, .. } => {
-                        let sym = file.symbols.get(*sym_idx)?;
+                        let sym = file.symbols.get(*sym_idx).filter(|s| !s.is_removed())?;
                         let line_text = self
                             .file_lines_cache
                             .get(&file.path)
@@ -5160,7 +5165,7 @@ impl App {
                         let ln = (*new_line).or(*old_line)?;
                         Some((ln, text.clone()))
                     }
-                    _ => self.active_symbol().map(|s| (s.start_line, s.signature.clone())),
+                    _ => self.active_symbol().filter(|s| !s.is_removed()).map(|s| (s.start_line, s.signature.clone())),
                 }
             }
             ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
@@ -5185,7 +5190,7 @@ impl App {
                         return Some((ln, text.clone()));
                     }
                 }
-                self.active_symbol().map(|s| (s.start_line, s.signature.clone()))
+                self.active_symbol().filter(|s| !s.is_removed()).map(|s| (s.start_line, s.signature.clone()))
             }
         }
     }
@@ -5210,7 +5215,7 @@ impl App {
             let rows = self.symbol_tree_rows();
             if let Some(SymbolTreeRow::SymbolHeader { sym_idx, .. }) =
                 rows.get(self.symbol_row_cursor)
-                && let Some(sym) = file.symbols.get(*sym_idx)
+                && let Some(sym) = file.symbols.get(*sym_idx).filter(|s| !s.is_removed())
             {
                 let line_text = self
                     .file_lines_cache
@@ -5702,10 +5707,46 @@ impl App {
         self.show_status(format!("Opened {file_path}:{target_line} in Full Diff."));
     }
 
+    /// Opens a deleted line, which only has an old line number, in the Full Diff.
+    fn open_deleted_line_in_full_file(&mut self, target: u32) {
+        self.clear_selection();
+        self.ensure_active_file_cached();
+        self.view_mode = ViewMode::FullFileDiff;
+        self.focus = Focus::Main;
+        let hunk = self.active_file().and_then(|file| {
+            file.hunks.iter().position(|h| {
+                h.lines.iter().any(|l| l.kind == DiffLineKind::Delete && l.old_line == Some(target))
+            })
+        });
+        if let Some(idx) = hunk {
+            self.set_hunk_fold(idx, false);
+        }
+        let row = if self.effective_diff_layout(self.last_width) == DiffLayout::Split {
+            self.split_diff_rows().iter().position(|r| matches!(r,
+                SplitRow::Pair { left: Some(s), .. } if s.line_no == Some(target)))
+        } else {
+            self.diff_rows().iter().position(|r| matches!(r,
+                DiffRow::Line { old_line, .. } if *old_line == Some(target)))
+        };
+        self.diff_cursor = row.unwrap_or(0);
+    }
+
     fn handle_open_in_file(&mut self) {
         let Some(file) = self.active_file() else {
             return;
         };
+        if self.view_mode != ViewMode::FullFileDiff
+            && file.status != FileStatus::Deleted
+            && let Some(sym) = self.active_symbol().filter(|s| s.is_removed())
+        {
+            let line = match self.symbol_tree_rows().get(self.symbol_row_cursor) {
+                Some(SymbolTreeRow::CodeLine { old_line: Some(line), .. })
+                    if self.view_mode == ViewMode::SymbolTree => *line,
+                _ => sym.start_line,
+            };
+            self.open_deleted_line_in_full_file(line);
+            return;
+        }
         match self.view_mode {
             ViewMode::SymbolTree => {
                 let rows = self.symbol_tree_rows();
@@ -5984,7 +6025,7 @@ impl App {
                     .filter_map(|(i, r)| {
                         if let SymbolTreeRow::SymbolHeader { sym_idx, .. } = r
                             && let Some(sym) = file.symbols.get(*sym_idx)
-                            && !self.threads_for_symbol(&file.path, sym).is_empty()
+                            && !self.threads_for_symbol(file, sym).is_empty()
                         {
                             Some(i)
                         } else {
@@ -6817,7 +6858,7 @@ impl App {
                             let sym_path = if self.view_mode == ViewMode::SymbolDiff {
                                 self.active_symbol().map(|s| s.id.clone())
                             } else {
-                                find_containing_symbol(file, ln).map(|s| s.id.clone())
+                                find_containing_symbol(file, ln, side.kind).map(|s| s.id.clone())
                             };
                             return Some((
                                 ThreadAnchor {
@@ -6852,7 +6893,7 @@ impl App {
                         let sym_path = if self.view_mode == ViewMode::SymbolDiff {
                             self.active_symbol().map(|s| s.id.clone())
                         } else {
-                            find_containing_symbol(file, ln).map(|s| s.id.clone())
+                            find_containing_symbol(file, ln, *kind).map(|s| s.id.clone())
                         };
                         return Some((
                             ThreadAnchor {
@@ -6965,7 +7006,7 @@ impl App {
                                 let sym_path = if self.view_mode == ViewMode::SymbolDiff {
                                     self.active_symbol().map(|s| s.id.clone())
                                 } else {
-                                    find_containing_symbol(file, ln).map(|s| s.id.clone())
+                                    find_containing_symbol(file, ln, side.kind).map(|s| s.id.clone())
                                 };
                                 push_code(ln, &side.text, &side.hunk_hash, side.kind, sym_path);
                             }
@@ -6987,7 +7028,7 @@ impl App {
                             let sym_path = if self.view_mode == ViewMode::SymbolDiff {
                                 self.active_symbol().map(|s| s.id.clone())
                             } else {
-                                find_containing_symbol(file, ln).map(|s| s.id.clone())
+                                find_containing_symbol(file, ln, *kind).map(|s| s.id.clone())
                             };
                             push_code(ln, text, hunk_hash, *kind, sym_path);
                         }
@@ -6999,7 +7040,7 @@ impl App {
         let start_line = min_line?;
         let end_line = max_line.unwrap_or(start_line);
         let sym_path =
-            first_sym_path.or_else(|| find_containing_symbol(file, start_line).map(|s| s.id.clone()));
+            first_sym_path.or_else(|| find_containing_symbol(file, start_line, first_kind?).map(|s| s.id.clone()));
 
         Some((
             ThreadAnchor {
@@ -7084,10 +7125,10 @@ impl App {
                     }
                 }
                 if let Some(sym) = self.active_symbol() {
-                    self.threads_for_symbol(&file.path, sym)
+                    self.threads_for_symbol(file, sym)
                         .into_iter()
                         .find(|t| t.status != ThreadStatus::Resolved)
-                        .or_else(|| self.threads_for_symbol(&file.path, sym).into_iter().next())
+                        .or_else(|| self.threads_for_symbol(file, sym).into_iter().next())
                 } else {
                     self.threads_for_file(&file.path).into_iter().next()
                 }
@@ -7138,10 +7179,10 @@ impl App {
                     && let Some(sym) = self.active_symbol()
                 {
                     return self
-                        .threads_for_symbol(&file.path, sym)
+                        .threads_for_symbol(file, sym)
                         .into_iter()
                         .find(|t| t.status != ThreadStatus::Resolved)
-                        .or_else(|| self.threads_for_symbol(&file.path, sym).into_iter().next());
+                        .or_else(|| self.threads_for_symbol(file, sym).into_iter().next());
                 }
                 self.threads_for_file(&file.path)
                     .into_iter()
@@ -7166,6 +7207,19 @@ impl App {
         if thread.intent != ThreadIntent::Suggestion || thread.suggestion.is_none() {
             self.show_status(format!(
                 "Thread {} has no local suggestion replacement to apply.",
+                thread.id
+            ));
+            return;
+        }
+        // A removed symbol's lines count in the old file, so they point at other code now.
+        if self.diffs.iter().any(|file| {
+            file.path == thread.anchor.file
+                && file.symbols.iter().any(|s| {
+                    s.is_removed() && thread.anchor.symbol_path.as_ref() == Some(&s.id)
+                })
+        }) {
+            self.show_status(format!(
+                "Thread {} is on removed code, so there are no lines to replace.",
                 thread.id
             ));
             return;
@@ -7423,7 +7477,7 @@ impl App {
                 let rows = self.symbol_tree_rows();
                 match rows.get(self.symbol_row_cursor) {
                     Some(SymbolTreeRow::SymbolHeader { sym_idx, .. }) => {
-                        file.symbols.get(*sym_idx).map(|s| s.start_line)
+                        file.symbols.get(*sym_idx).map(|s| file.working_line(s))
                     }
                     Some(SymbolTreeRow::CodeLine {
                         new_line, sym_idx, ..
@@ -7448,9 +7502,9 @@ impl App {
                                 }
                             }
                         }
-                        file.symbols.get(*sym_idx).map(|s| s.start_line)
+                        file.symbols.get(*sym_idx).map(|s| file.working_line(s))
                     }
-                    _ => self.active_symbol().map(|s| s.start_line).or(Some(1)),
+                    _ => self.active_symbol().map(|s| file.working_line(s)).or(Some(1)),
                 }
             }
             ViewMode::SymbolDiff | ViewMode::FullFileDiff => {
@@ -7478,7 +7532,7 @@ impl App {
                             }
                         }
                     }
-                    self.active_symbol().map(|s| s.start_line).or(Some(1))
+                    self.active_symbol().map(|s| file.working_line(s)).or(Some(1))
                 } else {
                     let rows = self.diff_rows();
                     if let Some(DiffRow::Line {
@@ -7501,7 +7555,7 @@ impl App {
                             }
                         }
                     }
-                    self.active_symbol().map(|s| s.start_line).or(Some(1))
+                    self.active_symbol().map(|s| file.working_line(s)).or(Some(1))
                 }
             }
         }
@@ -7909,18 +7963,16 @@ fn build_expanded_symbol_lines(
 ) -> Vec<BuiltCodeLine> {
     let mut out: Vec<BuiltCodeLine> = Vec::new();
 
-    if sym.change == SymbolChange::Removed || cached_lines.is_none() {
+    if sym.is_removed() || cached_lines.is_none() {
         for hunk in &file.hunks {
             if !hunk_overlaps_symbol(hunk, sym) {
                 continue;
             }
             for line in &hunk.lines {
-                let ln = if sym.change == SymbolChange::Removed {
-                    line.old_line.or(line.new_line).unwrap_or(0)
-                } else {
-                    line.new_line.or(line.old_line).unwrap_or(0)
-                };
-                if ln != 0 && (ln < sym.start_line || ln > sym.end_line) {
+                if !sym
+                    .line_of(line.old_line, line.new_line)
+                    .is_some_and(|n| (sym.start_line..=sym.end_line).contains(&n))
+                {
                     continue;
                 }
                 out.push(BuiltCodeLine {
@@ -8317,7 +8369,11 @@ fn hunk_overlaps_symbol(hunk: &DiffHunk, sym: &SymbolNode) -> bool {
     let new_end = hunk
         .new_start
         .saturating_add(hunk.new_count.saturating_sub(1));
-    if hunk.new_count > 0 && new_start <= sym.end_line && new_end >= sym.start_line {
+    if !sym.is_removed()
+        && hunk.new_count > 0
+        && new_start <= sym.end_line
+        && new_end >= sym.start_line
+    {
         return true;
     }
     let old_start = hunk.old_start;
@@ -8327,11 +8383,12 @@ fn hunk_overlaps_symbol(hunk: &DiffHunk, sym: &SymbolNode) -> bool {
     hunk.old_count > 0 && old_start <= sym.end_line && old_end >= sym.start_line
 }
 
-fn find_containing_symbol(file: &FileDiff, line: u32) -> Option<&SymbolNode> {
+fn find_containing_symbol(file: &FileDiff, line: u32, kind: DiffLineKind) -> Option<&SymbolNode> {
     file.symbols
         .iter()
+        .filter(|s| !s.is_removed() || kind == DiffLineKind::Delete)
         .filter(|s| line >= s.start_line && line <= s.end_line)
-        .max_by_key(|s| s.depth)
+        .max_by_key(|s| (s.is_removed(), s.depth))
 }
 
 const DEFAULT_SUGGESTION_COMMENT: &str = "Use this replacement.";

@@ -779,12 +779,13 @@ pub fn recompute_drift(state: &mut ReviewState, diffs: &[FileDiff]) {
             .end_line
             .saturating_sub(thread.anchor.start_line);
 
-        // 1. Re-anchor via moved symbol (and snippet inside that symbol if available).
-        let matched_symbol = thread
-            .anchor
-            .symbol_path
-            .as_deref()
-            .and_then(|sym_path| diff.symbols.iter().find(|s| s.id == sym_path));
+        // 1. Re-anchor via moved symbol (and snippet inside that symbol if available). A symbol
+        // removed from a surviving file has old line numbers, which cannot place the thread.
+        let matched_symbol = thread.anchor.symbol_path.as_deref().and_then(|sym_path| {
+            diff.symbols
+                .iter()
+                .find(|s| s.id == sym_path && (diff.status == crate::model::FileStatus::Deleted || !s.is_removed()))
+        });
 
         let mut reanchored = false;
         if let Some(sym) = matched_symbol {

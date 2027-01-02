@@ -64,7 +64,7 @@ impl App {
             return Vec::new();
         }
         let mut threads = match symbol {
-            Some(sym) => self.threads_for_symbol(&file.path, sym),
+            Some(sym) => self.threads_for_symbol(file, sym),
             None => self.threads_for_file(&file.path),
         };
         threads

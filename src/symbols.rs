@@ -1,7 +1,8 @@
 use crate::languages::{LangKind, detect_lang, ts_language};
 use crate::model::{DiffHunk, DiffLineKind, FileImportance, SymbolChange, SymbolNode};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 use tree_sitter::{Node, Parser};
 
@@ -98,76 +99,110 @@ struct RawSymbol {
 
 /// Extracts a Tree-sitter (or Markdown heading) symbol tree from `content` and maps
 /// diff `hunks` onto each symbol to compute `change`, `added`, `deleted`, and `span_hash`.
+///
+/// Symbols that the hunks deleted come back as `Removed`, next to the code that follows them.
 pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<SymbolNode> {
-    if content.is_empty()
-        || content.len() > crate::highlight::MAX_HIGHLIGHT_FILE_BYTES
+    let Some(mut symbols) = parse_symbols(path, content) else {
+        return Vec::new();
+    };
+    let current = symbols.len();
+    // A deleted file passes its old text as `content`, so its symbols are already here.
+    let pure_deletion_diff = !content.is_empty()
+        && !hunks.is_empty()
+        && hunks.iter().all(|h| h.new_count == 0 && h.old_count > 0);
+    let changes = HunkIndex::new(hunks, pure_deletion_diff);
+
+    let old = (!pure_deletion_diff && !changes.deleted.is_empty())
+        .then(|| OldFile::restore(content, hunks))
+        .flatten();
+    let mut insert_at = Vec::new();
+    if let Some(old) = &old {
+        for sym in old.removed_symbols(path, &symbols, &changes) {
+            insert_at.push(old.lines[sym.start_line as usize - 1].next_new);
+            symbols.push(sym);
+        }
+    }
+    if symbols.is_empty() {
+        return Vec::new();
+    }
+    disambiguate_ids(&mut symbols);
+
+    let removed = symbols.split_off(current);
+    let lines: Vec<&str> = content.lines().collect();
+    let nodes = build_nodes(symbols, &lines, |sym| {
+        let (added, deleted) = changes.overlap(sym.start_line, sym.end_line);
+        (changes.classify(sym, added, deleted), added, deleted)
+    });
+    let Some(old) = old.filter(|_| !removed.is_empty()) else {
+        return nodes;
+    };
+    let old_lines: Vec<&str> = old.lines.iter().map(|l| l.text).collect();
+    let removed = build_nodes(removed, &old_lines, |sym| {
+        (SymbolChange::Removed, 0, old.deleted_in(sym))
+    });
+
+    let mut removed = insert_at.into_iter().zip(removed).peekable();
+    let mut out = Vec::with_capacity(nodes.len() + removed.len());
+    for node in nodes {
+        while let Some((_, gone)) = removed.next_if(|(at, _)| *at <= node.start_line) {
+            out.push(gone);
+        }
+        out.push(node);
+    }
+    out.extend(removed.map(|(_, gone)| gone));
+    out
+}
+
+/// Parses `content` into symbols whose IDs can still repeat, or returns `None` when it is not parsable.
+fn parse_symbols(path: &str, content: &str) -> Option<Vec<RawSymbol>> {
+    if content.len() > crate::highlight::MAX_HIGHLIGHT_FILE_BYTES
         || Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| LOCKFILES.contains(&n))
     {
-        return Vec::new();
+        return None;
     }
-    let Some(lang_kind) = detect_lang(path) else {
-        return Vec::new();
-    };
+    let lang_kind = detect_lang(path)?;
 
     let lines: Vec<&str> = content.lines().collect();
     if lines
         .iter()
         .any(|line| line.len() > crate::highlight::MAX_HIGHLIGHT_LINE_BYTES)
     {
-        return Vec::new();
+        return None;
     }
-    let mut raw_symbols = match lang_kind {
+    Some(match lang_kind {
         LangKind::Markdown => extract_markdown_symbols(&lines),
         other => {
-            let Some(language) = ts_language(other) else {
-                return Vec::new();
-            };
+            let language = ts_language(other)?;
             let mut parser = Parser::new();
             if parser.set_language(&language).is_err() {
-                return Vec::new();
+                return None;
             }
-            let Some(tree) = parser.parse(content, None) else {
-                return Vec::new();
-            };
+            let tree = parser.parse(content, None)?;
             let mut out = Vec::new();
             collect_ts_symbols(other, tree.root_node(), content.as_bytes(), &lines, None, 0, &mut out);
             out
         }
-    };
+    })
+}
 
-    if raw_symbols.is_empty() {
-        return Vec::new();
-    }
-    disambiguate_ids(&mut raw_symbols);
-
-    let pure_deletion_diff =
-        !hunks.is_empty() && hunks.iter().all(|h| h.new_count == 0 && h.old_count > 0);
-
-    let changes = HunkIndex::new(hunks, pure_deletion_diff);
-
+fn build_nodes(
+    symbols: Vec<RawSymbol>,
+    lines: &[&str],
+    change_of: impl Fn(&RawSymbol) -> (SymbolChange, usize, usize),
+) -> Vec<SymbolNode> {
     // Adjacent keys in compact JSON often share a single long line.
     let mut previous_hash: Option<(u32, String)> = None;
-    raw_symbols
+    symbols
         .into_iter()
         .map(|sym| {
-            let (added, deleted) = changes.overlap(sym.start_line, sym.end_line);
-            let span_len = sym.end_line.saturating_sub(sym.start_line) as usize + 1;
-            let change = if added == 0 && deleted == 0 {
-                SymbolChange::Unchanged
-            } else if pure_deletion_diff && deleted >= span_len && added == 0 {
-                SymbolChange::Removed
-            } else if added >= span_len && deleted == 0 {
-                SymbolChange::Added
-            } else {
-                SymbolChange::Changed
-            };
+            let (change, added, deleted) = change_of(&sym);
             let span_hash = match &previous_hash {
                 Some((row, hash)) if *row == sym.start_line && *row == sym.end_line => hash.clone(),
                 _ => {
-                    let hash = compute_span_hash(&lines, sym.start_line, sym.end_line);
+                    let hash = compute_span_hash(lines, sym.start_line, sym.end_line);
                     if sym.start_line == sym.end_line {
                         previous_hash = Some((sym.start_line, hash.clone()));
                     }
@@ -189,6 +224,134 @@ pub fn extract_symbols(path: &str, content: &str, hunks: &[DiffHunk]) -> Vec<Sym
             }
         })
         .collect()
+}
+
+struct OldLine<'a> {
+    text: &'a str,
+    /// The same line in the new file, when it survived.
+    new: Option<u32>,
+    /// The new-file line that follows this position.
+    next_new: u32,
+}
+
+/// The file before the change, rebuilt by reversing the hunks on the new text.
+struct OldFile<'a> {
+    lines: Vec<OldLine<'a>>,
+}
+
+impl<'a> OldFile<'a> {
+    /// Returns `None` when `content` is not the text the hunks were made from, such as when the
+    /// file changed on disk after the diff ran.
+    fn restore(content: &'a str, hunks: &'a [DiffHunk]) -> Option<Self> {
+        fn keep<'a>(lines: &mut Vec<OldLine<'a>>, text: &'a str, next: &mut u32) {
+            lines.push(OldLine { text, new: Some(*next), next_new: *next });
+            *next += 1;
+        }
+        let new_lines: Vec<&str> = content.lines().collect();
+        let mut lines = Vec::with_capacity(new_lines.len());
+        let mut next = 1;
+        for hunk in hunks {
+            let start = if hunk.new_count == 0 { hunk.new_start + 1 } else { hunk.new_start };
+            while next < start {
+                keep(&mut lines, new_lines.get(next as usize - 1)?, &mut next);
+            }
+            for line in &hunk.lines {
+                if line.kind == DiffLineKind::Delete {
+                    lines.push(OldLine { text: &line.text, new: None, next_new: next });
+                    continue;
+                }
+                if *new_lines.get(next as usize - 1)? != line.text {
+                    return None;
+                }
+                if line.kind == DiffLineKind::Add {
+                    next += 1;
+                } else {
+                    keep(&mut lines, &line.text, &mut next);
+                }
+            }
+        }
+        while let Some(text) = new_lines.get(next as usize - 1) {
+            keep(&mut lines, text, &mut next);
+        }
+        Some(Self { lines })
+    }
+
+    fn span(&self, sym: &RawSymbol) -> &[OldLine<'a>] {
+        let end = (sym.end_line as usize).min(self.lines.len());
+        &self.lines[(sym.start_line as usize - 1).min(end)..end]
+    }
+
+    fn deleted_in(&self, sym: &RawSymbol) -> usize {
+        self.span(sym).iter().filter(|l| l.new.is_none()).count()
+    }
+
+    /// The new lines added in place of `sym`'s first line, empty when that line survived.
+    fn replaced_by(&self, sym: &RawSymbol) -> Range<u32> {
+        let rest = &self.lines[sym.start_line as usize - 1..];
+        match rest.first() {
+            Some(first) if first.new.is_none() => {
+                first.next_new..rest.iter().find_map(|l| l.new).unwrap_or(u32::MAX)
+            }
+            _ => 0..0,
+        }
+    }
+
+    /// Old symbols whose deletion no symbol in `current` accounts for.
+    fn removed_symbols(
+        &self,
+        path: &str,
+        current: &[RawSymbol],
+        changes: &HunkIndex,
+    ) -> Vec<RawSymbol> {
+        let text = self.lines.iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        let mut old = parse_symbols(path, &text).unwrap_or_default();
+        let first_line = |sym: &RawSymbol| self.span(sym).first().and_then(|l| l.new);
+
+        // Symbols whose first line survived are still there. IDs can repeat, so pair those first.
+        let starts: HashSet<_> = current.iter().map(|s| (s.start_line, s.id.as_str())).collect();
+        let kept: HashSet<_> = old
+            .iter()
+            .filter_map(|s| Some((first_line(s)?, s.id.clone())))
+            .filter(|(line, id)| starts.contains(&(*line, id.as_str())))
+            .collect();
+        // The other same-named symbols can each stand in for one old symbol. An added one does not
+        // show the deletion, so it only counts where it replaced the old lines in place.
+        let mut rewritten: HashMap<&str, Vec<(u32, bool)>> = HashMap::new();
+        for sym in current {
+            if !kept.contains(&(sym.start_line, sym.id.clone())) {
+                let (added, deleted) = changes.overlap(sym.start_line, sym.end_line);
+                let is_added = changes.classify(sym, added, deleted) == SymbolChange::Added;
+                rewritten.entry(&sym.id).or_default().push((sym.start_line, is_added));
+            }
+        }
+
+        old.retain(|sym| {
+            if self.deleted_in(sym) == 0
+                || first_line(sym).is_some_and(|line| kept.contains(&(line, sym.id.clone())))
+            {
+                return false;
+            }
+            let replacement = self.replaced_by(sym);
+            if let Some(candidates) = rewritten.get_mut(sym.id.as_str())
+                && let Some(i) = candidates
+                    .iter()
+                    .position(|(start, is_added)| !is_added || replacement.contains(start))
+            {
+                candidates.remove(i);
+                return false;
+            }
+            // A rename keeps most of the body.
+            let (mut survived, mut total) = (0, 0);
+            for line in self.span(sym).iter().skip(1) {
+                if line.text.contains(char::is_alphanumeric) {
+                    total += 1;
+                    survived += usize::from(line.new.is_some());
+                }
+            }
+            survived * 2 <= total
+        });
+        old
+    }
 }
 
 fn disambiguate_ids(symbols: &mut [RawSymbol]) {
@@ -262,6 +425,19 @@ impl HunkIndex {
         index.deleted.sort_unstable();
         index.replacements.sort_unstable();
         index
+    }
+
+    fn classify(&self, sym: &RawSymbol, added: usize, deleted: usize) -> SymbolChange {
+        let span_len = sym.end_line.saturating_sub(sym.start_line) as usize + 1;
+        if added == 0 && deleted == 0 {
+            SymbolChange::Unchanged
+        } else if self.pure_deletion && deleted >= span_len && added == 0 {
+            SymbolChange::Removed
+        } else if added >= span_len && deleted == 0 {
+            SymbolChange::Added
+        } else {
+            SymbolChange::Changed
+        }
     }
 
     fn overlap(&self, start: u32, end: u32) -> (usize, usize) {
@@ -843,8 +1019,19 @@ mod tests {
         assert_eq!(changes.overlap(2, 3), (0, 1));
         let src = "fn first() {}\nfn second() {}\nfn third() {}\n";
         let symbols = extract_symbols("a.rs", src, &diffs[0].hunks);
-        let counts: Vec<_> = symbols.iter().map(|s| (s.added, s.deleted)).collect();
-        assert_eq!(counts, [(1, 2), (0, 0), (0, 0)]);
+        let counts: Vec<_> = symbols.iter().map(|s| (s.name.as_str(), s.added, s.deleted)).collect();
+        assert_eq!(
+            counts,
+            [
+                ("old", 0, 1),
+                ("old2", 0, 1),
+                ("first", 1, 2),
+                ("gone", 0, 1),
+                ("second", 0, 0),
+                ("gone2", 0, 1),
+                ("third", 0, 0),
+            ]
+        );
     }
 
     #[test]

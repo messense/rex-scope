@@ -1013,6 +1013,23 @@ pub(crate) fn diff_sources(
     Ok((old, new))
 }
 
+/// Runs a Git patch command with the output format the parser expects, whatever the user configured.
+fn git_patch(root: &Path, command: &str, args: &[&str]) -> Result<String> {
+    let mut full = vec![
+        command,
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--submodule=short",
+        "--find-renames",
+        "-U3",
+    ];
+    full.extend_from_slice(args);
+    run_cmd_capture("git", &full, root, &[])
+}
+
 fn load_git_diffs(
     repo: &RepoContext,
     scope: DiffScope,
@@ -1021,39 +1038,15 @@ fn load_git_diffs(
 ) -> Result<Vec<FileDiff>> {
     match scope {
         DiffScope::Uncommitted => {
-            let raw = if git_has_head(&repo.root) {
-                run_cmd_capture(
-                    "git",
-                    &["diff", "--find-renames", "--no-color", "-U3", "HEAD"],
-                    &repo.root,
-                    &[],
-                )?
-            } else {
-                run_cmd_capture(
-                    "git",
-                    &["diff", "--cached", "--find-renames", "--no-color", "-U3"],
-                    &repo.root,
-                    &[],
-                )?
-            };
+            let target = if git_has_head(&repo.root) { "HEAD" } else { "--cached" };
+            let raw = git_patch(&repo.root, "diff", &[target])?;
             let mut diffs = parse_unified_diff(&raw);
             append_git_untracked(repo, &mut diffs)?;
             Ok(diffs)
         }
         DiffScope::Branch => {
             let compare_ref = git_branch_base(repo, base_ref);
-            let raw = run_cmd_capture(
-                "git",
-                &[
-                    "diff",
-                    "--find-renames",
-                    "--no-color",
-                    "-U3",
-                    compare_ref.as_str(),
-                ],
-                &repo.root,
-                &[],
-            )?;
+            let raw = git_patch(&repo.root, "diff", &[&compare_ref])?;
             let mut diffs = parse_unified_diff(&raw);
             append_git_untracked(repo, &mut diffs)?;
             Ok(diffs)
@@ -1062,19 +1055,7 @@ fn load_git_diffs(
             if !git_has_head(&repo.root) {
                 return Ok(Vec::new());
             }
-            let raw = run_cmd_capture(
-                "git",
-                &[
-                    "show",
-                    "--format=",
-                    "--find-renames",
-                    "--no-color",
-                    "-U3",
-                    "HEAD",
-                ],
-                &repo.root,
-                &[],
-            )?;
+            let raw = git_patch(&repo.root, "show", &["--format=", "HEAD"])?;
             Ok(parse_unified_diff(&raw))
         }
         DiffScope::Commit => {
@@ -1082,12 +1063,11 @@ fn load_git_diffs(
                 return Ok(Vec::new());
             }
             let target = base_ref.unwrap_or("HEAD");
-            let args: &[&str] = if target.contains("..") {
-                &["diff", "--find-renames", "--no-color", "-U3", "--end-of-options", target, "--"]
+            let raw = if target.contains("..") {
+                git_patch(&repo.root, "diff", &["--end-of-options", target, "--"])?
             } else {
-                &["show", "--format=", "--find-renames", "--no-color", "-U3", "--end-of-options", target, "--"]
+                git_patch(&repo.root, "show", &["--format=", "--end-of-options", target, "--"])?
             };
-            let raw = run_cmd_capture("git", args, &repo.root, &[])?;
             Ok(parse_unified_diff(&raw))
         }
         DiffScope::LastTurn | DiffScope::Interdiff => {
@@ -1099,19 +1079,7 @@ fn load_git_diffs(
                 };
             };
             let current_tree = capture_snapshot(repo)?;
-            let raw = run_cmd_capture(
-                "git",
-                &[
-                    "diff",
-                    "--find-renames",
-                    "--no-color",
-                    "-U3",
-                    snap,
-                    &current_tree,
-                ],
-                &repo.root,
-                &[],
-            )?;
+            let raw = git_patch(&repo.root, "diff", &[snap, &current_tree])?;
             Ok(parse_unified_diff(&raw))
         }
     }
@@ -1244,32 +1212,14 @@ fn load_jj_diffs(
 
 fn parse_diff_git_header(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("diff --git ")?;
-    // Handle quoted paths `"a/..." "b/..."` or standard `a/... b/...`
-    if rest.starts_with('"') {
-        let mut parts = Vec::new();
-        let mut chars = rest.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '"' {
-                let mut buf = String::new();
-                while let Some(inner) = chars.next() {
-                    if inner == '\\' {
-                        if let Some(escaped) = chars.next() {
-                            buf.push(escaped);
-                        }
-                    } else if inner == '"' {
-                        break;
-                    } else {
-                        buf.push(inner);
-                    }
-                }
-                parts.push(buf);
-            }
-        }
-        if parts.len() >= 2 {
-            let old = parts[0].strip_prefix("a/").unwrap_or(&parts[0]).to_string();
-            let new = parts[1].strip_prefix("b/").unwrap_or(&parts[1]).to_string();
-            return Some((old, new));
-        }
+    // Git quotes each side on its own, so either one or both can be quoted.
+    let quoted = if rest.starts_with('"') {
+        unquote_git_path(rest).map(|(_, tail)| (&rest[..rest.len() - tail.len()], tail))
+    } else {
+        rest.find(" \"").map(|i| rest.split_at(i))
+    };
+    if let Some((old, new)) = quoted {
+        return Some((strip_diff_path_prefix(old), strip_diff_path_prefix(new)));
     }
 
     if let Some((left, right)) = rest.split_once(" b/") {
@@ -1306,13 +1256,52 @@ fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
     Some((old_start, old_count, new_start, new_count))
 }
 
+/// Decodes the C-style quoted path at the start of `raw`, returning it with the text after it.
+fn unquote_git_path(raw: &str) -> Option<(String, &str)> {
+    let body = raw.strip_prefix('"')?;
+    let bytes = body.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        let byte = *bytes.get(i)?;
+        i += 1;
+        match byte {
+            b'"' => return Some((String::from_utf8_lossy(&out).into_owned(), &body[i..])),
+            b'\\' => {
+                let escape = *bytes.get(i)?;
+                i += 1;
+                out.push(match escape {
+                    b'a' => 7,
+                    b'b' => 8,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 11,
+                    b'f' => 12,
+                    b'r' => b'\r',
+                    b'0'..=b'3' => {
+                        let digits = body.get(i - 1..i + 2)?;
+                        i += 2;
+                        u8::from_str_radix(digits, 8).ok()?
+                    }
+                    other => other,
+                });
+            }
+            other => out.push(other),
+        }
+    }
+}
+
+fn git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    unquote_git_path(trimmed).map_or_else(|| trimmed.to_string(), |(path, _)| path)
+}
+
 fn strip_diff_path_prefix(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"');
-    trimmed
-        .strip_prefix("a/")
-        .or_else(|| trimmed.strip_prefix("b/"))
-        .unwrap_or(trimmed)
-        .to_string()
+    let path = git_path(raw);
+    match path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")) {
+        Some(stripped) => stripped.to_string(),
+        None => path,
+    }
 }
 
 struct PendingHunk {
@@ -1527,10 +1516,10 @@ fn apply_file_header_line(file: &mut FileDiff, line: &str, current_hunk: &mut Op
         file.status = FileStatus::Deleted;
     } else if let Some(from) = line.strip_prefix("rename from ") {
         file.status = FileStatus::Renamed;
-        file.old_path = Some(from.trim().to_string());
+        file.old_path = Some(git_path(from));
     } else if let Some(to) = line.strip_prefix("rename to ") {
         file.status = FileStatus::Renamed;
-        file.path = to.trim().to_string();
+        file.path = git_path(to);
     } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
         file.binary = true;
     } else if let Some(old_raw) = line.strip_prefix("--- ") {
@@ -1792,6 +1781,124 @@ deleted file mode 100644
         let diffs = parse_unified_diff(&raw);
         assert_eq!(diffs[0].file_sha, sha256_bytes(first.as_bytes()));
         assert_eq!(diffs[1].file_sha, sha256_bytes(next.as_bytes()));
+    }
+
+    #[test]
+    fn user_git_config_and_quoted_paths_do_not_change_the_review() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        let source = "fn keep() {\n    one();\n    two();\n    three();\n}\n";
+        for name in ["中文.rs", "plain.rs", "say \"hi\".rs"] {
+            fs::write(root.join(name), source).unwrap();
+        }
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "base"]);
+        git(root, &["mv", "plain.rs", "é b.rs"]);
+        for name in ["中文.rs", "é b.rs", "say \"hi\".rs"] {
+            fs::write(root.join(name), source.replace("two", "2")).unwrap();
+        }
+        fs::write(root.join(".git/info/attributes"), "*.rs diff=upper\n").unwrap();
+        let repo = detect_repo(root).unwrap();
+        let scopes = [DiffScope::Uncommitted, DiffScope::Branch, DiffScope::LastCommit, DiffScope::Commit];
+        let load = |scope| {
+            let reference = (scope == DiffScope::Commit).then_some("HEAD^..HEAD");
+            load_diffs(&repo, scope, reference, None).unwrap()
+        };
+        let summary: Vec<_> = load(DiffScope::Uncommitted)
+            .iter()
+            .map(|f| (f.path.clone(), f.old_path.clone(), f.symbols.len()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("say \"hi\".rs".into(), None, 1),
+                ("é b.rs".into(), Some("plain.rs".into()), 1),
+                ("中文.rs".into(), None, 1),
+            ]
+        );
+        for commit in [false, true] {
+            if commit {
+                git(root, &["commit", "-am", "edit"]);
+            }
+            let scopes = if commit { &scopes[2..] } else { &scopes[..2] };
+            for &scope in scopes {
+                let expected = load(scope);
+                assert_eq!(expected.len(), 3, "{scope:?}");
+                for (key, value) in [
+                    ("diff.mnemonicPrefix", "true"),
+                    ("diff.noprefix", "true"),
+                    ("diff.external", "true"),
+                    ("diff.upper.textconv", "tr a-z A-Z <"),
+                    ("core.quotePath", "false"),
+                ] {
+                    git(root, &["config", key, value]);
+                    assert_eq!(load(scope), expected, "{scope:?} with {key}");
+                    git(root, &["config", "--unset", key]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbols_removed_from_a_surviving_file_are_listed_where_they_were() {
+        let body = |name: &str| format!("fn {name}() {{\n    {name}_1();\n    {name}_2();\n    {name}_3();\n}}\n");
+        let (a, b, c) = (body("a"), body("b"), body("c"));
+        let method = |name: &str| format!("    fn {name}(&self) {{\n        {name}_1();\n        {name}_2();\n    }}\n");
+        let (x, y) = (method("x"), method("y"));
+        let dup = |n: u32| format!("#[cfg(v{n})]\nfn d() {{\n    v{n}_1();\n    v{n}_2();\n}}\n");
+        let (added, changed, removed) = (SymbolChange::Added, SymbolChange::Changed, SymbolChange::Removed);
+        let cases = [
+            ("deleted", format!("{a}\n{b}\n{c}"), format!("{a}\n{c}"), vec![("b", removed, 7)]),
+            ("deleted at the end", format!("{a}\n{b}"), a.clone(), vec![("b", removed, 7)]),
+            ("emptied", a.clone(), String::new(), vec![("a", removed, 1)]),
+            (
+                "method",
+                format!("struct S;\nimpl S {{\n{x}\n{y}}}\n{a}"),
+                format!("struct S;\nimpl S {{\n{x}}}\n{a}"),
+                vec![("impl S", changed, 2), ("impl S::y", removed, 8)],
+            ),
+            ("renamed", format!("{a}\n{b}"), format!("{a}\n{}", b.replacen("fn b", "fn z", 1)), vec![("z", changed, 7)]),
+            // Both old lines land on the first function, so the second only looks added.
+            (
+                "adjacent rewrites",
+                "fn a() { 1 }\nfn b() { 2 }\n".into(),
+                "fn a() { 3 }\nfn b() { 4 }\n".into(),
+                vec![("a", changed, 1), ("b", added, 2)],
+            ),
+            ("edited", format!("{a}\n{b}"), format!("{a}\n{}", b.replace("b_2", "other")), vec![("b", changed, 7)]),
+            // The remaining `d` keeps its ID, so the deleted one needs another.
+            ("first of two", format!("{}\n{}", dup(1), dup(2)), dup(2), vec![("d#2", removed, 2)]),
+            // The deletion is in another hunk than the added copy.
+            (
+                "moved",
+                format!("{b}\n{a}\n{c}"),
+                format!("{a}\n{c}\n{b}"),
+                vec![("b#2", removed, 1), ("b", added, 13)],
+            ),
+        ];
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        let repo = detect_repo(root).unwrap();
+        for (name, old, new, expected) in cases {
+            fs::write(root.join("s.rs"), &old).unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "--allow-empty", "-m", "old"]);
+            fs::write(root.join("s.rs"), &new).unwrap();
+            let files = load_diffs(&repo, DiffScope::Uncommitted, None, None).unwrap();
+            let symbols: Vec<_> = files[0]
+                .symbols
+                .iter()
+                .filter(|s| s.change != SymbolChange::Unchanged)
+                .map(|s| (s.id.as_str(), s.change, s.start_line))
+                .collect();
+            assert_eq!(symbols, expected, "{name}");
+
+            // Hunks that no longer match the file cannot say what it used to hold.
+            let stale = extract_symbols("s.rs", &format!("// new\n{new}"), &files[0].hunks);
+            assert!(stale.iter().all(|s| !s.is_removed()), "{name}");
+        }
     }
 
     #[test]
